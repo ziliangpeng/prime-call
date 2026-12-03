@@ -470,6 +470,10 @@ public struct VoiceState: Equatable, Sendable, Codable {
     public var taskBoard = TaskBoard()
     /// Held-dispatch slot (A4); `nil` when nothing is being held.
     public var heldDispatch: HeldDispatch?
+    /// Transcript watermark at segment start (I14): announcements whose `asOfSeq`
+    /// is below this predates the segment — history, never spoken (orientation
+    /// excepted).
+    public var startSeq: Int64 = 0
 
     public init(
         segmentID: SegmentID,
@@ -477,7 +481,8 @@ public struct VoiceState: Equatable, Sendable, Codable {
         speechQueue: SpeechQueue = SpeechQueue(),
         links: Links = Links(),
         taskBoard: TaskBoard = TaskBoard(),
-        heldDispatch: HeldDispatch? = nil
+        heldDispatch: HeldDispatch? = nil,
+        startSeq: Int64 = 0
     ) {
         self.segmentID = segmentID
         self.floor = floor
@@ -485,6 +490,7 @@ public struct VoiceState: Equatable, Sendable, Codable {
         self.links = links
         self.taskBoard = taskBoard
         self.heldDispatch = heldDispatch
+        self.startSeq = startSeq
     }
 }
 
