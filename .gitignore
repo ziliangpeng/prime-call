@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+.DS_Store
+*.app/
+*.xcodeproj/
+*.xcworkspace/
+*.flac
+*.wav
+*.m4a
+*.mp3
+voice.jsonl

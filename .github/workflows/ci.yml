@@ -1,0 +1,24 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/check_hygiene.py
+      - name: Commit identity
+        run: |
+          bad=$(git log --format='%ae' | sort -u | grep -v '^ziliangdotme@gmail.com$' | grep -v 'noreply.github.com$' || true)
+          if [ -n "$bad" ]; then echo "unexpected author emails: $bad"; exit 1; fi
+  build-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        run: |
+          if [ -f Package.swift ]; then swift build && scripts/test.sh; else echo "no package yet"; fi
