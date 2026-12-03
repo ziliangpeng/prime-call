@@ -34,6 +34,10 @@ final class MockTypedForeground: TypedSpeechForegroundVoice, @unchecked Sendable
     private let channel: ForegroundEventChannel
     private var style: Style
     private var utteranceCount = 0
+    /// Test knob: hold the typed utterance's speech open (no `agentSpeechEnded`)
+    /// until it is truncated, so a streaming utterance is deterministically
+    /// interrupt-able with zero timing dependence.
+    var holdUtteranceOpen = false
 
     /// Synchronous scoped locking (NSLock is unavailable directly inside async
     /// contexts under Swift 6 concurrency checking).
@@ -94,18 +98,22 @@ final class MockTypedForeground: TypedSpeechForegroundVoice, @unchecked Sendable
     func submitTypedUtterance(_ text: String) async throws -> UtteranceID {
         var utteranceID = UtteranceID("typed_0")
         var style = Style.toolAndAck(tool: "start_task")
+        var holdOpen = false
         withLock {
             submissions.append(text)
             utteranceCount += 1
             utteranceID = UtteranceID("typed_\(utteranceCount)")
             style = self.style
+            holdOpen = holdUtteranceOpen
         }
         channel.send(.userSpeechFinal(utteranceID: utteranceID, transcript: text))
         switch style {
         case .toolAndAck(let tool):
             channel.send(.agentSpeechStarted(utteranceID: utteranceID, kind: .smallTalk))
             channel.send(.agentSpeechDelta(utteranceID: utteranceID, text: "On it."))
-            channel.send(.agentSpeechEnded(utteranceID: utteranceID))
+            if !holdOpen {
+                channel.send(.agentSpeechEnded(utteranceID: utteranceID))
+            }
             channel.send(.toolCall(name: tool, argumentsJSON: Self.argumentsJSON(instruction: text)))
             channel.send(.toolResult(name: tool, status: "dispatched"))
         case .silent:

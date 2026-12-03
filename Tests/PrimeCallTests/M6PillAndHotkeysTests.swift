@@ -338,11 +338,15 @@ struct M6PillAndHotkeysTests {
         await voice.requestVoiceMode(externalSession: false)
         _ = await waitUntil { voice.isVoiceActive }
 
-        // A spoken acknowledgement streams: the pill's Interrupt button arms.
+        // Hold the typed utterance's speech open (no `agentSpeechEnded`) so the
+        // streaming utterance is deterministically still armed for Interrupt.
+        factory.lastMock?.holdUtteranceOpen = true
+
         await voice.submitSimulatedSpeech("start something")
-        let streaming = await waitUntil { voice.activeAgentUtteranceID != nil }
+        let streaming = await waitUntil {
+            voice.activeAgentUtteranceID != nil && voice.floorBadge == .speaking
+        }
         #expect(streaming)
-        #expect(voice.floorBadge == .speaking)
 
         await voice.interruptSpeaking()
         let interrupted = await waitUntil { voice.floorBadge == .listening }
@@ -351,12 +355,45 @@ struct M6PillAndHotkeysTests {
             Issue.record("no foreground mock was created")
             return
         }
-        #expect(!mock.truncates.isEmpty)
+        #expect(mock.truncates.count == 1)
+        // The barge-in truncation disarms the interrupted utterance.
+        #expect(voice.activeAgentUtteranceID == nil)
 
         // Interrupt outside Voice Mode is a quiet no-op.
         await voice.endVoiceMode()
         _ = await waitUntil { !voice.isVoiceActive }
         await voice.interruptSpeaking()
         #expect(mock.truncates.count == 1)
+    }
+
+    @Test func activeUtteranceStaysArmedUntilPlaybackDrains() async {
+        let daemon = FakeTextDaemon()
+        let factory = MockForegroundFactory()
+        let voice = VoiceModeController(
+            sessionID: SessionID("session-pill"),
+            service: daemon,
+            makeForeground: { instructions, channel in
+                try factory.make(instructions, channel)
+            }
+        )
+        await voice.start()
+        await voice.requestVoiceMode(externalSession: false)
+        _ = await waitUntil { voice.isVoiceActive }
+
+        // Default mock style: started → delta → ended → (simulated) drained, all in
+        // order. The utterance must arm on start and disarm on the drained audio
+        // event — not on `agentSpeechEnded`, whose tail is still playing (I4).
+        await voice.submitSimulatedSpeech("say something")
+        _ = await waitUntil { voice.lastUserCaption == "say something" }
+        let settled = await waitUntil { voice.floorBadge != .speaking }
+        #expect(settled)
+        #expect(voice.activeAgentUtteranceID == nil)
+
+        // Leaving Voice Mode also disarms any lingering utterance.
+        await voice.submitSimulatedSpeech("hold this one")
+        _ = await waitUntil { voice.lastUserCaption == "hold this one" }
+        await voice.endVoiceMode()
+        _ = await waitUntil { !voice.isVoiceActive }
+        #expect(voice.activeAgentUtteranceID == nil)
     }
 }

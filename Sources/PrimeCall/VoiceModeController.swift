@@ -163,8 +163,10 @@ public final class VoiceModeController {
     /// like a muted microphone would refuse capture; the real mic gate lands with
     /// the AudioIO wiring.
     public private(set) var isMicMuted = false
-    /// The utterance the agent is currently streaming, for the Interrupt button's
-    /// enabled state (barge-in, I3).
+    /// The utterance the agent is currently streaming or draining, for the
+    /// Interrupt button's armed state (barge-in, I3). It stays armed after
+    /// `agentSpeechEnded` — the tail is still playing — and is disarmed only by
+    /// `playbackDrained` (I4), a barge-in truncation, or leaving Voice Mode.
     public private(set) var activeAgentUtteranceID: UtteranceID?
     /// Compact TaskBoard projection for the Voice Bar and the floating pill.
     public private(set) var taskBoardEntries: [TaskBoardEntry] = []
@@ -423,9 +425,11 @@ public final class VoiceModeController {
             case .agentSpeechDelta(_, let text):
                 lastAgentCaption = text
             case .agentSpeechStarted(let utteranceID, _):
-                activeAgentUtteranceID = utteranceID
-            case .agentSpeechEnded:
-                activeAgentUtteranceID = nil
+                // A late-arriving start (for example racing the exit transition)
+                // must not re-arm an utterance in Text Mode.
+                if case .voice = state.session.mode {
+                    activeAgentUtteranceID = utteranceID
+                }
             default:
                 break
             }
@@ -434,6 +438,12 @@ public final class VoiceModeController {
             if case .agentSpeechEnded(let utteranceID) = foregroundEvent {
                 deferredEvents.append(.audio(.playbackDrained(utteranceID: utteranceID)))
             }
+        }
+        // The utterance stays armed (interrupt-able) while it streams or drains;
+        // only the drained audio event (I4) disarms it here.
+        if case .audio(.playbackDrained(let utteranceID)) = timestamped.event,
+           activeAgentUtteranceID == utteranceID {
+            activeAgentUtteranceID = nil
         }
 
         updateProjections()
@@ -459,6 +469,9 @@ public final class VoiceModeController {
         activeSegmentID = state.voice?.segmentID
         isHoldingDispatch = state.voice?.heldDispatch != nil
         taskBoardEntries = state.voice?.taskBoard.entries ?? []
+        if state.voice == nil {
+            activeAgentUtteranceID = nil
+        }
         pendingComposerDraft = reducer.pendingComposerDraft
         switch state.voice?.floor {
         case nil: floorBadge = .inactive
@@ -504,6 +517,9 @@ public final class VoiceModeController {
 
             case .truncate(let utteranceID):
                 try? await foreground?.truncate(utteranceID: utteranceID)
+                if activeAgentUtteranceID == utteranceID {
+                    activeAgentUtteranceID = nil
+                }
 
             case .startCapture, .stopCapture, .duckPlayback, .flushPlayback:
                 // Typed mode has no audio hardware; the AudioIO engine lands in M4.
