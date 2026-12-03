@@ -6,7 +6,7 @@ import DaemonKit
 import VoiceProviders
 
 // CLI entrypoint for live spikes (S1-S3) and deterministic ledger/sidecar replay
-// (requirements A1, A7). Scaffold smoke checks plus the Spike S2 realtime probe.
+// (requirements A1, A7). Scaffold smoke checks plus the Spike S1/S2 probes.
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 
@@ -23,11 +23,16 @@ case "--help", "-h":
     prime-call-probe - spike and replay CLI for Prime Call (scaffold)
 
     USAGE: prime-call-probe [--version] [--smoke]
+           prime-call-probe daemon-spike [--socket <path>] [--model <p/m>] [--only <name>[,<name>...]]
            prime-call-probe realtime-spike [--model <id>] [--voice <name>] [--timeout <seconds>]
 
     Options:
       --version   Print the CallCore version.
       --smoke     Print one line per linked module.
+      daemon-spike
+                  Run the Spike S1 daemon v7 protocol checks (issue #2) against the
+                  local Prime Agent daemon. Creates and destroys its own throwaway
+                  session. See `daemon-spike --help`.
       realtime-spike
                   Run the Spike S2 client-arbitration checks (issue #3) against an
                   OpenAI-Realtime compatible endpoint configured via PRIME_CALL_REALTIME_URL
@@ -43,6 +48,9 @@ case "--version":
 case nil, "--smoke":
     printSmoke()
     exit(0)
+
+case "daemon-spike":
+    exit(DaemonSpike.run(Array(arguments.dropFirst())))
 
 case "realtime-spike":
     exit(await RealtimeSpike.run(Array(arguments.dropFirst())))

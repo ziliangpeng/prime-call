@@ -45,9 +45,10 @@
 - **Foreground tools = user intents** (5 tools; never raw daemon verbs):
   - `start_task(instruction, title)` → `prompt` (Idle) or `follow_up` (Running)
   - `update_task(instruction)` → `prompt` (Idle) or `steer` (Running)
-  - `cancel_task()` → no-op (Idle) or `abort` (Running, pending S1)
+  - `cancel_task()` → no-op (Idle) or `abort_and_clear_queue` + `resume_queue` (Running, resolved by S1)
   - `get_status()` → returns TaskBoard + undelivered announcements
-  - `ask_about_result(question)` → `side_question` (if S1 proves it) or text LLM over stored final text
+  - `ask_about_result(question)` → `start_side_question` with `side_question_event` frames (proved by S1;
+    `previousTurns` optional)
   - Every tool returns immediately (`{"status": "dispatched"}`); tools never block on the Background Agent.
 - **Provider priority (`pc-001`)**:
   - M5 first voice engine = **F1 (OpenAI-Realtime dialect only, client-arbitrated)**, gated by **Spike S2**
@@ -66,6 +67,9 @@
   - When the Background Agent delegates a heavy task via `rlm.spawn` and yields, `SessionCore` tracks the
     spawned child IDs. A subsequent parent turn woken by a tracked child's progress or completion is treated
     as a **tracked task milestone / final** and spoken normally.
+  - Verified wake signals (S1, `docs/spike-s1-daemon.md`): `rlm_child_update` events (with `answerPreview`
+    on settle) identify the child; the wake turn's `session_action_update.active.label` starts with
+    `[child-exited: ...]` (no-reply child) or arrives as a child `agent_message` custom message.
   - Unrelated self-woken turns (e.g., standing heartbeats) are classified as `unsolicited` and go to the
     timeline + pill badge only (spoken only at `chatty` verbosity).
 - **SpeechQueue pacing (PROPOSED starting values, tuned in M3)**:
