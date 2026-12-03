@@ -58,6 +58,9 @@ private final class PushToTalkMockForeground: TypedSpeechForegroundVoice, AudioF
     /// until it is truncated: a streaming utterance stays interrupt-able with
     /// zero timing dependence.
     var holdUtteranceOpen = false
+    /// Artificial delay inside `truncate`, simulating a real provider round
+    /// trip so a release can be scripted to arrive mid-barge-in.
+    var truncateDelay: Duration = .zero
 
     private var submissions: [Data] = []
     private var truncates: [UtteranceID] = []
@@ -93,6 +96,9 @@ private final class PushToTalkMockForeground: TypedSpeechForegroundVoice, AudioF
     func speak(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async throws {}
 
     func truncate(utteranceID: UtteranceID) async throws {
+        if truncateDelay > .zero {
+            try? await Task.sleep(for: truncateDelay)
+        }
         withLock { truncates.append(utteranceID) }
     }
 
@@ -369,7 +375,7 @@ struct PushToTalkControllerTests {
         #expect(!voice.isPushToTalkActive)
         // endPushToTalk without a hold: a no-op (and no foreground exists yet).
         await voice.endPushToTalk()
-        #expect(box.mock?.audioSubmissions.isEmpty != false)
+        #expect(box.mock?.audioSubmissions.isEmpty ?? true)
 
         await enterVoice(voice)
         let mock = try #require(box.mock)
@@ -417,6 +423,82 @@ struct PushToTalkControllerTests {
         for _ in 0..<5 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
         #expect(wiring.micBuffer.sampleCount == 0)
         #expect(mock.audioSubmissions.isEmpty)
+    }
+
+    // MARK: Press/release race (B3): the hold arms before any await
+
+    @Test func quickTapDuringSlowBargeInNeverLeavesTheGateOpen() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        let mock = try #require(box.mock)
+
+        await voice.submitSimulatedSpeech("Draft the release notes")
+        let speaking = await waitUntil { voice.floorBadge == .speaking && voice.activeAgentUtteranceID != nil }
+        #expect(speaking)
+
+        // A slow provider truncate: the barge-in round trip stays in flight
+        // long enough for a quick tap's release to arrive mid-begin.
+        mock.truncateDelay = .milliseconds(300)
+        let beginTask = Task { await voice.beginPushToTalk() }
+
+        // The hold arms synchronously, before the truncate round trip.
+        let armed = await waitUntil { voice.isPushToTalkActive }
+        #expect(armed, "the hold is armed before the barge-in await")
+
+        // The release arrives while the truncate is still in flight.
+        await voice.endPushToTalk()
+        #expect(!voice.isPushToTalkActive)
+        await beginTask.value
+        #expect(!voice.isPushToTalkActive, "no stuck hold after the quick tap")
+
+        // The gate is closed and stays closed; the barge-in did complete and
+        // the (empty) tap never dispatched anything.
+        for _ in 0..<5 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        #expect(wiring.micBuffer.sampleCount == 0)
+        #expect(mock.truncatedUtterances.count == 1)
+        #expect(mock.audioSubmissions.isEmpty)
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    @Test func concurrentBeginsArmOnlyOnceAndNeverWipeCapturedAudio() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        let mock = try #require(box.mock)
+        mock.truncateDelay = .milliseconds(300)
+
+        await voice.submitSimulatedSpeech("Draft the release notes")
+        let speaking = await waitUntil { voice.floorBadge == .speaking && voice.activeAgentUtteranceID != nil }
+        #expect(speaking)
+
+        // Two input paths press nearly simultaneously (Spacebar + ⌥Space or
+        // the on-screen button): the second must not re-arm or reset.
+        let first = Task { await voice.beginPushToTalk() }
+        let armed = await waitUntil { voice.isPushToTalkActive }
+        #expect(armed)
+        await voice.beginPushToTalk()
+        #expect(voice.isPushToTalkActive, "still the same single hold")
+
+        // 120 ms of speech (12 frames) captured, not wiped by the second press.
+        for _ in 0..<12 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        #expect(wiring.micBuffer.sampleCount == 12 * 240, "captured audio was not wiped")
+
+        await voice.endPushToTalk()
+        await first.value
+        #expect(!voice.isPushToTalkActive)
+        #expect(mock.audioSubmissions.count == 1, "one hold, one dispatch")
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
     }
 
     // MARK: Hands-free unchanged
@@ -564,5 +646,81 @@ struct SpacebarPushToTalkMonitorTests {
         #expect(monitor.isRunning)
         monitor.stop()
         #expect(!monitor.isRunning)
+    }
+
+    // MARK: B1 — a keyUp always ends an active hold
+
+    @Test func keyUpReleasesHoldEvenWhenTextEditingGainedFocusMidHold() {
+        let taps = Tap()
+        var textEditingFocused = false
+        let monitor = SpacebarPushToTalkMonitor(
+            onPress: { taps.add(1) },
+            onRelease: { taps.add(-1) },
+            textEditingHasFocus: { textEditingFocused }
+        )
+        monitor.start()
+
+        // Press outside any text field: the hold begins.
+        #expect(monitor.handle(keyEvent(type: .keyDown)) == nil)
+        #expect(monitor.isPressActive)
+
+        // Mid-hold the user clicks the composer (a text field gains focus).
+        textEditingFocused = true
+        // A keyDown in a text field still passes through (typing).
+        let typed = keyEvent(type: .keyDown)
+        #expect(monitor.handle(typed) === typed)
+        #expect(monitor.isPressActive)
+
+        // The keyUp must still end the hold — passing it through would leave
+        // the capture gate open and later dispatch everything buffered since
+        // the press.
+        #expect(monitor.handle(keyEvent(type: .keyUp)) == nil)
+        #expect(!monitor.isPressActive)
+        #expect(taps.total == 0)
+
+        monitor.stop()
+    }
+
+    // MARK: B2 — losing app focus / key window force-releases the hold
+
+    @Test func appDeactivationAndKeyWindowResignReleaseActiveHold() {
+        let taps = Tap()
+        let monitor = SpacebarPushToTalkMonitor(
+            onPress: { taps.add(1) },
+            onRelease: { taps.add(-1) }
+        )
+        monitor.start()
+
+        #expect(monitor.handle(keyEvent(type: .keyDown)) == nil)
+        #expect(monitor.isPressActive)
+
+        // The app loses focus (cmd-tab, clicking another app): the Space keyUp
+        // goes to the other app and never reaches this monitor — the hold must
+        // force-release so the capture gate cannot stay open.
+        NotificationCenter.default.post(
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+        #expect(!monitor.isPressActive)
+        #expect(taps.total == 0)
+
+        // Same for key-window resignation (sheet, panel taking key).
+        #expect(monitor.handle(keyEvent(type: .keyDown)) == nil)
+        #expect(monitor.isPressActive)
+        NotificationCenter.default.post(
+            name: NSWindow.didResignKeyNotification,
+            object: nil
+        )
+        #expect(!monitor.isPressActive)
+        #expect(taps.total == 0)
+
+        // With no active hold, the notifications are harmless no-ops.
+        NotificationCenter.default.post(
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+        #expect(taps.total == 0)
+
+        monitor.stop()
     }
 }

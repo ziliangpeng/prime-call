@@ -263,6 +263,10 @@ struct PushToTalkHoldButton: View {
                 }
         )
         .help(active ? "Release to send your speech" : "Hold Space (or press and hold here) to talk")
+        .accessibilityElement()
+        .accessibilityLabel(active ? "Listening, release to send" : "Hold to talk")
+        .accessibilityHint("Press and hold to capture speech; release to send it")
+        .accessibilityAddTraits(.isButton)
     }
 }
 

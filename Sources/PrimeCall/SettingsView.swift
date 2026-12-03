@@ -120,7 +120,7 @@ public struct SettingsView: View {
         } header: {
             Text("Voice Input")
         } footer: {
-            Text("Push-to-Talk captures audio only while you hold Space (or ⌥Space), so laptop speakers and ambient alerts never interrupt the agent. Hands-Free keeps the microphone open with automatic voice detection.")
+            Text("Push-to-Talk captures audio only while you hold Space (or ⌥Space), so laptop speakers and ambient alerts never interrupt the agent. Hands-Free keeps the microphone open with automatic voice detection. Applies from the next Voice segment.")
         }
     }
 

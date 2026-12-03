@@ -486,20 +486,28 @@ public final class VoiceModeController {
     static let pushToTalkMinimumPCMBytes = 4_800
 
     /// Begins a push-to-talk hold (Space / ⌥Space down, or the on-screen
-    /// button pressed). If the agent is speaking, this barges in at once
-    /// (I3: flush playback, truncate the utterance), then opens the capture
-    /// gate — only audio from this moment on is captured — and hands the
-    /// floor to the user.
+    /// button pressed). The hold arms synchronously — buffer reset, gate open,
+    /// flag set — before the first `await`, so a quick tap's release (or a
+    /// second press from another input path) can never race past the arming
+    /// and leave the gate stuck open. If the agent is speaking, the barge-in
+    /// (I3: flush playback, truncate the utterance) runs next as an awaited
+    /// round trip; audio captured during it is the user's speech from press
+    /// time on, which is exactly what should be captured. A draining tail
+    /// with the floor already `.thinking`/`.draining` is NOT flushed — the
+    /// same window hands-free VAD has; only a confirmed press interrupts.
     public func beginPushToTalk() async {
         guard isVoiceActive, inputMode == .pushToTalk, !isMicMuted, !isPushToTalkActive else {
             return
         }
-        if activeAgentUtteranceID != nil {
-            await interruptSpeaking()
-        }
+        // Arm before any await (see above): everything below this line is
+        // interruptible, and `endPushToTalk`'s guard must already see an
+        // armed hold when a release arrives mid-barge-in.
         audio?.micBuffer.reset()
         audio?.micBuffer.setCaptureGate(true)
         isPushToTalkActive = true
+        if activeAgentUtteranceID != nil {
+            await interruptSpeaking()
+        }
         await process(.audio(.speechOnset))
     }
 
@@ -515,7 +523,13 @@ public final class VoiceModeController {
         let pcm = audio?.micBuffer.collect() ?? Data()
         await process(.audio(.speechEnded))
         guard !isMicMuted, pcm.count >= Self.pushToTalkMinimumPCMBytes else { return }
-        guard let provider = foreground as? any AudioForegroundVoice else { return }
+        guard let provider = foreground as? any AudioForegroundVoice else {
+            // The user spoke but there is no audio-capable provider to send
+            // to (segment ending, typed-only provider): surface it instead of
+            // silently dropping the hold.
+            lastError = "Voice provider is not accepting audio right now."
+            return
+        }
         do {
             try await provider.sendUserAudio(pcm)
         } catch {
