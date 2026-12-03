@@ -19,7 +19,11 @@ let package = Package(
             name: "prime-call-probe",
             dependencies: ["CallCore", "DaemonKit", "VoiceProviders", "AudioIO"]
         ),
-        .testTarget(name: "CallCoreTests", dependencies: ["CallCore"]),
+        .testTarget(
+            name: "CallCoreTests",
+            dependencies: ["CallCore"],
+            resources: [.copy("Fixtures/Scenarios")]
+        ),
         .testTarget(name: "DaemonKitTests", dependencies: ["DaemonKit"]),
         .testTarget(name: "VoiceProvidersTests", dependencies: ["VoiceProviders"]),
         .testTarget(name: "AudioIOTests", dependencies: ["AudioIO"]),

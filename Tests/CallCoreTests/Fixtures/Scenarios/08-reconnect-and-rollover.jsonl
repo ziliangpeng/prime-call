@@ -1,0 +1,29 @@
+{"t":0,"worker":{"connected":{}}}
+{"t":100,"ui":{"voiceModeRequested":{}}}
+{"t":120,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":500,"audio":{"speechOnset":{}}}
+{"t":900,"fg":{"userSpeechFinal":{"utteranceID":"fg-1","transcript":"File the weekly report"}}}
+{"t":1000,"fg":{"toolCall":{"name":"start_task","argumentsJSON":"{\"instruction\": \"File the weekly report\"}"}}}
+{"t":1100,"fg":{"agentSpeechStarted":{"utteranceID":"fg-2","kind":"smallTalk"}}}
+{"t":1300,"fg":{"agentSpeechEnded":{"utteranceID":"fg-2"}}}
+{"t":1500,"audio":{"playbackDrained":{"utteranceID":"fg-2"}}}
+{"t":2200,"timer":{"settleWindowElapsed":{}}}
+{"t":2600,"worker":{"turnStarted":{"turnID":"wturn-1","wokenBy":{"userTurn":{"turnID":"turn-1"}}}}}
+{"t":3000,"worker":{"transcriptAppended":{"_0":{"id":"msg-1","seq":1,"role":"assistant","text":"Compiling the report.","at":{"millisecondsSinceEpoch":3000},"taskID":"task-1","turnID":"wturn-1"}}}}
+{"t":4000,"fg":{"disconnected":{"reason":"socket closed"}}}
+{"t":4020,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":4100,"worker":{"transcriptAppended":{"_0":{"id":"msg-1","seq":1,"role":"assistant","text":"Compiling the report.","at":{"millisecondsSinceEpoch":4100},"taskID":"task-1","turnID":"wturn-1"}}}}
+{"t":4150,"worker":{"turnStarted":{"turnID":"wturn-1","wokenBy":{"userTurn":{"turnID":"turn-1"}}}}}
+{"t":5000,"worker":{"transcriptAppended":{"_0":{"id":"msg-2","seq":2,"role":"assistant","text":"Report drafted.","at":{"millisecondsSinceEpoch":5000},"taskID":"task-1","turnID":"wturn-1"}}}}
+{"t":6000,"worker":{"turnEnded":{"turnID":"wturn-1","finalText":"Report filed and shared."}}}
+{"t":6100,"fg":{"agentSpeechStarted":{"utteranceID":"utt-1","kind":"final"}}}
+{"t":6500,"fg":{"agentSpeechEnded":{"utteranceID":"utt-1"}}}
+{"t":6800,"audio":{"playbackDrained":{"utteranceID":"utt-1"}}}
+{"t":3304020,"timer":{"rolloverDue":{"segmentID":"seg-2"}}}
+{"t":3304040,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":3305000,"audio":{"speechOnset":{}}}
+{"t":3305400,"fg":{"userSpeechFinal":{"utteranceID":"fg-3","transcript":"What is the status of the report?"}}}
+{"t":3305500,"fg":{"toolCall":{"name":"get_status","argumentsJSON":"{}"}}}
+{"t":3305600,"fg":{"agentSpeechStarted":{"utteranceID":"fg-4","kind":"smallTalk"}}}
+{"t":3305900,"fg":{"agentSpeechEnded":{"utteranceID":"fg-4"}}}
+{"t":3306100,"audio":{"playbackDrained":{"utteranceID":"fg-4"}}}

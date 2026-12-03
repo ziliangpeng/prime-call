@@ -1,0 +1,10 @@
+{"t":0,"worker":{"connected":{}}}
+{"t":100,"ui":{"voiceModeRequested":{}}}
+{"t":120,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":500,"audio":{"speechOnset":{}}}
+{"t":900,"fg":{"userSpeechFinal":{"utteranceID":"fg-1","transcript":"Summarize the deploy notes please"}}}
+{"t":1000,"fg":{"toolCall":{"name":"start_task","argumentsJSON":"{\"instruction\": \"Summarize the deploy notes please\"}"}}}
+{"t":1500,"ui":{"textModeRequested":{}}}
+{"t":2000,"worker":{"turnStarted":{"turnID":"wturn-1","wokenBy":{"userTurn":{"turnID":"turn-1"}}}}}
+{"t":2500,"worker":{"transcriptAppended":{"_0":{"id":"msg-1","seq":1,"role":"assistant","text":"Reading the deploy notes.","at":{"millisecondsSinceEpoch":2500},"taskID":"task-1","turnID":"wturn-1"}}}}
+{"t":3000,"worker":{"turnEnded":{"turnID":"wturn-1","finalText":"Summary: three fixes shipped today."}}}
