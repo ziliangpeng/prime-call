@@ -54,17 +54,18 @@ private final class PipelineEventBox: @unchecked Sendable {
         let accepted = wiring.enqueue(utteranceID: utterance, pcm: samples)
         wiring.endUtterance(utteranceID: utterance)
 
-        // Render until the pipeline reports the utterance drained. Offline
-        // rendering is CPU-bound (not real time), so this is fast; the loop
-        // is hard-bounded (deadline + idle-cycle cap) so a broken wiring
-        // fails in seconds instead of hanging.
+        // Render until the pipeline reports the utterance drained. The feeder
+        // is driven EXPLICITLY (wiring.feed(), serialized with the background
+        // task by the feeder gate), so the test never depends on the 10 ms
+        // background tick or wall-clock timing; the idle-batch cap only
+        // guards against an infinite loop on a broken wiring.
         var rendered: [Float32] = []
         var drainedEvents: [AudioEvent] = []
         var playedAtDrain = 0
         var pulledEvents = 0
         var idleBatches = 0
-        let deadline = Date().addingTimeInterval(20)
-        while Date() < deadline, drainedEvents.isEmpty, idleBatches < 600 {
+        while drainedEvents.isEmpty, idleBatches < 600 {
+            wiring.feed()
             let playedBefore = wiring.pipeline.player.playedSamples
             rendered += (try? wiring.pipeline.renderCycles(8)) ?? []
             idleBatches = wiring.pipeline.player.playedSamples > playedBefore ? 0 : idleBatches + 1
@@ -176,6 +177,48 @@ private final class PipelineEventBox: @unchecked Sendable {
                 "every chunk rendered exactly once, in append (call) order")
     }
 
+    /// The provider's end-of-stream lands BEFORE the coordinator's epoch-open
+    /// effect (controller step interleaving at an await): the epoch open must
+    /// not resurrect the ended FIFO — playbackDrained still fires exactly
+    /// once, after the full body rendered (review nit 1, issue #34).
+    @Test func endUtteranceBeforeTheEpochOpensStillDrainsOnce() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let utterance = UtteranceID("utt-end-first")
+        let samples = patternPCM(24_000)
+        let box = PipelineEventBox(wiring.pipeline.events.makeAsyncIterator())
+
+        // The whole body — including its end-of-stream — arrives before any
+        // epoch exists for it.
+        #expect(wiring.enqueue(utteranceID: utterance, pcm: samples) == samples.count)
+        wiring.endUtterance(utteranceID: utterance)
+        await wiring.setPlaybackEpoch(utteranceID: utterance)
+
+        var rendered: [Float32] = []
+        var drained = false
+        var pulled = 0
+        var idleBatches = 0
+        while !drained, idleBatches < 600 {
+            wiring.feed()
+            let playedBefore = wiring.pipeline.player.playedSamples
+            rendered += (try? wiring.pipeline.renderCycles(8)) ?? []
+            idleBatches = wiring.pipeline.player.playedSamples > playedBefore ? 0 : idleBatches + 1
+            let emitted = Int(wiring.pipeline.emittedEventCount)
+            while pulled < emitted {
+                guard let event = await box.iterator.next() else { break }
+                pulled += 1
+                if case .playbackDrained(let id) = event, id == utterance {
+                    drained = true
+                }
+            }
+        }
+
+        #expect(drained,
+                "playbackDrained must fire even when endUtterance precedes the epoch open")
+        #expect(nonzero(rendered) == expectedRendered(samples),
+                "every sample still rendered in order")
+        #expect(wiring.fifoSampleCount == 0)
+    }
+
     /// Truncate mid-utterance (I3): no further samples of that id render, no
     /// playbackDrained for it, and the FIFO is freed at once.
     @Test func truncateMidUtteranceStopsPlaybackAndNeverReportsDrained() async throws {
@@ -187,13 +230,15 @@ private final class PipelineEventBox: @unchecked Sendable {
         _ = wiring.enqueue(utteranceID: utterance, pcm: samples)
         wiring.endUtterance(utteranceID: utterance)
 
-        // Play some (bounded wait for the feeder to move samples into the
-        // ring), then truncate.
+        // Play some, then truncate. The feeder is driven explicitly, so the
+        // wait for playback progress is deterministic (counter-bounded, no
+        // wall clock, no dependence on the 10 ms background tick).
         var played: [Float32] = []
-        let progressDeadline = Date().addingTimeInterval(5)
-        while wiring.pipeline.player.playedSamples == 0, Date() < progressDeadline {
+        var progressAttempts = 0
+        while wiring.pipeline.player.playedSamples == 0, progressAttempts < 500 {
+            wiring.feed()
             played += (try? wiring.pipeline.renderCycles(4)) ?? []
-            try? await Task.sleep(for: .milliseconds(10))
+            progressAttempts += 1
         }
         let playedBefore = wiring.pipeline.player.playedSamples
         #expect(playedBefore > 0)
@@ -251,8 +296,8 @@ private final class PipelineEventBox: @unchecked Sendable {
         var pulled = 0
         var idleBatches = 0
         let box = PipelineEventBox(wiring.pipeline.events.makeAsyncIterator())
-        let deadline = Date().addingTimeInterval(20)
-        while Date() < deadline, idleBatches < 600 {
+        while idleBatches < 600 {
+            wiring.feed()
             let playedBefore = wiring.pipeline.player.playedSamples
             rendered += (try? wiring.pipeline.renderCycles(8)) ?? []
             idleBatches = wiring.pipeline.player.playedSamples > playedBefore ? 0 : idleBatches + 1

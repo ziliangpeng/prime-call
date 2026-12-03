@@ -483,6 +483,9 @@ struct SettingsVoiceWiringTests {
         var rendered: [Float32] = []
         let drained = await waitUntil(timeout: 6) {
             if voice.floorBadge == .open { return true }
+            // Drive the playback feeder explicitly so the drain does not
+            // depend on the background 10 ms tick (issue #34 test hygiene).
+            wiring.feed()
             rendered.append(contentsOf: (try? wiring.pipeline.renderCycle()) ?? [])
             return false
         }

@@ -485,12 +485,18 @@ open class VoiceAudioWiring: @unchecked Sendable {
         dropped.withLock { $0.removeAll { $0 == utteranceID } }
         fifo.withLock { state in
             if state.utteranceID != utteranceID {
+                // Fresh claim only: a brand-new FIFO for this id. An EXISTING
+                // FIFO keeps its `ended` flag — the provider's end-of-stream
+                // may already have landed (endUtterance before the epoch-open
+                // effect ran); resetting it here would resurrect the stream
+                // and playbackDrained would never fire (review nit 1,
+                // issue #34).
                 state.utteranceID = utteranceID
                 state.samples.removeAll()
                 state.head = 0
+                state.ended = false
                 state.generation &+= 1
             }
-            state.ended = false
         }
     }
 
