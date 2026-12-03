@@ -26,8 +26,10 @@ Responsibilities:
 ## PR2. Background Agent Voice-Mode Envelope (Per-Message, Zero Format Bleed) — PROPOSED
 
 Each **voice-origin** message sent to the Background Agent carries a compact, self-contained one-line
-envelope (preferred via hidden `prefixMessages` / `customMessage` if S1 supports it; fallback visible
-one-line header). **Typed messages never carry this envelope (I12).**
+envelope, delivered hidden via `prompt`'s `customMessage` field with `display: false` (verified by S1:
+`customMessage` reaches model context without any visible transcript entry and persists across turns;
+`prefixMessages` is silently ignored by the daemon and must not be used). **Typed messages never carry
+this envelope (I12).**
 
 Envelope content:
 - `[voice · speech-to-text, may contain errors · user is listening: stay interactive as orchestrator — delegate heavy/multi-step work to subagents immediately and yield; give one short plain sentence before each major step]`
