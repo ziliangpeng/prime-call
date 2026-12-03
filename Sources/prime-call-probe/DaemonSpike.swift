@@ -316,13 +316,13 @@ struct SpikeHarness {
             if let record = records.last(where: { record in
                 guard let event = record.sessionEvent,
                       event["type"] as? String == "message_end",
-                      let message = TranscriptMessage.fromEvent(event),
+                      let message = WireTranscriptMessage.fromEvent(event),
                       message.role == "assistant",
                       let content = message.textContent,
                       content.contains(marker) else { return false }
                 return true
             }) {
-                return TranscriptMessage.fromEvent(record.sessionEvent!)!.textContent ?? ""
+                return WireTranscriptMessage.fromEvent(record.sessionEvent!)!.textContent ?? ""
             }
             if let failure = records.last(where: { record in
                 guard let event = record.sessionEvent,
@@ -551,7 +551,7 @@ struct SteerScenario {
         let steerEcho = since.first { record in
             guard let event = record.sessionEvent,
                   event["type"] as? String == "message_end",
-                  let message = TranscriptMessage.fromEvent(event) else { return false }
+                  let message = WireTranscriptMessage.fromEvent(event) else { return false }
             return message.role == "user" && (message.textContent ?? "").contains("PINEAPPLE")
         }
         if let steerEcho {
@@ -700,7 +700,7 @@ struct CustomMessageScenario {
         let visibleEchoes = harness.connection.snapshotRecords().compactMap { record -> String? in
             guard let event = record.sessionEvent,
                   event["type"] as? String == "message_end",
-                  let message = TranscriptMessage.fromEvent(event) else { return nil }
+                  let message = WireTranscriptMessage.fromEvent(event) else { return nil }
             return message.role
         }
         harness.log("transcript roles seen live: \(visibleEchoes.joined(separator: " "))")
@@ -787,7 +787,7 @@ struct ChildSpawnScenario {
             harness.log("parent could not report the child answer")
         }
         for record in harness.eventLogSince(noticeIndex) where record.frameType == "message_end" {
-            if let message = record.sessionEvent.flatMap({ TranscriptMessage.fromEvent($0) }),
+            if let message = record.sessionEvent.flatMap({ WireTranscriptMessage.fromEvent($0) }),
                message.customType == "rlm_child_terminal_notice" {
                 sawNoticeEvent = true
                 var line = record.rawLine
@@ -825,7 +825,7 @@ struct ChildSpawnScenario {
         let wakeRecord = try harness.connection.waitForRecord(timeout: 180) { record in
             guard let event = record.sessionEvent,
                   event["type"] as? String == "message_end",
-                  let message = TranscriptMessage.fromEvent(event) else { return false }
+                  let message = WireTranscriptMessage.fromEvent(event) else { return false }
             return message.customType == "agent_message" && (message.content ?? "").contains("CHILD-TWO")
         }
         var wakeLine = wakeRecord.rawLine
