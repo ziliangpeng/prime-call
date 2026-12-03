@@ -6,7 +6,7 @@ import DaemonKit
 import VoiceProviders
 
 // CLI entrypoint for live spikes (S1-S3) and deterministic ledger/sidecar replay
-// (requirements A1, A7). Scaffold smoke checks plus the Spike S1/S2 probes.
+// (requirements A1, A7). Scaffold smoke checks plus the Spike S1/S2/S3 probes.
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 
@@ -20,11 +20,12 @@ func printSmoke() {
 switch arguments.first {
 case "--help", "-h":
     print("""
-    prime-call-probe - spike and replay CLI for Prime Call (scaffold)
+    prime-call-probe - spike and replay CLI for Prime Call
 
     USAGE: prime-call-probe [--version] [--smoke]
            prime-call-probe daemon-spike [--socket <path>] [--model <p/m>] [--only <name>[,<name>...]]
            prime-call-probe realtime-spike [--model <id>] [--voice <name>] [--timeout <seconds>]
+           prime-call-probe audio-spike <mode> [--seconds N]
 
     Options:
       --version   Print the CallCore version.
@@ -37,6 +38,8 @@ case "--help", "-h":
                   Run the Spike S2 client-arbitration checks (issue #3) against an
                   OpenAI-Realtime compatible endpoint configured via PRIME_CALL_REALTIME_URL
                   and PRIME_CALL_API_KEY. See `realtime-spike --help`.
+      audio-spike Spike S3 measurements (formats, flush, route-change, speaker-echo);
+                  run 'prime-call-probe audio-spike' for the mode list.
       --help      Show this help.
     """)
     exit(0)
@@ -54,6 +57,9 @@ case "daemon-spike":
 
 case "realtime-spike":
     exit(await RealtimeSpike.run(Array(arguments.dropFirst())))
+
+case "audio-spike":
+    exit(AudioSpike.run(Array(arguments.dropFirst())))
 
 default:
     FileHandle.standardError.write("prime-call-probe: unknown option(s): \(arguments.joined(separator: " "))\n".data(using: .utf8)!)
