@@ -103,6 +103,10 @@ public struct WorkerDistiller: Equatable, Sendable, Codable {
     public private(set) var turnTaskIDs: [TurnID: TaskID] = [:]
     /// Children that reported completion.
     public private(set) var completedChildren: Set<ChildID> = []
+    /// Worker turns whose `turnEnded` was already distilled. A reconnect replays
+    /// daemon events; a replayed `turnEnded` must never distill a second
+    /// announcement (I8).
+    public private(set) var endedTurns: Set<TurnID> = []
     /// Highest transcript sequence number seen.
     public private(set) var latestSeq: Int64 = 0
 
@@ -194,11 +198,15 @@ public struct WorkerDistiller: Equatable, Sendable, Codable {
     }
 
     /// Classifies one `turnEnded`, using the wake reason recorded at `turnStarted`.
+    /// Idempotent (I8): a replayed `turnEnded` for an already-distilled turn
+    /// distills to nothing.
     private mutating func distillTurnEnded(
         turnID: TurnID,
         finalText: String,
         session: SessionState
     ) -> Distillation {
+        guard !endedTurns.contains(turnID) else { return .nothing }
+        endedTurns.insert(turnID)
         let wake = turnWakeReasons.removeValue(forKey: turnID)
         let taskID = turnTaskIDs.removeValue(forKey: turnID)
         let needsUser = Self.needsUserHint(finalText: finalText)

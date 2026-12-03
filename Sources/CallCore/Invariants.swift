@@ -1,6 +1,7 @@
 import Foundation
 
 /// All 15 architectural invariants (`requirements/architecture.md` A5).
+/// Each checker rule below maps 1:1 onto the A5 definition carrying the same number.
 public enum InvariantID: String, Equatable, Sendable, Codable, CaseIterable {
     case i1 = "I1"
     case i2 = "I2"
@@ -34,20 +35,30 @@ public struct InvariantViolation: Equatable, Sendable, Codable, CustomStringConv
     }
 }
 
-/// Optional audio/runtime trace metadata supplied to check audio-plane invariants I1–I4 & I9.
+/// Optional audio/runtime trace metadata supplied to check the audio-plane
+/// invariants (I1, I2, I3, I9): what the player and provider actually did during
+/// this step. Everything here is observed by the runtime, not derived from state.
 public struct TransitionObservation: Equatable, Sendable {
+    /// Playback epochs that actually emitted audio frames during this step (I1).
     public var emittedPlaybackEpochs: [UtteranceID]
+    /// The epoch the atomic player currently accepts frames for (I1).
     public var activeAudioEpoch: UtteranceID?
-    public var localVADOwned: Bool
+    /// Whether the foreground provider still had an in-flight response when the step
+    /// began (I2).
+    public var responseInFlight: Bool
+    /// Measured barge-in to playback-flush latency (I3).
     public var flushLatencyMilliseconds: Int64?
+    /// Truncate offset the provider reported (I3).
     public var truncateReportedMilliseconds: Int64?
+    /// Audio actually played when the truncate was issued (I3).
     public var actualPlayedMilliseconds: Int64?
+    /// Foreground tool-call to acknowledgement latency (I9).
     public var toolAckLatencyMilliseconds: Int64?
 
     public init(
         emittedPlaybackEpochs: [UtteranceID] = [],
         activeAudioEpoch: UtteranceID? = nil,
-        localVADOwned: Bool = true,
+        responseInFlight: Bool = false,
         flushLatencyMilliseconds: Int64? = nil,
         truncateReportedMilliseconds: Int64? = nil,
         actualPlayedMilliseconds: Int64? = nil,
@@ -55,7 +66,7 @@ public struct TransitionObservation: Equatable, Sendable {
     ) {
         self.emittedPlaybackEpochs = emittedPlaybackEpochs
         self.activeAudioEpoch = activeAudioEpoch
-        self.localVADOwned = localVADOwned
+        self.responseInFlight = responseInFlight
         self.flushLatencyMilliseconds = flushLatencyMilliseconds
         self.truncateReportedMilliseconds = truncateReportedMilliseconds
         self.actualPlayedMilliseconds = actualPlayedMilliseconds
@@ -63,7 +74,10 @@ public struct TransitionObservation: Equatable, Sendable {
     }
 }
 
-/// Executable verifier for invariants I1–I15 checked after every reducer step.
+/// Executable verifier for the architectural invariants I1-I15
+/// (`requirements/architecture.md` A5), checked after every reducer step in tests
+/// and debug builds. Every rule maps 1:1 onto the A5 definition with the same
+/// number — no renumbering.
 public enum InvariantChecker {
     public static let maxFlushLatencyMilliseconds: Int64 = 100
     public static let maxToolAckLatencyMilliseconds: Int64 = 100
@@ -76,8 +90,25 @@ public enum InvariantChecker {
         observation: TransitionObservation = TransitionObservation()
     ) -> [InvariantViolation] {
         var violations: [InvariantViolation] = []
+        let speaks: [(utteranceID: UtteranceID, kind: UtteranceKind)] = effects.compactMap {
+            if case .speak(let utteranceID, _, let kind) = $0 { return (utteranceID, kind) }
+            return nil
+        }
+        let daemonCommands = effects.filter { eff in
+            if case .daemonCommand = eff { return true }
+            return false
+        }
+        let segmentEnded = effects.contains { eff in
+            if case .sidecarAppend(.segmentEnd) = eff { return true }
+            return false
+        }
+        var drainedUtterance: UtteranceID?
+        if case .audio(.playbackDrained(let utteranceID)) = event.event {
+            drainedUtterance = utteranceID
+        }
 
-        // I1: No audio from a cancelled/old utterance ever plays after flush (epoch match).
+        // I1: Single speaker — the player accepts frames only for the utterance that
+        // owns the floor; audio from a cancelled or older utterance never plays.
         if let activeEpoch = observation.activeAudioEpoch {
             for played in observation.emittedPlaybackEpochs where played != activeEpoch {
                 violations.append(.init(
@@ -87,23 +118,46 @@ public enum InvariantChecker {
             }
         }
 
-        // I2: Floor arbitration / VAD ownership stays local (no server-side VAD takeover).
-        if !observation.localVADOwned {
-            violations.append(.init(
-                invariant: .i2,
-                message: "Audio/floor arbitration ownership left local controller"
-            ))
+        // I2: Single in-flight response — .speak is emitted only when no response is
+        // in flight and the Floor is Thinking/Open; at most one grant per step.
+        if !speaks.isEmpty {
+            if observation.responseInFlight {
+                violations.append(.init(
+                    invariant: .i2,
+                    message: ".speak emitted while another response was still in flight"
+                ))
+            }
+            if let previousFloor = previous.voice?.floor {
+                switch previousFloor {
+                case .open, .thinking:
+                    break
+                default:
+                    violations.append(.init(
+                        invariant: .i2,
+                        message: ".speak emitted while floor was \(previousFloor), not open/thinking"
+                    ))
+                }
+            }
+            if speaks.count > 1 {
+                violations.append(.init(
+                    invariant: .i2,
+                    message: "Multiple .speak effects emitted in one step"
+                ))
+            }
         }
 
-        // I3: Hard barge-in flushes playback within budget (<= 100 ms) and emits flush + truncate when speaking.
+        // I3: Clean interrupt — after confirmed speech, no frame of an older
+        // utterance plays: a confirmed barge-in during agent speech must flush
+        // playback and truncate the provider response within the 100 ms budget, and
+        // the truncate offset must report actually played audio, not buffered audio.
         if case .audio(.bargeInConfirmed) = event.event {
-            if case .agent(let uttID, _) = previous.voice?.floor {
-                let hasFlush = effects.contains(.flushPlayback(utteranceID: uttID))
-                let hasTruncate = effects.contains(.truncate(utteranceID: uttID))
+            if case .agent(let utteranceID, _) = previous.voice?.floor {
+                let hasFlush = effects.contains(.flushPlayback(utteranceID: utteranceID))
+                let hasTruncate = effects.contains(.truncate(utteranceID: utteranceID))
                 if !hasFlush || !hasTruncate {
                     violations.append(.init(
                         invariant: .i3,
-                        message: "bargeInConfirmed during agent speech \(uttID) must emit flushPlayback and truncate"
+                        message: "bargeInConfirmed during agent speech \(utteranceID) must emit flushPlayback and truncate"
                     ))
                 }
             }
@@ -114,89 +168,169 @@ public enum InvariantChecker {
                 ))
             }
         }
-
-        // I4: Truncate timestamp matches actual played audio (not buffered/sent audio).
         if let reported = observation.truncateReportedMilliseconds,
            let actual = observation.actualPlayedMilliseconds,
            reported != actual {
             violations.append(.init(
-                invariant: .i4,
+                invariant: .i3,
                 message: "Truncate reported \(reported) ms != actual played \(actual) ms"
             ))
         }
 
-        // I5: Single Floor owner & VoiceState existence strictly matches Mode.
-        switch next.session.mode {
-        case .voice(let segID):
-            if next.voice == nil {
-                violations.append(.init(invariant: .i5, message: "Mode is .voice(\(segID)) but VoiceState is nil"))
-            } else if next.voice?.segmentID != segID {
-                violations.append(.init(invariant: .i5, message: "VoiceState segmentID mismatch with Mode"))
-            }
-        case .text, .enteringVoice, .exitingVoice:
-            if next.voice != nil {
-                violations.append(.init(invariant: .i5, message: "Mode is \(next.session.mode) but VoiceState is non-nil"))
-            }
-        }
-        let speakEffects = effects.filter { if case .speak = $0 { return true }; return false }
-        if speakEffects.count > 1 {
-            violations.append(.init(invariant: .i5, message: "Multiple concurrent .speak effects emitted in one step"))
-        }
-
-        // I6: 1.2s settle window voids held dispatch if user resumes speaking before settle fires.
-        if case .audio(.speechOnset) = event.event, previous.voice?.heldDispatch != nil {
-            if next.voice?.heldDispatch != nil {
-                violations.append(.init(invariant: .i6, message: "speechOnset did not void pending heldDispatch"))
-            }
-            let dispatchedWorker = effects.contains { if case .daemonCommand = $0 { return true }; return false }
-            if dispatchedWorker {
-                violations.append(.init(invariant: .i6, message: "speechOnset dispatched worker command instead of voiding heldDispatch"))
+        // I4: Heard = delivered — an announcement reaches .delivered only on
+        // audio(.playbackDrained) for that utterance, never on utt_generated or any
+        // other event.
+        if let previousQueue = previous.voice?.speechQueue.announcements,
+           let nextQueue = next.voice?.speechQueue.announcements {
+            let previousDelivered = Set(previousQueue.filter { $0.delivery == .delivered }.map(\.id))
+            let newlyDelivered = nextQueue
+                .filter { $0.delivery == .delivered && !previousDelivered.contains($0.id) }
+                .map(\.id)
+            for utteranceID in newlyDelivered where drainedUtterance != utteranceID {
+                violations.append(.init(
+                    invariant: .i4,
+                    message: "Announcement \(utteranceID) marked .delivered without playbackDrained for it"
+                ))
             }
         }
 
-        // I7: Every daemon command carries a non-empty provenance turnID.
-        for eff in effects {
-            if case .daemonCommand(let turnID, _) = eff, turnID.rawValue.isEmpty {
-                violations.append(.init(invariant: .i7, message: "daemonCommand emitted with empty provenance turnID"))
-            }
-        }
-
-        // I8: Duplicate transcript sequence replay never creates duplicate announcements:
-        // replay idempotency is proven in reducer tests; here the queue must never hold
-        // two announcements with the same utteranceID.
-        if let q = next.voice?.speechQueue.announcements {
-            let ids = q.map(\.id)
-            if Set(ids).count != ids.count {
-                violations.append(.init(invariant: .i8, message: "Duplicate utteranceIDs in SpeechQueue"))
-            }
-        }
-
-        // I9: Tool calls return immediately (<= 100 ms); toolCall never blocks waiting for worker completion.
-        if let ackMs = observation.toolAckLatencyMilliseconds, ackMs > maxToolAckLatencyMilliseconds {
-            violations.append(.init(invariant: .i9, message: "Tool ack latency \(ackMs) ms exceeded \(maxToolAckLatencyMilliseconds) ms"))
-        }
-
-        // I10: Announcement marked .delivered ONLY on audio(.playbackDrained).
-        let isPlaybackDrained: Bool
-        if case .audio(.playbackDrained) = event.event { isPlaybackDrained = true } else { isPlaybackDrained = false }
-        if !isPlaybackDrained, let prevQ = previous.voice?.speechQueue.announcements, let nextQ = next.voice?.speechQueue.announcements {
-            let prevDelivered = Set(prevQ.filter { $0.delivery == .delivered }.map(\.id))
-            let newlyDelivered = nextQ.filter { $0.delivery == .delivered && !prevDelivered.contains($0.id) }
-            if !newlyDelivered.isEmpty {
-                violations.append(.init(invariant: .i10, message: "Announcement marked .delivered without playbackDrained event"))
-            }
-        }
-
-        // I11: Every .speak effect must have a matching .setPlaybackEpoch in the same step (tools: none announcement path).
-        for eff in effects {
-            if case .speak(let uttID, _, _) = eff {
-                if !effects.contains(.setPlaybackEpoch(utteranceID: uttID)) {
-                    violations.append(.init(invariant: .i11, message: "speak(\(uttID)) emitted without matching setPlaybackEpoch"))
+        // I5: No silent loss of finals — every final/error announcement ends as
+        // delivered, partial + re-offer, or not spoken and visible in the transcript.
+        // A durable announcement may leave the pending queue only by draining
+        // (delivered) or by the voice segment ending (not spoken; the daemon
+        // transcript remains the source of truth).
+        if let previousQueue = previous.voice?.speechQueue.announcements {
+            let nextIDs = Set(next.voice?.speechQueue.announcements.map(\.id) ?? [])
+            for announcement in previousQueue where announcement.isDurable && !nextIDs.contains(announcement.id) {
+                if drainedUtterance != announcement.id && !segmentEnded {
+                    violations.append(.init(
+                        invariant: .i5,
+                        message: "Durable announcement \(announcement.id) left the speech queue without draining or a segment end"
+                    ))
                 }
             }
         }
 
-        // I12: Typed composer input NEVER triggers foreground effects (even in Voice Mode).
+        // I6: Causal ordering — per task, announcements follow the transcript
+        // watermark (asOfSeq is monotonic per task), and nothing is spoken for a
+        // task after abort.
+        let taskPhases = Dictionary(uniqueKeysWithValues: next.session.tasks.map { ($0.id, $0.phase) })
+        for speak in speaks {
+            if let announcement = next.voice?.speechQueue.announcements.first(where: { $0.id == speak.utteranceID }),
+               let taskID = announcement.taskID,
+               let phase = taskPhases[taskID],
+               phase == .aborted || phase == .failed {
+                violations.append(.init(
+                    invariant: .i6,
+                    message: "Announcement \(speak.utteranceID) spoken for \(phase) task \(taskID)"
+                ))
+            }
+        }
+        if let previousQueue = previous.voice?.speechQueue.announcements {
+            let previousIDs = Set(previousQueue.map(\.id))
+            var previousMaxSeq: [TaskID: Int64] = [:]
+            for announcement in previousQueue {
+                guard let taskID = announcement.taskID else { continue }
+                previousMaxSeq[taskID] = max(previousMaxSeq[taskID] ?? Int64.min, announcement.asOfSeq)
+            }
+            for announcement in next.voice?.speechQueue.announcements ?? [] where !previousIDs.contains(announcement.id) {
+                guard let taskID = announcement.taskID, let previousMax = previousMaxSeq[taskID] else { continue }
+                if announcement.asOfSeq < previousMax {
+                    violations.append(.init(
+                        invariant: .i6,
+                        message: "Announcement \(announcement.id) watermark \(announcement.asOfSeq) is older than task \(taskID) watermark \(previousMax)"
+                    ))
+                }
+            }
+        }
+
+        // I7: User provenance — every VoiceCore -> Worker command traces to a user
+        // turn or UI action (non-empty turnID; the reducer stamps every command).
+        for eff in effects {
+            if case .daemonCommand(let turnID, _) = eff, turnID.rawValue.isEmpty {
+                violations.append(.init(
+                    invariant: .i7,
+                    message: "daemonCommand emitted with empty provenance turnID"
+                ))
+            }
+        }
+
+        // I8: Reconnect idempotency — replaying any prefix of daemon events never
+        // creates duplicate announcements: the queue never holds two announcements
+        // with the same utteranceID, nor two news announcements (final / error /
+        // milestone) with identical task, kind, text, and transcript watermark.
+        if let queue = next.voice?.speechQueue.announcements {
+            let ids = queue.map(\.id)
+            if Set(ids).count != ids.count {
+                violations.append(.init(
+                    invariant: .i8,
+                    message: "Duplicate utteranceIDs in SpeechQueue"
+                ))
+            }
+            var seenContent: Set<String> = []
+            for announcement in queue where announcement.kind == .final || announcement.kind == .error || announcement.kind == .milestone {
+                let key = "\(announcement.taskID?.rawValue ?? "")|\(announcement.kind.rawValue)|\(announcement.text)|\(announcement.asOfSeq)"
+                if !seenContent.insert(key).inserted {
+                    violations.append(.init(
+                        invariant: .i8,
+                        message: "Duplicate announcement content in SpeechQueue: \(key)"
+                    ))
+                }
+            }
+        }
+
+        // I9: Non-blocking tools — no foreground tool result waits on the Background
+        // Agent; acknowledgement stays inside the 100 ms budget.
+        if let ackMs = observation.toolAckLatencyMilliseconds, ackMs > maxToolAckLatencyMilliseconds {
+            violations.append(.init(
+                invariant: .i9,
+                message: "Tool ack latency \(ackMs) ms exceeded \(maxToolAckLatencyMilliseconds) ms"
+            ))
+        }
+
+        // I10: Settle window — a held dispatch is voided by user speech inside the
+        // 1.2 s window, never dispatched.
+        let isUserSpeech: Bool
+        switch event.event {
+        case .audio(.speechOnset), .audio(.bargeInConfirmed):
+            isUserSpeech = true
+        default:
+            isUserSpeech = false
+        }
+        if isUserSpeech, previous.voice?.heldDispatch != nil {
+            if next.voice?.heldDispatch != nil {
+                violations.append(.init(
+                    invariant: .i10,
+                    message: "User speech inside the settle window did not void the heldDispatch"
+                ))
+            }
+            if !daemonCommands.isEmpty {
+                violations.append(.init(
+                    invariant: .i10,
+                    message: "User speech inside the settle window dispatched a worker command instead of voiding heldDispatch"
+                ))
+            }
+        }
+
+        // I11: Quiet Text Mode — while the mode is .text there is zero mic capture,
+        // zero foreground socket, and zero speech.
+        if case .text = next.session.mode {
+            for eff in effects {
+                switch eff {
+                case .startCapture, .foregroundStart, .speak:
+                    violations.append(.init(
+                        invariant: .i11,
+                        message: "Effect emitted while in Text Mode: \(String(describing: eff))"
+                    ))
+                default:
+                    break
+                }
+            }
+        }
+
+        // I12: Pure typed input — composer messages are sent byte-identical in both
+        // modes with no voice envelope: a composerSubmitted never emits foreground
+        // voice effects.
         if case .ui(.composerSubmitted) = event.event {
             let touchesForeground = effects.contains { eff in
                 switch eff {
@@ -207,37 +341,73 @@ public enum InvariantChecker {
                 }
             }
             if touchesForeground {
-                violations.append(.init(invariant: .i12, message: "Typed composerSubmitted emitted foreground voice effect"))
+                violations.append(.init(
+                    invariant: .i12,
+                    message: "Typed composerSubmitted emitted foreground voice effect"
+                ))
             }
         }
 
-        // I13: Exiting Voice Mode NEVER aborts/stops the Background Agent (emits zero .abort daemon commands).
-        if case .ui(.textModeRequested) = event.event {
-            let abortedWorker = effects.contains { eff in
-                if case .daemonCommand(_, .abort) = eff { return true }
-                return false
+        // I13: Clean mode switch — entering or exiting Voice Mode emits no worker
+        // command, except flushing a held dispatch on the way out.
+        switch event.event {
+        case .ui(.voiceModeRequested):
+            if !daemonCommands.isEmpty {
+                violations.append(.init(
+                    invariant: .i13,
+                    message: "voiceModeRequested emitted a worker command"
+                ))
             }
-            if abortedWorker {
-                violations.append(.init(invariant: .i13, message: "textModeRequested emitted daemon .abort command"))
+        case .ui(.textModeRequested), .foreground(.disconnected):
+            let flushingHeldDispatch = previous.voice?.heldDispatch != nil
+            if !flushingHeldDispatch, !daemonCommands.isEmpty {
+                violations.append(.init(
+                    invariant: .i13,
+                    message: "Voice Mode exit emitted a worker command without a held dispatch to flush"
+                ))
+            }
+            if flushingHeldDispatch, daemonCommands.count > 1 {
+                violations.append(.init(
+                    invariant: .i13,
+                    message: "Voice Mode exit emitted multiple worker commands while flushing one held dispatch"
+                ))
+            }
+        default:
+            break
+        }
+
+        // I14: History stays history — nothing that finished before the current
+        // voice segment is spoken (the orientation line excepted): a spoken
+        // announcement's transcript watermark must be at or after the segment's
+        // start watermark.
+        for speak in speaks where speak.kind != .orientation {
+            if let announcement = next.voice?.speechQueue.announcements.first(where: { $0.id == speak.utteranceID }),
+               let startSeq = next.voice?.startSeq,
+               announcement.asOfSeq < startSeq {
+                violations.append(.init(
+                    invariant: .i14,
+                    message: "Announcement \(speak.utteranceID) watermark \(announcement.asOfSeq) predates segment start watermark \(startSeq)"
+                ))
             }
         }
 
-        // I14: Exiting Voice Mode with a heldDispatch flushes it (never silently drops).
-        if case .ui(.textModeRequested) = event.event, previous.voice?.heldDispatch != nil {
-            let emittedDaemonCmd = effects.contains { if case .daemonCommand = $0 { return true }; return false }
-            if !emittedDaemonCmd {
-                violations.append(.init(invariant: .i14, message: "textModeRequested dropped heldDispatch without dispatching"))
-            }
-        }
-
-        // I15: Every finalized userUtterance sidecar record has an explicit disposition (dispatched / foregroundAnswered / composerDraft) and non-empty utteranceID.
+        // I15: No lost utterances — every finalized user voice utterance ends as
+        // dispatched, foreground-answered (recorded in the sidecar), or a composer
+        // draft: each userUtterance sidecar record carries an explicit disposition
+        // and non-empty ids.
         for eff in effects {
-            if case .sidecarAppend(.userUtterance(let rec)) = eff {
-                if rec.utteranceID.rawValue.isEmpty {
-                    violations.append(.init(invariant: .i15, message: "userUtterance sidecar record has empty utteranceID"))
+            if case .sidecarAppend(.userUtterance(let record)) = eff {
+                if record.utteranceID.rawValue.isEmpty {
+                    violations.append(.init(
+                        invariant: .i15,
+                        message: "userUtterance sidecar record has empty utteranceID"
+                    ))
                 }
-                if case .dispatched(let tid) = rec.disposition, tid.rawValue.isEmpty {
-                    violations.append(.init(invariant: .i15, message: "userUtterance dispatched disposition has empty turnID"))
+                if case .dispatched(let turnID) = record.disposition, turnID.rawValue.isEmpty {
+                    violations.append(.init(
+                        invariant: .i15,
+                        message: "userUtterance dispatched disposition has empty turnID"
+                    ))
                 }
             }
         }

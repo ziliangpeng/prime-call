@@ -7,6 +7,9 @@ import Foundation
 /// - All wall-clock timestamps arrive on `TimestampedEvent.at`; all timers are emitted as `CallEffect`.
 public struct CallReducer: Equatable, Sendable, Codable {
     public static let settleWindowMilliseconds: Int64 = 1_200
+    /// Segment rollover interval: 55 minutes, deliberately ahead of the 60-minute
+    /// provider session cap referenced by A2's "60-minute rollover", so the
+    /// seamless rollover always wins the race against a hard provider cutoff.
     public static let rolloverIntervalMilliseconds: Int64 = 55 * 60 * 1_000
 
     public var sessionID: SessionID
@@ -255,6 +258,8 @@ public struct CallReducer: Equatable, Sendable, Codable {
             state.session.worker = .aborting
             state.session.queueSteer.queuedFollowUps.removeAll()
             state.session.queueSteer.pendingSteer = nil
+            // I6: nothing is spoken for the aborted task afterwards.
+            voidAnnouncements(for: abortTargetTaskIDs(in: state.session), state: &state)
             effects.append(.daemonCommand(turnID: turnID, command: .abort))
 
         case .pillTapped:
@@ -301,8 +306,11 @@ public struct CallReducer: Equatable, Sendable, Codable {
         }
         linkUnprocessed(disposition: .composerDraft, segmentID: segmentID, state: &state, now: now, effects: &effects)
 
-        // Flush any active audio playback cleanly.
+        // Flush any active audio playback cleanly (agent floor, or draining with a
+        // tracked active playback utterance).
         if case .agent(let uttID, _) = state.voice?.floor {
+            effects.append(.flushPlayback(utteranceID: uttID))
+        } else if case .draining = state.voice?.floor, let uttID = activePlaybackUtteranceID {
             effects.append(.flushPlayback(utteranceID: uttID))
         }
         activePlaybackUtteranceID = nil
@@ -328,6 +336,41 @@ public struct CallReducer: Equatable, Sendable, Codable {
         pendingStartReason = nil
     }
 
+    /// Seamless in-call segment restart (A2 unified start path): closes the current
+    /// segment (`reason`), flushes a held dispatch (I14: never silently dropped),
+    /// cancels voice-only timers, and immediately starts the next segment — used by
+    /// the 55-minute rollover and the foreground reconnect.
+    private mutating func restartVoiceSegment(
+        segmentID: SegmentID,
+        endReason: VoiceSidecarRecord.SegmentEnd.Reason,
+        startReason: VoiceSidecarRecord.SegmentStart.Reason,
+        state: inout CallState,
+        now: Timestamp,
+        effects: inout [CallEffect]
+    ) {
+        if let held = state.voice?.heldDispatch {
+            state.voice?.heldDispatch = nil
+            effects.append(.cancelTimer(.settleWindow))
+            dispatchHeld(held, segmentID: segmentID, state: &state, now: now, effects: &effects)
+        }
+        if case .agent(let utteranceID, _) = state.voice?.floor {
+            effects.append(.flushPlayback(utteranceID: utteranceID))
+        }
+        activePlaybackUtteranceID = nil
+        effects.append(.cancelTimer(.openFloor))
+        effects.append(.cancelTimer(.quietWindow))
+        effects.append(.cancelTimer(.livenessBeat))
+        effects.append(.cancelTimer(.rollover))
+        effects.append(.foregroundStop)
+        effects.append(.sidecarAppend(.segmentEnd(.init(
+            segmentID: segmentID,
+            reason: endReason,
+            endedAt: now
+        ))))
+        state.voice = nil
+        startVoiceSegment(reason: startReason, state: &state, now: now, effects: &effects)
+    }
+
     // MARK: - Foreground Events
 
     private mutating func handleForeground(
@@ -345,6 +388,8 @@ public struct CallReducer: Equatable, Sendable, Codable {
             state.session.mode = .voice(segmentID: segID)
             let board = Self.buildTaskBoard(from: state.session)
             state.voice = VoiceState(segmentID: segID, floor: .open, taskBoard: board)
+            // I14: the segment's transcript watermark — history stays history.
+            state.voice?.startSeq = distiller.latestSeq
             scheduler = SpeechQueueScheduler()
             scheduler.floorChanged(to: .open, at: now)
             pendingSegmentID = nil
@@ -374,7 +419,17 @@ public struct CallReducer: Equatable, Sendable, Codable {
                 effects.append(.stopCapture)
                 effects.append(.foregroundStop)
             case .voice(let segID):
-                exitVoiceMode(segmentID: segID, reason: .disconnect, state: &state, now: now, effects: &effects)
+                // A2: an unexpected foreground disconnect reconnects transparently
+                // through the unified start path; only an explicit textModeRequested
+                // exits to Text Mode.
+                restartVoiceSegment(
+                    segmentID: segID,
+                    endReason: .disconnect,
+                    startReason: .reconnect,
+                    state: &state,
+                    now: now,
+                    effects: &effects
+                )
             case .text, .exitingVoice:
                 break
             }
@@ -481,6 +536,8 @@ public struct CallReducer: Equatable, Sendable, Codable {
                 state.session.queueSteer.queuedFollowUps.removeAll()
                 state.session.queueSteer.pendingSteer = nil
                 pendingAbortFromVoice = true
+                // I6: nothing is spoken for the aborted task afterwards.
+                voidAnnouncements(for: abortTargetTaskIDs(in: state.session), state: &state)
                 effects.append(.daemonCommand(turnID: turnID, command: .abort))
             } else {
                 // A3: cancel_task is a no-op while Idle; the foreground answers directly (I15).
@@ -565,6 +622,29 @@ public struct CallReducer: Equatable, Sendable, Codable {
                 effects.append(.daemonCommand(turnID: held.turnID, command: .prompt(text: instruction)))
             }
         }
+    }
+
+    /// The tasks the current worker abort targets: the newest running task, falling
+    /// back to the newest created one.
+    private func abortTargetTaskIDs(in session: SessionState) -> Set<TaskID> {
+        if let id = session.tasks.last(where: { $0.phase == .running })?.id { return [id] }
+        if let id = session.tasks.last(where: { $0.phase == .created })?.id { return [id] }
+        return []
+    }
+
+    /// I6: nothing is spoken for a task after abort — pending and interrupted
+    /// (`partial`) announcements of the aborted tasks end as `.notSpoken` (still
+    /// visible in the daemon transcript, which stays the source of truth). They stay
+    /// in the queue as an audit record until the segment ends (I5).
+    private func voidAnnouncements(for taskIDs: Set<TaskID>, state: inout CallState) {
+        guard !taskIDs.isEmpty, var queue = state.voice?.speechQueue else { return }
+        for index in queue.announcements.indices {
+            guard let taskID = queue.announcements[index].taskID, taskIDs.contains(taskID) else { continue }
+            if queue.announcements[index].delivery == .pending || queue.announcements[index].delivery == .partial {
+                queue.announcements[index].delivery = .notSpoken
+            }
+        }
+        state.voice?.speechQueue = queue
     }
 
     // MARK: - Audio Events
@@ -702,6 +782,14 @@ public struct CallReducer: Equatable, Sendable, Codable {
             if let idx = state.session.tasks.lastIndex(where: { $0.phase == .running || $0.phase == .created }) {
                 state.session.tasks[idx].phase = wasAborting ? .aborted : .completed
             }
+            if wasAborting {
+                // I6: the abort has landed; retire any announcement left for an
+                // aborted or failed task.
+                voidAnnouncements(
+                    for: Set(state.session.tasks.filter { $0.phase == .aborted || $0.phase == .failed }.map(\.id)),
+                    state: &state
+                )
+            }
             state.session.worker = .idle
             state.session.needsUser = SessionState.needsUserHint(finalText: finalText)
             pendingAbortFromVoice = false
@@ -736,20 +824,31 @@ public struct CallReducer: Equatable, Sendable, Codable {
             // Unsolicited heartbeat: suppressed from Voice speech queue (stays in transcript).
             break
         case .speakable(let distilled):
-            if let uttKind = distilled.kind.utteranceKind, var q = state.voice?.speechQueue {
-                let uttID = allocUtteranceID()
-                _ = scheduler.enqueue(
-                    id: uttID,
-                    kind: uttKind,
-                    text: distilled.text,
-                    taskID: distilled.taskID,
-                    asOfSeq: distilled.asOfSeq,
-                    now: now,
-                    into: &q
-                )
-                state.voice?.speechQueue = q
-                tryGrantOrSchedule(state: &state, now: now, effects: &effects)
+            guard let uttKind = distilled.kind.utteranceKind, var q = state.voice?.speechQueue else { break }
+            // I6: nothing is spoken for a task after abort.
+            if let taskID = distilled.taskID,
+               let phase = state.session.tasks.first(where: { $0.id == taskID })?.phase,
+               phase == .aborted || phase == .failed {
+                break
             }
+            // I14: history stays history — content whose transcript watermark
+            // predates the segment start is never spoken; the daemon transcript
+            // stays the source of truth.
+            if let startSeq = state.voice?.startSeq, distilled.asOfSeq < startSeq {
+                break
+            }
+            let uttID = allocUtteranceID()
+            _ = scheduler.enqueue(
+                id: uttID,
+                kind: uttKind,
+                text: distilled.text,
+                taskID: distilled.taskID,
+                asOfSeq: distilled.asOfSeq,
+                now: now,
+                into: &q
+            )
+            state.voice?.speechQueue = q
+            tryGrantOrSchedule(state: &state, now: now, effects: &effects)
         }
     }
 
@@ -789,6 +888,9 @@ public struct CallReducer: Equatable, Sendable, Codable {
             }
 
         case .livenessBeat:
+            // Contract: the runtime arms the FIRST liveness beat when a worker turn
+            // starts running; the reducer advances the backoff ramp and re-arms each
+            // subsequent beat here.
             guard state.session.worker == .running || state.session.worker == .steerPending else { return }
             guard let interval = scheduler.nextLivenessInterval() else { return }
             scheduler.recordLivenessBeat()
@@ -816,21 +918,16 @@ public struct CallReducer: Equatable, Sendable, Codable {
 
         case .rolloverDue(let dueSegID):
             guard dueSegID == segID else { return }
-            // I14: a held dispatch is never silently dropped, not even at the rollover.
-            if let held = state.voice?.heldDispatch {
-                state.voice?.heldDispatch = nil
-                effects.append(.cancelTimer(.settleWindow))
-                dispatchHeld(held, segmentID: segID, state: &state, now: now, effects: &effects)
-            }
-            // Seamless 60-min rollover: end current segment with .rollover, immediately start next via unified path.
-            effects.append(.foregroundStop)
-            effects.append(.sidecarAppend(.segmentEnd(.init(
+            // Seamless 55-min rollover: close the segment and immediately start the
+            // next one through the unified start path.
+            restartVoiceSegment(
                 segmentID: segID,
-                reason: .rollover,
-                endedAt: now
-            ))))
-            state.voice = nil
-            startVoiceSegment(reason: .rollover, state: &state, now: now, effects: &effects)
+                endReason: .rollover,
+                startReason: .rollover,
+                state: &state,
+                now: now,
+                effects: &effects
+            )
         }
     }
 

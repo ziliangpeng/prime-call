@@ -751,6 +751,85 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
     }
 }
 
+// MARK: - Abort suppression (A5 I6)
+
+private func runningTaskWithPendingLiveness(_ h: inout ReducerHarness) {
+    h.enterVoice(at: ts(0))
+    h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "run the build")))
+    h.step(ts(200), .foreground(.toolCall(
+        name: "start_task",
+        argumentsJSON: #"{"instruction": "run the build"}"#
+    )))
+    h.step(ts(1_400), .timer(.settleWindowElapsed))
+    h.step(ts(1_500), .worker(.turnStarted(
+        turnID: TurnID("t1"),
+        wokenBy: .userTurn(turnID: TurnID("turn-1"))
+    )))
+    // A liveness beat queues a pending announcement attributed to the running task.
+    h.step(ts(2_000), .timer(.livenessBeat))
+    #expect(h.state.voice?.speechQueue.announcements.count == 1)
+    #expect(h.state.voice?.speechQueue.announcements.first?.taskID == TaskID("task-1"))
+    #expect(h.state.voice?.speechQueue.announcements.first?.kind == .liveness)
+}
+
+@Suite struct ReducerAbortSuppressionTests {
+
+    @Test func cancelTaskNeverSpeaksForTheAbortedTaskAfterwards() {
+        var h = ReducerHarness()
+        runningTaskWithPendingLiveness(&h)
+        h.step(ts(2_100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u2"), transcript: "stop it")))
+        let cancelled = h.step(ts(2_200), .foreground(.toolCall(name: "cancel_task", argumentsJSON: "{}")))
+        #expect(daemonCommandPairs(in: cancelled).count == 1)
+        #expect(h.state.session.worker == .aborting)
+        // The pending liveness announcement ends as .notSpoken (I5/I6).
+        #expect(h.state.voice?.speechQueue.announcements.first?.delivery == .notSpoken)
+
+        // The foreground confirms the cancellation; the floor reopens.
+        h.step(ts(2_250), .foreground(.agentSpeechStarted(utteranceID: UtteranceID("utt-a1"), kind: .smallTalk)))
+        h.step(ts(2_300), .foreground(.agentSpeechEnded(utteranceID: UtteranceID("utt-a1"))))
+        h.step(ts(2_350), .audio(.playbackDrained(utteranceID: UtteranceID("utt-a1"))))
+        #expect(h.state.voice?.floor == .open)
+
+        // The abort lands.
+        h.step(ts(2_400), .worker(.turnEnded(turnID: TurnID("t1"), finalText: "")))
+        #expect(h.state.session.tasks.first?.phase == .aborted)
+
+        // Open floor fires well after the quiet window: nothing is spoken for the
+        // aborted task (I6).
+        let granted = h.step(ts(5_000), .timer(.openFloorElapsed))
+        #expect(speakEffects(in: granted).isEmpty)
+        #expect(speakEffects(in: h.effectsLog).isEmpty)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func stopPressedNeverSpeaksForTheAbortedTaskAfterwards() {
+        var h = ReducerHarness()
+        runningTaskWithPendingLiveness(&h)
+        let stopped = h.step(ts(2_100), .ui(.stopPressed))
+        #expect(sameCommands(daemonCommandPairs(in: stopped), [(TurnID("turn-2"), .abort)]))
+        #expect(h.state.session.worker == .aborting)
+        #expect(h.state.voice?.speechQueue.announcements.first?.delivery == .notSpoken)
+        h.step(ts(2_200), .worker(.turnEnded(turnID: TurnID("t1"), finalText: "")))
+        #expect(h.state.session.tasks.first?.phase == .aborted)
+        let granted = h.step(ts(5_000), .timer(.openFloorElapsed))
+        #expect(speakEffects(in: granted).isEmpty)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func announcementsForAbortedTaskAreNotReEnqueued() {
+        var h = ReducerHarness()
+        runningTaskWithPendingLiveness(&h)
+        h.step(ts(2_100), .ui(.stopPressed))
+        h.step(ts(2_200), .worker(.turnEnded(turnID: TurnID("t1"), finalText: "")))
+        // A late worker event for the aborted task distills nothing new for it:
+        // reconnecting does not resurrect the announcement either.
+        h.step(ts(2_300), .worker(.turnEnded(turnID: TurnID("t1"), finalText: "")))
+        #expect(h.state.voice?.speechQueue.announcements.count == 1)
+        #expect(h.state.voice?.speechQueue.announcements.first?.delivery == .notSpoken)
+        #expect(h.violations.isEmpty)
+    }
+}
+
 // MARK: - Reconnect replay idempotency (I8)
 
 @Suite struct ReducerReconnectTests {
@@ -789,20 +868,126 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
         #expect(h.state.voice?.speechQueue.announcements.first?.taskID == TaskID("task-1"))
         #expect(h.violations.isEmpty)
     }
+
+    @Test func replayedTurnEventsNeverDuplicateAnnouncements() {
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(50), .worker(.connected))
+        h.step(ts(100), .worker(.childSpawned(childID: ChildID("c1"), taskID: nil)))
+        h.step(ts(150), .worker(.turnStarted(turnID: TurnID("t1"), wokenBy: .trackedChild(childID: ChildID("c1")))))
+        h.step(ts(200), .worker(.turnEnded(turnID: TurnID("t1"), finalText: "Report written.")))
+        #expect(h.state.voice?.speechQueue.announcements.count == 1)
+
+        // The reconnect replays the turnStarted + turnEnded prefix: no duplicates.
+        h.step(ts(250), .worker(.turnStarted(turnID: TurnID("t1"), wokenBy: .trackedChild(childID: ChildID("c1")))))
+        let replayed = h.step(ts(300), .worker(.turnEnded(turnID: TurnID("t1"), finalText: "Report written.")))
+        #expect(replayed.isEmpty)
+        #expect(h.state.voice?.speechQueue.announcements.count == 1)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func unexpectedDisconnectReconnectsViaUnifiedStartPath() {
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(
+            utteranceID: UtteranceID("utt-u1"),
+            transcript: "keep taking notes"
+        )))
+        let dropped = h.step(ts(200), .foreground(.disconnected(reason: "network flap")))
+        // The segment closes as a disconnect and a reconnect segment starts through
+        // the unified start path (A2) — no exit to Text Mode, no worker command.
+        #expect(h.state.session.mode == .enteringVoice)
+        #expect(h.state.voice == nil)
+        #expect(dropped.contains(.foregroundStop))
+        #expect(dropped.contains(.startCapture))
+        #expect(dropped.contains(.foregroundStart(
+            sessionID: SessionID("session-alpha"),
+            segmentID: SegmentID("seg-2"),
+            board: TaskBoard()
+        )))
+        #expect(segmentEnds(in: dropped).first?.reason == .disconnect)
+        #expect(daemonCommandPairs(in: dropped).isEmpty)
+        // The unprocessed user speech survives the reconnect (I15).
+        #expect(h.reducer.unprocessedUserUtterance?.transcript == "keep taking notes")
+
+        let reconnected = h.step(ts(210), .foreground(.connected(providerID: "fake-voice")))
+        #expect(h.state.session.mode == .voice(segmentID: SegmentID("seg-2")))
+        #expect(h.state.voice?.floor == .open)
+        #expect(segmentStarts(in: reconnected).first?.reason == .reconnect)
+        #expect(scheduledTimers(in: reconnected, kind: .rollover).first?.segmentID == SegmentID("seg-2"))
+
+        // The surviving utterance is dispatched from the new segment.
+        let held = h.step(ts(300), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "keep taking notes"}"#
+        )))
+        #expect(userUtteranceRecords(in: held).first?.segmentID == SegmentID("seg-2"))
+        #expect(userUtteranceRecords(in: held).first?.disposition == .dispatched(turnID: TurnID("turn-1")))
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func reconnectFlushesHeldDispatchInsteadOfDroppingIt() {
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "build the site")))
+        h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "build the site"}"#
+        )))
+        #expect(h.state.voice?.heldDispatch != nil)
+        let dropped = h.step(ts(250), .foreground(.disconnected(reason: "network flap")))
+        #expect(sameCommands(daemonCommandPairs(in: dropped), [(TurnID("turn-1"), .prompt(text: "build the site"))]))
+        #expect(cancelledTimers(in: dropped).contains(.settleWindow))
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func failedReconnectReturnsCleanlyToText() {
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        // First disconnect: reconnect segment starts.
+        h.step(ts(100), .foreground(.disconnected(reason: "network flap")))
+        #expect(h.state.session.mode == .enteringVoice)
+        // The reconnect attempt fails: back to Text Mode with zero worker commands.
+        let failed = h.step(ts(110), .foreground(.disconnected(reason: "gateway unreachable")))
+        #expect(h.state.session.mode == .text)
+        #expect(h.state.voice == nil)
+        #expect(failed.contains(.stopCapture))
+        #expect(failed.contains(.foregroundStop))
+        #expect(daemonCommandPairs(in: failed).isEmpty)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func explicitTextModeRequestedStillExitsToTextAfterReconnect() {
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.disconnected(reason: "network flap")))
+        h.step(ts(110), .foreground(.connected(providerID: "fake-voice")))
+        #expect(h.state.session.mode == .voice(segmentID: SegmentID("seg-2")))
+        let exited = h.step(ts(200), .ui(.textModeRequested))
+        #expect(h.state.session.mode == .text)
+        #expect(h.state.voice == nil)
+        #expect(segmentEnds(in: exited).first?.reason == .userExit)
+        #expect(daemonCommandPairs(in: exited).isEmpty)
+        #expect(h.violations.isEmpty)
+    }
 }
 
-// MARK: - InvariantChecker I1-I15 (positive + negative per invariant)
+// MARK: - InvariantChecker I1-I15 (A5 definitions, positive + negative per invariant)
 
 private func makeAnnouncement(
     _ id: String,
     kind: UtteranceKind = .final,
+    taskID: String? = nil,
+    asOfSeq: Int64 = 0,
+    text: String? = nil,
     delivery: DeliveryState = .pending
 ) -> Announcement {
     Announcement(
         id: UtteranceID(id),
+        taskID: taskID.map(TaskID.init),
         kind: kind,
-        text: "text",
-        asOfSeq: 0,
+        text: text ?? "text-\(id)",
+        asOfSeq: asOfSeq,
         createdAt: .zero,
         delivery: delivery
     )
@@ -811,9 +996,10 @@ private func makeAnnouncement(
 private func makeVoiceState(
     floor: Floor = .open,
     announcements: [Announcement] = [],
-    held: HeldDispatch? = nil
+    held: HeldDispatch? = nil,
+    startSeq: Int64 = 0
 ) -> VoiceState {
-    var voice = VoiceState(segmentID: SegmentID("seg-1"), floor: floor)
+    var voice = VoiceState(segmentID: SegmentID("seg-1"), floor: floor, startSeq: startSeq)
     voice.speechQueue = SpeechQueue(announcements: announcements)
     voice.heldDispatch = held
     return voice
@@ -824,6 +1010,17 @@ private func makeCallState(mode: Mode = .text, voice: VoiceState? = nil) -> Call
     state.session.mode = mode
     state.voice = voice
     return state
+}
+
+private func makeTaskState(_ id: String, phase: TaskPhase) -> AgentTask {
+    AgentTask(
+        id: TaskID(id),
+        title: id,
+        instruction: "do \(id)",
+        origin: .typed,
+        phase: phase,
+        createdAt: .zero
+    )
 }
 
 private func check(
@@ -844,7 +1041,7 @@ private func check(
 
 @Suite struct InvariantCheckerTests {
 
-    // I1: no audio from a stale epoch plays after a flush.
+    // I1: Single speaker — the player accepts frames only for the floor utterance.
     @Test func invariantI1StaleEpochPlayback() {
         let event = CallEvent.audio(.playbackDrained(utteranceID: UtteranceID("utt-2")))
         let good = check(.init(), event, .init(), [], observation: TransitionObservation(
@@ -859,16 +1056,44 @@ private func check(
         #expect(violations(bad, .i1).count == 1)
     }
 
-    // I2: floor arbitration stays local.
-    @Test func invariantI2LocalVADOwnership() {
-        let event = CallEvent.audio(.speechOnset)
-        #expect(violations(check(.init(), event, .init(), []), .i2).isEmpty)
-        let bad = check(.init(), event, .init(), [], observation: TransitionObservation(localVADOwned: false))
-        #expect(violations(bad, .i2).count == 1)
+    // I2: Single in-flight response — .speak only when nothing is in flight and the
+    // floor is Thinking/Open; at most one grant per step.
+    @Test func invariantI2SingleInFlightResponse() {
+        let paired: [CallEffect] = [
+            .setPlaybackEpoch(utteranceID: UtteranceID("utt-1")),
+            .speak(utteranceID: UtteranceID("utt-1"), text: "one", kind: .smallTalk),
+        ]
+        let openFloor = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(floor: .open)
+        )
+        #expect(violations(check(openFloor, .timer(.openFloorElapsed), openFloor, paired), .i2).isEmpty)
+
+        // .speak while the agent already holds the floor.
+        let agentFloor = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(floor: .agent(utteranceID: UtteranceID("utt-old"), kind: .final))
+        )
+        #expect(violations(check(agentFloor, .timer(.openFloorElapsed), agentFloor, paired), .i2).count == 1)
+
+        // .speak while the provider still streams another response.
+        let inFlight = check(openFloor, .timer(.openFloorElapsed), openFloor, paired, observation: TransitionObservation(
+            responseInFlight: true
+        ))
+        #expect(violations(inFlight, .i2).count == 1)
+
+        // Two grants in one step.
+        let doubleSpeak: [CallEffect] = [
+            .setPlaybackEpoch(utteranceID: UtteranceID("utt-1")),
+            .speak(utteranceID: UtteranceID("utt-1"), text: "one", kind: .smallTalk),
+            .setPlaybackEpoch(utteranceID: UtteranceID("utt-2")),
+            .speak(utteranceID: UtteranceID("utt-2"), text: "two", kind: .smallTalk),
+        ]
+        #expect(violations(check(openFloor, .timer(.openFloorElapsed), openFloor, doubleSpeak), .i2).count == 1)
     }
 
-    // I3: confirmed barge-in during agent speech must flush + truncate within budget.
-    @Test func invariantI3BargeInFlushAndTruncate() {
+    // I3: Clean interrupt — flush + truncate within 100 ms, truncate reports played audio.
+    @Test func invariantI3CleanInterrupt() {
         let previous = makeCallState(
             mode: .voice(segmentID: SegmentID("seg-1")),
             voice: makeVoiceState(floor: .agent(utteranceID: UtteranceID("utt-1"), kind: .final))
@@ -879,7 +1104,9 @@ private func check(
             .truncate(utteranceID: UtteranceID("utt-1")),
         ]
         let good = check(previous, event, .init(), flushAndTruncate, observation: TransitionObservation(
-            flushLatencyMilliseconds: 50
+            flushLatencyMilliseconds: 50,
+            truncateReportedMilliseconds: 250,
+            actualPlayedMilliseconds: 250
         ))
         #expect(violations(good, .i3).isEmpty)
         let missingTruncate = check(previous, event, .init(), [.flushPlayback(utteranceID: UtteranceID("utt-1"))])
@@ -888,6 +1115,11 @@ private func check(
             flushLatencyMilliseconds: 150
         ))
         #expect(violations(tooSlow, .i3).count == 1)
+        let wrongOffset = check(previous, event, .init(), flushAndTruncate, observation: TransitionObservation(
+            truncateReportedMilliseconds: 300,
+            actualPlayedMilliseconds: 250
+        ))
+        #expect(violations(wrongOffset, .i3).count == 1)
         // While the user (not the agent) holds the floor, no flush is required.
         let userFloor = makeCallState(
             mode: .voice(segmentID: SegmentID("seg-1")),
@@ -896,105 +1128,8 @@ private func check(
         #expect(violations(check(userFloor, event, .init(), []), .i3).isEmpty)
     }
 
-    // I4: truncate timestamp matches actually played audio.
-    @Test func invariantI4TruncateMatchesPlayedAudio() {
-        let event = CallEvent.audio(.bargeInConfirmed)
-        #expect(violations(check(.init(), event, .init(), [], observation: TransitionObservation(
-            truncateReportedMilliseconds: 250,
-            actualPlayedMilliseconds: 250
-        )), .i4).isEmpty)
-        let bad = check(.init(), event, .init(), [], observation: TransitionObservation(
-            truncateReportedMilliseconds: 300,
-            actualPlayedMilliseconds: 250
-        ))
-        #expect(violations(bad, .i4).count == 1)
-    }
-
-    // I5: VoiceState existence matches Mode; single .speak per step.
-    @Test func invariantI5VoiceStateMatchesMode() {
-        let consistent = makeCallState(mode: .voice(segmentID: SegmentID("seg-1")), voice: makeVoiceState())
-        #expect(violations(check(.init(), .worker(.connected), consistent, []), .i5).isEmpty)
-        #expect(violations(check(.init(), .worker(.connected), .init(), []), .i5).isEmpty)
-
-        var voiceModeNil = CallState()
-        voiceModeNil.session.mode = .voice(segmentID: SegmentID("seg-1"))
-        #expect(violations(check(.init(), .worker(.connected), voiceModeNil, []), .i5).count == 1)
-
-        let textWithVoice = makeCallState(mode: .text, voice: makeVoiceState())
-        #expect(violations(check(.init(), .worker(.connected), textWithVoice, []), .i5).count == 1)
-
-        let doubleSpeak: [CallEffect] = [
-            .setPlaybackEpoch(utteranceID: UtteranceID("utt-1")),
-            .speak(utteranceID: UtteranceID("utt-1"), text: "one", kind: .smallTalk),
-            .setPlaybackEpoch(utteranceID: UtteranceID("utt-2")),
-            .speak(utteranceID: UtteranceID("utt-2"), text: "two", kind: .smallTalk),
-        ]
-        #expect(violations(check(.init(), .timer(.openFloorElapsed), .init(), doubleSpeak), .i5).count == 1)
-    }
-
-    // I6: speech onset inside the settle window voids the held dispatch.
-    @Test func invariantI6SpeechOnsetVoidsHeldDispatch() {
-        let held = HeldDispatch(
-            request: .startTask(instruction: "do it", title: nil),
-            turnID: TurnID("turn-1"),
-            heldAt: .zero
-        )
-        let previous = makeCallState(mode: .voice(segmentID: SegmentID("seg-1")), voice: makeVoiceState(held: held))
-        let voided = makeCallState(mode: .voice(segmentID: SegmentID("seg-1")), voice: makeVoiceState())
-        let event = CallEvent.audio(.speechOnset)
-        #expect(violations(check(previous, event, voided, [.cancelTimer(.settleWindow)]), .i6).isEmpty)
-
-        let kept = check(previous, event, previous, [])
-        #expect(violations(kept, .i6).count == 1)
-
-        let dispatched = check(previous, event, voided, [
-            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "do it"))
-        ])
-        #expect(violations(dispatched, .i6).count == 1)
-    }
-
-    // I7: every daemon command carries a non-empty provenance turnID.
-    @Test func invariantI7DaemonCommandProvenance() {
-        let event = CallEvent.ui(.composerSubmitted(text: "hello"))
-        let good = check(.init(), event, .init(), [
-            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "hello"))
-        ])
-        #expect(violations(good, .i7).isEmpty)
-        let bad = check(.init(), event, .init(), [
-            .daemonCommand(turnID: TurnID(""), command: .prompt(text: "hello"))
-        ])
-        #expect(violations(bad, .i7).count == 1)
-    }
-
-    // I8: the speech queue never holds duplicate utteranceIDs.
-    @Test func invariantI8DuplicateUtteranceIDs() {
-        let event = CallEvent.worker(.queueDepth(depth: 1))
-        let unique = makeCallState(
-            mode: .voice(segmentID: SegmentID("seg-1")),
-            voice: makeVoiceState(announcements: [makeAnnouncement("utt-1"), makeAnnouncement("utt-2")])
-        )
-        #expect(violations(check(.init(), event, unique, []), .i8).isEmpty)
-        let duplicated = makeCallState(
-            mode: .voice(segmentID: SegmentID("seg-1")),
-            voice: makeVoiceState(announcements: [makeAnnouncement("utt-1"), makeAnnouncement("utt-1")])
-        )
-        #expect(violations(check(.init(), event, duplicated, []), .i8).count == 1)
-    }
-
-    // I9: tool acknowledgements stay inside the 100 ms budget.
-    @Test func invariantI9ToolAckLatency() {
-        let event = CallEvent.foreground(.toolResult(name: "get_status", status: "dispatched"))
-        #expect(violations(check(.init(), event, .init(), [], observation: TransitionObservation(
-            toolAckLatencyMilliseconds: 50
-        )), .i9).isEmpty)
-        let bad = check(.init(), event, .init(), [], observation: TransitionObservation(
-            toolAckLatencyMilliseconds: 150
-        ))
-        #expect(violations(bad, .i9).count == 1)
-    }
-
-    // I10: delivered only via playbackDrained.
-    @Test func invariantI10DeliveredOnlyOnPlaybackDrained() {
+    // I4: Heard = delivered — .delivered only via playbackDrained for that utterance.
+    @Test func invariantI4DeliveredRequiresPlaybackDrained() {
         let dispatched = makeAnnouncement("utt-1", delivery: .dispatched)
         let delivered = makeAnnouncement("utt-1", delivery: .delivered)
         let previous = makeCallState(
@@ -1007,26 +1142,198 @@ private func check(
         )
         #expect(violations(
             check(previous, .audio(.playbackDrained(utteranceID: UtteranceID("utt-1"))), next, []),
+            .i4
+        ).isEmpty)
+        #expect(violations(check(previous, .timer(.openFloorElapsed), next, []), .i4).count == 1)
+        // A drain of a DIFFERENT utterance does not deliver utt-1 either.
+        #expect(violations(
+            check(previous, .audio(.playbackDrained(utteranceID: UtteranceID("utt-9"))), next, []),
+            .i4
+        ).count == 1)
+    }
+
+    // I5: No silent loss of finals — durables leave the queue only via drain or segment end.
+    @Test func invariantI5NoSilentLossOfFinals() {
+        let durable = makeAnnouncement("utt-1", kind: .final, delivery: .dispatched)
+        let previous = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [durable])
+        )
+        let emptied = makeCallState(mode: .voice(segmentID: SegmentID("seg-1")), voice: makeVoiceState())
+
+        // Removed with neither a drain nor a segment end: silent loss.
+        #expect(violations(check(previous, .timer(.speechTTLExpired(utteranceID: UtteranceID("utt-1"))), emptied, []), .i5).count == 1)
+
+        // Drained: delivered.
+        #expect(violations(
+            check(previous, .audio(.playbackDrained(utteranceID: UtteranceID("utt-1"))), emptied, []),
+            .i5
+        ).isEmpty)
+
+        // Segment ended: not spoken, visible in the transcript.
+        let exitEffects: [CallEffect] = [.sidecarAppend(.segmentEnd(.init(
+            segmentID: SegmentID("seg-1"),
+            reason: .userExit,
+            endedAt: .zero
+        )))]
+        #expect(violations(check(previous, .ui(.textModeRequested), .init(), exitEffects), .i5).isEmpty)
+
+        // Marked .notSpoken (for example after an abort) it stays in the queue.
+        let notSpoken = makeAnnouncement("utt-1", kind: .final, delivery: .notSpoken)
+        let kept = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [notSpoken])
+        )
+        #expect(violations(check(previous, .worker(.queueDepth(depth: 0)), kept, []), .i5).isEmpty)
+    }
+
+    // I6: Causal ordering — nothing spoken for an aborted task; asOfSeq monotonic per task.
+    @Test func invariantI6NothingSpokenForAbortedTask() {
+        let announcement = makeAnnouncement("utt-1", kind: .milestone, taskID: "task-1", delivery: .dispatched)
+        let effects: [CallEffect] = [
+            .setPlaybackEpoch(utteranceID: UtteranceID("utt-1")),
+            .speak(utteranceID: UtteranceID("utt-1"), text: "progress", kind: .milestone),
+        ]
+        var running = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [announcement])
+        )
+        running.session.tasks = [makeTaskState("task-1", phase: .running)]
+        #expect(violations(check(running, .timer(.openFloorElapsed), running, effects), .i6).isEmpty)
+
+        var aborted = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [announcement])
+        )
+        aborted.session.tasks = [makeTaskState("task-1", phase: .aborted)]
+        #expect(violations(check(aborted, .timer(.openFloorElapsed), aborted, effects), .i6).count == 1)
+
+        // A new announcement for a task whose queue already carries a newer watermark.
+        let older = makeAnnouncement("utt-2", kind: .milestone, taskID: "task-1", asOfSeq: 3)
+        let previous = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [makeAnnouncement("utt-1", kind: .milestone, taskID: "task-1", asOfSeq: 5)])
+        )
+        let next = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [previous.voice!.speechQueue.announcements[0], older])
+        )
+        #expect(violations(check(previous, .worker(.turnEnded(turnID: TurnID("t1"), finalText: "x")), next, []), .i6).count == 1)
+        let newer = makeAnnouncement("utt-3", kind: .milestone, taskID: "task-1", asOfSeq: 6)
+        let nextNewer = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [previous.voice!.speechQueue.announcements[0], newer])
+        )
+        #expect(violations(check(previous, .worker(.turnEnded(turnID: TurnID("t1"), finalText: "x")), nextNewer, []), .i6).isEmpty)
+    }
+
+    // I7: User provenance — every daemon command carries a non-empty turnID.
+    @Test func invariantI7DaemonCommandProvenance() {
+        let event = CallEvent.ui(.composerSubmitted(text: "hello"))
+        let good = check(.init(), event, .init(), [
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "hello"))
+        ])
+        #expect(violations(good, .i7).isEmpty)
+        let bad = check(.init(), event, .init(), [
+            .daemonCommand(turnID: TurnID(""), command: .prompt(text: "hello"))
+        ])
+        #expect(violations(bad, .i7).count == 1)
+    }
+
+    // I8: Reconnect idempotency — replayed daemon events never duplicate announcements.
+    @Test func invariantI8ReplayNeverDuplicatesAnnouncements() {
+        let event = CallEvent.worker(.queueDepth(depth: 1))
+        let unique = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [
+                makeAnnouncement("utt-1", kind: .final, taskID: "task-1"),
+                makeAnnouncement("utt-2", kind: .milestone, taskID: "task-1", asOfSeq: 1),
+            ])
+        )
+        #expect(violations(check(.init(), event, unique, []), .i8).isEmpty)
+
+        // Same utteranceID twice (distinct content, so only the id rule fires).
+        let duplicatedID = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [
+                makeAnnouncement("utt-1", kind: .final, text: "first"),
+                makeAnnouncement("utt-1", kind: .milestone, taskID: "task-1", asOfSeq: 1, text: "second"),
+            ])
+        )
+        #expect(violations(check(.init(), event, duplicatedID, []), .i8).count == 1)
+
+        // Identical content re-distilled under a fresh utteranceID (replayed turnEnded).
+        let duplicatedContent = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [
+                makeAnnouncement("utt-1", kind: .final, taskID: "task-1", asOfSeq: 4, text: "Report written."),
+                makeAnnouncement("utt-2", kind: .final, taskID: "task-1", asOfSeq: 4, text: "Report written."),
+            ])
+        )
+        #expect(violations(check(.init(), event, duplicatedContent, []), .i8).count == 1)
+    }
+
+    // I9: Non-blocking tools — acknowledgement inside the 100 ms budget.
+    @Test func invariantI9ToolAckLatency() {
+        let event = CallEvent.foreground(.toolResult(name: "get_status", status: "dispatched"))
+        #expect(violations(check(.init(), event, .init(), [], observation: TransitionObservation(
+            toolAckLatencyMilliseconds: 50
+        )), .i9).isEmpty)
+        let bad = check(.init(), event, .init(), [], observation: TransitionObservation(
+            toolAckLatencyMilliseconds: 150
+        ))
+        #expect(violations(bad, .i9).count == 1)
+    }
+
+    // I10: Settle window — user speech inside the 1.2 s window voids the held dispatch.
+    @Test func invariantI10SettleWindowVoidsHeldDispatch() {
+        let held = HeldDispatch(
+            request: .startTask(instruction: "do it", title: nil),
+            turnID: TurnID("turn-1"),
+            heldAt: .zero
+        )
+        let previous = makeCallState(mode: .voice(segmentID: SegmentID("seg-1")), voice: makeVoiceState(held: held))
+        let voided = makeCallState(mode: .voice(segmentID: SegmentID("seg-1")), voice: makeVoiceState())
+        #expect(violations(
+            check(previous, .audio(.speechOnset), voided, [.cancelTimer(.settleWindow)]),
             .i10
         ).isEmpty)
-        #expect(violations(check(previous, .timer(.openFloorElapsed), next, []), .i10).count == 1)
+        #expect(violations(
+            check(previous, .audio(.bargeInConfirmed), voided, [.cancelTimer(.settleWindow)]),
+            .i10
+        ).isEmpty)
+
+        let kept = check(previous, .audio(.speechOnset), previous, [])
+        #expect(violations(kept, .i10).count == 1)
+
+        let dispatched = check(previous, .audio(.speechOnset), voided, [
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "do it"))
+        ])
+        #expect(violations(dispatched, .i10).count == 1)
     }
 
-    // I11: every .speak carries a matching .setPlaybackEpoch.
-    @Test func invariantI11SpeakPairedWithEpoch() {
-        let event = CallEvent.timer(.openFloorElapsed)
-        let paired: [CallEffect] = [
+    // I11: Quiet Text Mode — zero mic capture, zero foreground socket, zero speech.
+    @Test func invariantI11QuietTextMode() {
+        let next = makeCallState(mode: .text)
+        #expect(violations(check(.init(), .ui(.composerSubmitted(text: "hi")), next, [
+            .stopCapture, .foregroundStop,
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "hi"))
+        ]), .i11).isEmpty)
+
+        for forbidden in [CallEffect.startCapture, .foregroundStart(
+            sessionID: SessionID("session-alpha"),
+            segmentID: SegmentID("seg-1"),
+            board: TaskBoard()
+        )] {
+            #expect(violations(check(.init(), .worker(.connected), next, [forbidden]), .i11).count == 1)
+        }
+        #expect(violations(check(.init(), .worker(.connected), next, [
             .setPlaybackEpoch(utteranceID: UtteranceID("utt-1")),
             .speak(utteranceID: UtteranceID("utt-1"), text: "hi", kind: .smallTalk),
-        ]
-        #expect(violations(check(.init(), event, .init(), paired), .i11).isEmpty)
-        let unpaired: [CallEffect] = [
-            .speak(utteranceID: UtteranceID("utt-1"), text: "hi", kind: .smallTalk),
-        ]
-        #expect(violations(check(.init(), event, .init(), unpaired), .i11).count == 1)
+        ]), .i11).count == 1)
     }
 
-    // I12: typed composer input never emits foreground voice effects.
+    // I12: Pure typed input — composer messages carry no voice envelope.
     @Test func invariantI12TypedInputNeverTouchesForeground() {
         let event = CallEvent.ui(.composerSubmitted(text: "hello"))
         let good = check(.init(), event, .init(), [
@@ -1040,19 +1347,19 @@ private func check(
         #expect(violations(bad, .i12).count == 1)
     }
 
-    // I13: exiting Voice Mode never aborts the worker.
-    @Test func invariantI13ExitNeverAbortsWorker() {
-        let event = CallEvent.ui(.textModeRequested)
-        let clean = check(.init(), event, .init(), [.foregroundStop, .stopCapture])
-        #expect(violations(clean, .i13).isEmpty)
-        let bad = check(.init(), event, .init(), [
-            .daemonCommand(turnID: TurnID("turn-1"), command: .abort)
-        ])
-        #expect(violations(bad, .i13).count == 1)
-    }
+    // I13: Clean mode switch — no worker command on enter/exit, except a held-dispatch flush.
+    @Test func invariantI13CleanModeSwitch() {
+        #expect(violations(check(.init(), .ui(.voiceModeRequested), .init(), [.startCapture]), .i13).isEmpty)
+        #expect(violations(check(.init(), .ui(.voiceModeRequested), .init(), [
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "x"))
+        ]), .i13).count == 1)
 
-    // I14: exiting with a held dispatch flushes it, never drops it.
-    @Test func invariantI14ExitFlushesHeldDispatch() {
+        #expect(violations(check(.init(), .ui(.textModeRequested), .init(), [.foregroundStop]), .i13).isEmpty)
+        #expect(violations(check(.init(), .ui(.textModeRequested), .init(), [
+            .daemonCommand(turnID: TurnID("turn-1"), command: .abort)
+        ]), .i13).count == 1)
+
+        // Exiting with a held dispatch: exactly one flush command is allowed.
         let held = HeldDispatch(
             request: .startTask(instruction: "do it", title: nil),
             turnID: TurnID("turn-1"),
@@ -1062,16 +1369,48 @@ private func check(
             mode: .voice(segmentID: SegmentID("seg-1")),
             voice: makeVoiceState(held: held)
         )
-        let event = CallEvent.ui(.textModeRequested)
-        let flushed = check(previous, event, .init(), [
+        #expect(violations(check(previous, .ui(.textModeRequested), .init(), [
             .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "do it"))
-        ])
-        #expect(violations(flushed, .i14).isEmpty)
-        let dropped = check(previous, event, .init(), [.foregroundStop])
-        #expect(violations(dropped, .i14).count == 1)
+        ]), .i13).isEmpty)
+        #expect(violations(check(previous, .ui(.textModeRequested), .init(), [
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "do it")),
+            .daemonCommand(turnID: TurnID("turn-2"), command: .abort),
+        ]), .i13).count == 1)
     }
 
-    // I15: every user utterance sidecar record has a disposition and non-empty ids.
+    // I14: History stays history — nothing spoken whose watermark predates the segment.
+    @Test func invariantI14HistoryStaysHistory() {
+        let announcement = makeAnnouncement("utt-1", kind: .final, asOfSeq: 2, delivery: .dispatched)
+        let effects: [CallEffect] = [
+            .setPlaybackEpoch(utteranceID: UtteranceID("utt-1")),
+            .speak(utteranceID: UtteranceID("utt-1"), text: "old news", kind: .final),
+        ]
+        let stale = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [announcement], startSeq: 5)
+        )
+        #expect(violations(check(stale, .timer(.openFloorElapsed), stale, effects), .i14).count == 1)
+
+        let current = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [announcement], startSeq: 2)
+        )
+        #expect(violations(check(current, .timer(.openFloorElapsed), current, effects), .i14).isEmpty)
+
+        // The orientation line is exempt.
+        let orientation = makeAnnouncement("utt-2", kind: .orientation, asOfSeq: 0, delivery: .dispatched)
+        let orientationEffects: [CallEffect] = [
+            .setPlaybackEpoch(utteranceID: UtteranceID("utt-2")),
+            .speak(utteranceID: UtteranceID("utt-2"), text: "welcome back", kind: .orientation),
+        ]
+        let orientationState = makeCallState(
+            mode: .voice(segmentID: SegmentID("seg-1")),
+            voice: makeVoiceState(announcements: [orientation], startSeq: 9)
+        )
+        #expect(violations(check(orientationState, .timer(.openFloorElapsed), orientationState, orientationEffects), .i14).isEmpty)
+    }
+
+    // I15: No lost utterances — every userUtterance sidecar record has a disposition and ids.
     @Test func invariantI15UserUtteranceDispositions() {
         let event = CallEvent.ui(.textModeRequested)
         let valid: [CallEffect] = [
