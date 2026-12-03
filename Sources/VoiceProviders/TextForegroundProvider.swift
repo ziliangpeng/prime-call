@@ -1,0 +1,553 @@
+import CallCore
+import Foundation
+
+/// The M3 typed-as-speech foreground voice provider: any OpenAI-compatible
+/// Chat Completions HTTP endpoint, no audio (requirements A3, M3; issue #13).
+///
+/// Voice Mode without audio hardware runs the exact same ForegroundVoice seam as
+/// the F1 realtime engine: the user "speaks" by typing (`submitTypedUtterance`
+/// emits `userSpeechFinal` exactly like finalized ASR would), the provider drives
+/// the model turn over HTTP, and announcements (`speak`) run strictly out-of-band
+/// with tools disabled (`tool_choice: "none"`, no tools array — I7).
+///
+/// There is no persistent connection: the unified `start` path (initial entry,
+/// re-entry, rollover, reconnect — A2) resets the conversation to the system
+/// prompt plus the fresh `< 50 ms` TaskBoard catch-up, and every model exchange is
+/// a fresh request through the injected `HTTPTransport`. All endpoint, model, and
+/// key values are user-supplied; this package hardcodes none of them.
+
+// MARK: - Endpoint configuration
+
+/// User-supplied OpenAI-compatible Chat Completions endpoint (issue #13). No field
+/// has a hidden default endpoint, key, or model: everything comes from runtime
+/// settings (endpoint URL and Keychain key in the app).
+public struct HTTPChatEndpoint: Sendable, Equatable {
+    /// Base URL of the API, for example `https://host/v1`.
+    public var baseURL: URL
+    /// API key, supplied at runtime. Never logged or persisted by this package.
+    public var apiKey: String
+    /// Chat model id. No default exists.
+    public var model: String
+    /// Path appended to `baseURL` for Chat Completions requests.
+    public var chatCompletionsPath: String
+    /// Per-request timeout.
+    public var requestTimeout: TimeInterval
+
+    public init(
+        baseURL: URL,
+        apiKey: String,
+        model: String,
+        chatCompletionsPath: String = "/chat/completions",
+        requestTimeout: TimeInterval = 60
+    ) {
+        self.baseURL = baseURL
+        self.apiKey = apiKey
+        self.model = model
+        self.chatCompletionsPath = chatCompletionsPath
+        self.requestTimeout = requestTimeout
+    }
+
+    /// The Chat Completions request URL: `baseURL` (any trailing slash trimmed)
+    /// plus `chatCompletionsPath`.
+    public var chatCompletionsURL: URL {
+        var base = baseURL.absoluteString
+        while base.hasSuffix("/") {
+            base.removeLast()
+        }
+        return URL(string: base + chatCompletionsPath) ?? baseURL
+    }
+}
+
+// MARK: - Errors
+
+public enum TextForegroundError: Error, Equatable, CustomStringConvertible {
+    /// A method that needs a live segment was called before `start` (or after
+    /// `stop`).
+    case notStarted
+    /// The endpoint answered a non-2xx status (for example 429 or 500).
+    case httpFailure(status: Int, detail: String)
+    /// The response body was not a usable Chat Completions payload.
+    case malformedResponse(String)
+    /// The transport itself failed (connection error, timeout).
+    case transportFailed(String)
+    /// The model kept calling tools for more rounds than configured.
+    case toolLoopExceeded(rounds: Int)
+
+    public var description: String {
+        switch self {
+        case .notStarted:
+            return "text foreground provider session not started"
+        case .httpFailure(let status, let detail):
+            return "chat completions HTTP \(status): \(detail)"
+        case .malformedResponse(let why):
+            return "malformed chat completions response: \(why)"
+        case .transportFailed(let why):
+            return "http transport failed: \(why)"
+        case .toolLoopExceeded(let rounds):
+            return "tool loop exceeded \(rounds) rounds without spoken content"
+        }
+    }
+}
+
+// MARK: - Intent tools
+
+/// The five foreground user-intent tools (requirements A3) in Chat Completions
+/// wire shape. Tool *names* come from `RealtimeIntentTools` so the two providers
+/// can never drift; the foreground voice never speaks raw daemon verbs.
+public enum ChatIntentTools {
+    /// Chat Completions tool schemas for the request `tools` array.
+    public static func schemas() -> [RealtimeJSON] {
+        func tool(_ name: String, _ description: String, parameters: RealtimeJSON) -> RealtimeJSON {
+            .object([
+                "type": .string("function"),
+                "function": .object([
+                    "name": .string(name),
+                    "description": .string(description),
+                    "parameters": parameters,
+                ]),
+            ])
+        }
+        let emptyObject = RealtimeJSON.object([
+            "type": .string("object"),
+            "properties": .object([:]),
+            "additionalProperties": .bool(false),
+        ])
+        return [
+            tool(
+                RealtimeIntentTools.startTask,
+                "Start a new task on the attached background session. Use for anything needing work: search, code, files, or commands. Returns immediately with a dispatched status.",
+                parameters: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "instruction": .object([
+                            "type": .string("string"),
+                            "description": .string("What the user asked for, as a self-contained instruction."),
+                        ]),
+                        "title": .object([
+                            "type": .string("string"),
+                            "description": .string("Short task title, if the user gave one."),
+                        ]),
+                    ]),
+                    "required": .array([.string("instruction")]),
+                ])
+            ),
+            tool(
+                RealtimeIntentTools.updateTask,
+                "Update or redirect the current task. Use when the user adds instructions or changes direction while a task runs. Returns immediately with a dispatched status.",
+                parameters: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "instruction": .object([
+                            "type": .string("string"),
+                            "description": .string("The update or redirection, as a self-contained instruction."),
+                        ]),
+                    ]),
+                    "required": .array([.string("instruction")]),
+                ])
+            ),
+            tool(
+                RealtimeIntentTools.cancelTask,
+                "Cancel the current background task. Use when the user clearly asks to cancel the running task, not just to stop speaking. Returns immediately with a dispatched status.",
+                parameters: emptyObject
+            ),
+            tool(
+                RealtimeIntentTools.getStatus,
+                "Ask for the current status of the attached session's tasks. Returns immediately with a dispatched status.",
+                parameters: emptyObject
+            ),
+            tool(
+                RealtimeIntentTools.askAboutResult,
+                "Ask a quick question about a finished task's result without starting new work. Returns immediately with a dispatched status.",
+                parameters: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "question": .object([
+                            "type": .string("string"),
+                            "description": .string("The question about the finished task's result."),
+                        ]),
+                    ]),
+                    "required": .array([.string("question")]),
+                ])
+            ),
+        ]
+    }
+}
+
+// MARK: - Chat Completions request/parse
+
+/// Builds and parses OpenAI-compatible Chat Completions exchanges over the
+/// `HTTPTransport` seam (issue #13). Requests are built from the checked
+/// `RealtimeJSON` value tree; responses are parsed with `JSONSerialization`.
+enum ChatCompletions {
+    /// One parsed assistant message.
+    struct Reply: Sendable, Equatable {
+        struct ToolCall: Sendable, Equatable {
+            let id: String
+            let name: String
+            /// Raw JSON text of the call arguments, passed through verbatim.
+            let arguments: String
+        }
+
+        /// Message text; `nil` when the model called tools without speaking.
+        let content: String?
+        let toolCalls: [ToolCall]
+
+        /// The assistant message echoed back into conversation history, carrying
+        /// content and/or tool calls so follow-up rounds stay well-formed.
+        var assistantMessage: RealtimeJSON {
+            var object: [String: RealtimeJSON] = ["role": .string("assistant")]
+            if let content, !content.isEmpty {
+                object["content"] = .string(content)
+            }
+            if !toolCalls.isEmpty {
+                object["tool_calls"] = .array(toolCalls.map { call in
+                    .object([
+                        "id": .string(call.id),
+                        "type": .string("function"),
+                        "function": .object([
+                            "name": .string(call.name),
+                            "arguments": .string(call.arguments),
+                        ]),
+                    ])
+                })
+            }
+            return .object(object)
+        }
+    }
+
+    /// One Chat Completions request.
+    ///
+    /// `tools: nil` sends no tools array; `toolChoiceNone: true` additionally sets
+    /// `tool_choice: "none"` — announcements (`speak`) and digests always run this
+    /// way (A3, I7).
+    static func request(
+        endpoint: HTTPChatEndpoint,
+        messages: [RealtimeJSON],
+        tools: [RealtimeJSON]?,
+        toolChoiceNone: Bool
+    ) -> HTTPRequest {
+        var object: [String: RealtimeJSON] = [
+            "model": .string(endpoint.model),
+            "messages": .array(messages),
+        ]
+        if let tools, !tools.isEmpty {
+            object["tools"] = .array(tools)
+        }
+        if toolChoiceNone {
+            object["tool_choice"] = .string("none")
+        }
+        var headers = [
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        ]
+        if !endpoint.apiKey.isEmpty {
+            headers["Authorization"] = "Bearer \(endpoint.apiKey)"
+        }
+        return HTTPRequest(
+            url: endpoint.chatCompletionsURL,
+            method: "POST",
+            headers: headers,
+            body: Data(RealtimeJSON.object(object).encoded.utf8),
+            timeoutInterval: endpoint.requestTimeout
+        )
+    }
+
+    /// Parses one response into a `Reply`, throwing `TextForegroundError` for
+    /// non-2xx statuses, unusable JSON, or an empty message.
+    static func parse(_ response: HTTPResponse) throws -> Reply {
+        guard (200..<300).contains(response.statusCode) else {
+            throw TextForegroundError.httpFailure(
+                status: response.statusCode,
+                detail: Self.bodySnippet(response.body)
+            )
+        }
+        guard
+            let object = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any],
+            let choices = object["choices"] as? [[String: Any]],
+            let firstChoice = choices.first,
+            let message = firstChoice["message"] as? [String: Any]
+        else {
+            throw TextForegroundError.malformedResponse("no choices[0].message in response body")
+        }
+        let content = message["content"] as? String
+        var calls: [Reply.ToolCall] = []
+        if let rawCalls = message["tool_calls"] as? [[String: Any]] {
+            for raw in rawCalls {
+                guard
+                    let id = raw["id"] as? String,
+                    let function = raw["function"] as? [String: Any],
+                    let name = function["name"] as? String
+                else {
+                    throw TextForegroundError.malformedResponse("tool call without id or function name")
+                }
+                calls.append(Reply.ToolCall(
+                    id: id,
+                    name: name,
+                    arguments: (function["arguments"] as? String) ?? "{}"
+                ))
+            }
+        }
+        if (content?.isEmpty ?? true) && calls.isEmpty {
+            throw TextForegroundError.malformedResponse("message has neither content nor tool calls")
+        }
+        return Reply(content: content, toolCalls: calls)
+    }
+
+    private static func bodySnippet(_ body: Data) -> String {
+        let text = String(decoding: body.prefix(200), as: UTF8.self)
+        return text.isEmpty ? "(empty body)" : text
+    }
+}
+
+// MARK: - Provider
+
+public actor TextForegroundProvider: ForegroundVoiceProtocol {
+    public static let providerIdentifier = "t1-text-foreground"
+
+    /// User-supplied provider configuration.
+    public struct Configuration: Sendable, Equatable {
+        public var endpoint: HTTPChatEndpoint
+        /// Session instructions. Defaults to the pinned PR1 system prompt.
+        public var instructions: String
+        /// How many follow-up rounds the model may spend on tool calls inside one
+        /// user turn before the turn fails (the acknowledgement itself is the last
+        /// round).
+        public var maxToolRounds: Int
+
+        public init(
+            endpoint: HTTPChatEndpoint,
+            instructions: String = CallPrompts.foregroundVoiceSystemPrompt,
+            maxToolRounds: Int = 3
+        ) {
+            self.endpoint = endpoint
+            self.instructions = instructions
+            self.maxToolRounds = maxToolRounds
+        }
+    }
+
+    private let configuration: Configuration
+    private let transport: HTTPTransport
+    private let onEvent: @Sendable (ForegroundEvent) -> Void
+
+    /// Conversation history for the live segment: `[0]` is the system message
+    /// (PR1 instructions + catch-up board); user/assistant/tool messages follow.
+    private var conversation: [RealtimeJSON] = []
+    private var sessionReady = false
+    /// Utterances truncated while their turn was still in flight: pending speech
+    /// for them is suppressed (there is no audio to flush in typed mode).
+    private var truncatedUtterances: [UtteranceID] = []
+    private var typedUtteranceCount = 0
+
+    private static let truncatedUtteranceLimit = 64
+
+    public init(
+        configuration: Configuration,
+        transport: HTTPTransport = URLSessionHTTPTransport(),
+        onEvent: @escaping @Sendable (ForegroundEvent) -> Void = { _ in }
+    ) {
+        self.configuration = configuration
+        self.transport = transport
+        self.onEvent = onEvent
+    }
+
+    public nonisolated var providerID: String { Self.providerIdentifier }
+
+    public nonisolated let capabilities = ForegroundCapabilities(
+        supportsTruncation: true,
+        supportsOutOfBandResponses: true,
+        supportsHiddenPrefixMessages: false
+    )
+
+    // MARK: ForegroundVoiceProtocol
+
+    /// Unified start path (A2): initial entry, re-entry, rollover, and reconnect
+    /// all take exactly this call. Resets the conversation to the system prompt
+    /// with the fresh catch-up board injected (the `< 50 ms` TaskBoard from
+    /// `SessionCore`) and emits `connected`.
+    public func start(sessionID: SessionID, segmentID: SegmentID, board: TaskBoard) async throws {
+        conversation = [
+            .object([
+                "role": .string("system"),
+                "content": .string(systemPromptText(board: board)),
+            ])
+        ]
+        truncatedUtterances.removeAll()
+        sessionReady = true
+        onEvent(.connected(providerID: Self.providerIdentifier))
+    }
+
+    /// Ends the segment locally: clears the conversation and emits a clean
+    /// `disconnected` (no reason — unlike F1, where `disconnected` with a reason
+    /// marks an unexpected transport loss, an HTTP provider has no connection to
+    /// lose). No-op when no segment is live.
+    public func stop() async {
+        guard sessionReady else { return }
+        sessionReady = false
+        conversation = []
+        truncatedUtterances.removeAll()
+        onEvent(.disconnected(reason: nil))
+    }
+
+    /// Streams one finalized user utterance into the conversation and drives the
+    /// model turn to completion, including tool-call rounds and the spoken
+    /// acknowledgement (the `Floor` owner serializes turns; this provider adds
+    /// no arbitration of its own).
+    public func sendUserSpeech(utteranceID: UtteranceID, transcript: String) async throws {
+        try requireSession()
+        conversation.append(.object([
+            "role": .string("user"),
+            "content": .string(transcript),
+        ]))
+        try await runTurn(utteranceID: utteranceID, kind: .smallTalk)
+    }
+
+    /// Announcement speech (I7: tools disabled). Runs strictly out-of-band: a
+    /// single-shot request with no tools array and `tool_choice: "none"`, whose
+    /// messages never touch the conversation history.
+    public func speak(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async throws {
+        try requireSession()
+        let reply = try await exchange(
+            messages: [
+                .object([
+                    "role": .string("system"),
+                    "content": .string(Self.announcementInstructions),
+                ]),
+                .object([
+                    "role": .string("user"),
+                    "content": .string("Announcement to speak: \(text)"),
+                ]),
+            ],
+            tools: nil,
+            toolChoiceNone: true
+        )
+        guard let content = reply.content, !content.isEmpty else {
+            let error = TextForegroundError.malformedResponse("announcement reply without content")
+            onEvent(.error(message: "\(error)"))
+            throw error
+        }
+        emitSpeech(utteranceID: utteranceID, kind: kind, text: content)
+    }
+
+    /// Barge-in (I3): in typed mode there is no audio to flush, so truncation
+    /// suppresses any not-yet-emitted speech of `utteranceID` — in practice a
+    /// turn still awaiting its HTTP reply. Speech already emitted cannot be
+    /// retracted; the `Floor` owner handles playback state.
+    public func truncate(utteranceID: UtteranceID) async throws {
+        try requireSession()
+        if !truncatedUtterances.contains(utteranceID) {
+            truncatedUtterances.append(utteranceID)
+            if truncatedUtterances.count > Self.truncatedUtteranceLimit {
+                truncatedUtterances.removeFirst(truncatedUtterances.count - Self.truncatedUtteranceLimit)
+            }
+        }
+    }
+
+    // MARK: Typed-as-speech entry (M3)
+
+    /// Typed-as-speech input (M3): the typed text is treated exactly like a
+    /// finalized ASR transcript — `userSpeechFinal` is emitted for the
+    /// coordinator, then the turn runs like any spoken utterance. Returns the
+    /// generated utterance id.
+    @discardableResult
+    public func submitTypedUtterance(_ text: String) async throws -> UtteranceID {
+        try requireSession()
+        typedUtteranceCount += 1
+        let utteranceID = UtteranceID("typed_\(typedUtteranceCount)")
+        onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: text))
+        try await sendUserSpeech(utteranceID: utteranceID, transcript: text)
+        return utteranceID
+    }
+
+    // MARK: Internals
+
+    private func requireSession() throws {
+        guard sessionReady else { throw TextForegroundError.notStarted }
+    }
+
+    /// The system prompt for one segment: PR1 instructions plus the catch-up
+    /// board, injected into the single system message (A2).
+    private func systemPromptText(board: TaskBoard) -> String {
+        configuration.instructions + "\n\n" + ForegroundSpeechDigest.boardText(board)
+    }
+
+    /// Drives one user turn: request with the five intent tools; tool calls are
+    /// answered immediately with `{"status": "dispatched"}` (I9) and echoed into
+    /// history, then the model is asked again for its spoken acknowledgement,
+    /// bounded by `maxToolRounds`.
+    private func runTurn(utteranceID: UtteranceID, kind: UtteranceKind) async throws {
+        var round = 0
+        while true {
+            let reply = try await exchange(
+                messages: conversation,
+                tools: ChatIntentTools.schemas(),
+                toolChoiceNone: false
+            )
+            conversation.append(reply.assistantMessage)
+            if let content = reply.content, !content.isEmpty {
+                emitSpeech(utteranceID: utteranceID, kind: kind, text: content)
+            }
+            guard !reply.toolCalls.isEmpty else { return }
+            for call in reply.toolCalls {
+                onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
+                onEvent(.toolResult(name: call.name, status: "dispatched"))
+                conversation.append(.object([
+                    "role": .string("tool"),
+                    "tool_call_id": .string(call.id),
+                    "content": .string(#"{"status":"dispatched"}"#),
+                ]))
+            }
+            round += 1
+            guard round <= configuration.maxToolRounds else {
+                let error = TextForegroundError.toolLoopExceeded(rounds: configuration.maxToolRounds)
+                onEvent(.error(message: "\(error)"))
+                throw error
+            }
+        }
+    }
+
+    /// One HTTP exchange. Failures emit an `error` event (so the normalized event
+    /// stream stays complete for the UI and flight recorder) and throw.
+    private func exchange(
+        messages: [RealtimeJSON],
+        tools: [RealtimeJSON]?,
+        toolChoiceNone: Bool
+    ) async throws -> ChatCompletions.Reply {
+        let request = ChatCompletions.request(
+            endpoint: configuration.endpoint,
+            messages: messages,
+            tools: tools,
+            toolChoiceNone: toolChoiceNone
+        )
+        let response: HTTPResponse
+        do {
+            response = try await transport.send(request)
+        } catch {
+            let error = TextForegroundError.transportFailed("\(error)")
+            onEvent(.error(message: "\(error)"))
+            throw error
+        }
+        do {
+            return try ChatCompletions.parse(response)
+        } catch {
+            onEvent(.error(message: "\(error)"))
+            throw error
+        }
+    }
+
+    /// Emits the agent-speech triplet for one reply, unless the utterance was
+    /// truncated in flight (typed mode: one delta carries the whole text).
+    private func emitSpeech(utteranceID: UtteranceID, kind: UtteranceKind, text: String) {
+        if let index = truncatedUtterances.firstIndex(of: utteranceID) {
+            truncatedUtterances.remove(at: index)
+            return
+        }
+        onEvent(.agentSpeechStarted(utteranceID: utteranceID, kind: kind))
+        onEvent(.agentSpeechDelta(utteranceID: utteranceID, text: text))
+        onEvent(.agentSpeechEnded(utteranceID: utteranceID))
+    }
+
+    /// Announcement instruction (same wording as the F1 provider so both engines
+    /// speak announcements identically).
+    static let announcementInstructions =
+        "You are the announcement voice of a foreground assistant. Speak exactly the following text, verbatim, in the user's language, and say nothing else."
+}

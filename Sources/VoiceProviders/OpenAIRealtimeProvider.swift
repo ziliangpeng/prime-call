@@ -530,14 +530,14 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
     /// collects the output-audio transcript; the audio itself is discarded.
     /// When no session is live, falls back to a local trim of the message text.
     public func speechText(for message: TranscriptMessage, board: TaskBoard) async -> String {
-        guard sessionReady else { return Self.fallbackDigest(for: message) }
+        guard sessionReady else { return ForegroundSpeechDigest.fallback(for: message) }
         do {
             return try await runOutofBand(
                 instructions: "You write the spoken text for the voice interface of an assistant session. Turn the assistant message below into at most two short, natural spoken sentences in the message's own language. Never read code, diffs, file paths, or URLs aloud; give the gist and say the details are on screen. Return only the words to speak.",
-                inputText: Self.digestInput(message: message, board: board)
+                inputText: ForegroundSpeechDigest.digestInput(message: message, board: board)
             )
         } catch {
-            return Self.fallbackDigest(for: message)
+            return ForegroundSpeechDigest.fallback(for: message)
         }
     }
 
@@ -990,29 +990,10 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         ])
     }
 
-    /// Renders the catch-up board as silent system-item context (A2).
+    /// Renders the catch-up board as silent system-item context (A2). Shared with
+    /// the HTTP digester via `ForegroundSpeechDigest` so the two never drift.
     public static func boardContextText(_ board: TaskBoard) -> String {
-        guard !board.entries.isEmpty else { return "Task board: no tasks." }
-        let lines = board.entries.map { entry in
-            "- \(entry.title) [\(entry.phase.rawValue)]: \(entry.summary)"
-        }
-        return "Task board — current state of the attached session's tasks:\n" + lines.joined(separator: "\n")
-    }
-
-    private static func digestInput(message: TranscriptMessage, board: TaskBoard) -> String {
-        boardContextText(board) + "\n\nAssistant message to speak:\n" + message.text
-    }
-
-    /// Local fallback digest when no session is live: first sentences, trimmed.
-    private static func fallbackDigest(for message: TranscriptMessage) -> String {
-        let sentences = message.text
-            .components(separatedBy: CharacterSet(charactersIn: ".!?。！？\n"))
-            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        var text = sentences.prefix(2).joined(separator: ". ")
-        if !text.isEmpty && !".!?。！？".unicodeScalars.contains(where: { text.hasSuffix(String($0)) }) {
-            text += "."
-        }
-        return String(text.prefix(240))
+        ForegroundSpeechDigest.boardText(board)
     }
 
     private static func estimatedMilliseconds(bytes: Int) -> Int {
