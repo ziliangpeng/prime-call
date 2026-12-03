@@ -15,6 +15,14 @@ struct M6SettingsAndReplayTests {
         UserDefaults(suiteName: "m6-settings-\(UUID().uuidString)")!
     }
 
+    /// A config file location that does not exist, so tests stay hermetic
+    /// regardless of the developer machine's own config file.
+    private func absentConfigURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("m6-absent-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("config.json")
+    }
+
     // MARK: Keychain round-trip
 
     @Test func keychainRoundTrip() throws {
@@ -39,7 +47,12 @@ struct M6SettingsAndReplayTests {
     @Test func apiKeyLivesOnlyInKeychain() throws {
         let defaults = makeDefaults()
         let keychain = InMemoryKeychainStore()
-        let store = SettingsStore(defaults: defaults, keychain: keychain)
+        let store = SettingsStore(
+            defaults: defaults,
+            keychain: keychain,
+            configFileURL: absentConfigURL(),
+            environment: { [:] }
+        )
 
         try store.setAPIKey("unit-test-secret")
 
@@ -61,27 +74,48 @@ struct M6SettingsAndReplayTests {
 
     // MARK: Settings persistence and zero defaults
 
-    @Test func settingsPersistToDefaults() throws {
-        let suite = "m6-settings-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let store = SettingsStore(defaults: defaults, keychain: InMemoryKeychainStore())
+    @Test func settingsPersistToConfigFileAndLegacyDefaultsStillLoad() throws {
+        let configURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("m6-settings-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("config.json")
+        // Legacy values (pre-config-file versions stored them in UserDefaults)
+        // still load when the config file does not set a field.
+        let defaults = makeDefaults()
+        defaults.set("f1-realtime", forKey: SettingsStore.Key.provider)
+
+        let store = SettingsStore(
+            defaults: defaults,
+            configFileURL: configURL,
+            environment: { [:] }
+        )
+        #expect(store.provider == .f1Realtime)
 
         store.provider = .f2HTTP
         store.baseURLText = "https://api.example.com/v1"
         store.model = "example-model"
+        store.voiceName = "example-voice"
         store.softGateMode = .readOnly
 
-        // A fresh store over the same defaults reads everything back.
-        let reloaded = SettingsStore(defaults: defaults, keychain: InMemoryKeychainStore())
+        // A fresh store over the same config file reads everything back; the
+        // legacy defaults value no longer wins once the file sets the field.
+        let reloaded = SettingsStore(
+            defaults: makeDefaults(),
+            configFileURL: configURL,
+            environment: { [:] }
+        )
         #expect(reloaded.provider == .f2HTTP)
         #expect(reloaded.baseURLText == "https://api.example.com/v1")
         #expect(reloaded.model == "example-model")
+        #expect(reloaded.voiceName == "example-voice")
         #expect(reloaded.softGateMode == .readOnly)
     }
 
     @Test func freshInstallStartsUnconfigured() {
-        let store = SettingsStore(defaults: makeDefaults(), keychain: InMemoryKeychainStore())
+        let store = SettingsStore(
+            defaults: makeDefaults(),
+            configFileURL: absentConfigURL(),
+            environment: { [:] }
+        )
 
         // Zero default endpoints and zero default keys.
         #expect(store.baseURLText.isEmpty)
@@ -121,7 +155,9 @@ struct M6SettingsAndReplayTests {
         let passing = SettingsStore(
             defaults: makeDefaults(),
             keychain: InMemoryKeychainStore(),
-            audioChecker: { "audio ok" }
+            configFileURL: absentConfigURL(),
+            audioChecker: { "audio ok" },
+            environment: { [:] }
         )
         await passing.runAudioCheck()
         #expect(passing.audioCheck == .passed("audio ok"))
@@ -130,7 +166,9 @@ struct M6SettingsAndReplayTests {
         let failing = SettingsStore(
             defaults: makeDefaults(),
             keychain: InMemoryKeychainStore(),
-            audioChecker: { throw Boom() }
+            configFileURL: absentConfigURL(),
+            audioChecker: { throw Boom() },
+            environment: { [:] }
         )
         await failing.runAudioCheck()
         if case .failed = failing.audioCheck {} else {

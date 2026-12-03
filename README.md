@@ -42,9 +42,9 @@ Set `PRIME_CALL_SIGN_IDENTITY` to a stable local signing identity if you want th
 to survive rebuilds without Gatekeeper re-prompting. First launch asks for **microphone
 permission** (Voice Mode); Text Mode works without it.
 
-The app currently ships the **Text Mode** UI. Voice Mode runs on the provider engines below at
-the library level; the in-app Voice Mode UI, provider picker, and Keychain settings land with
-M6 (#17).
+The app ships the **Text Mode** UI plus **Voice Mode** over the provider engines below, configured
+in-app (⌘,) or via the config file. Requesting Voice Mode while unconfigured opens Settings with a
+banner instead of an error.
 
 ## Foreground voice providers
 
@@ -58,8 +58,29 @@ Three interchangeable engines implement the same `ForegroundVoiceProtocol` seam
 | `t1-text-foreground` | Chat Completions HTTP | Voice Mode without audio hardware (typed-as-speech) |
 
 **Configuration (no defaults live in this repo).** Every endpoint URL, model id, and voice name is
-user-supplied at runtime; API keys are stored in the macOS Keychain by the app — never in files,
-environment variables, or the repository. Placeholder example:
+user-supplied at runtime. The app reads its Voice configuration from, in order:
+
+1. `~/.config/prime-call/config.json` (owner-only, `0600`; path overridable via `PRIME_CALL_CONFIG`)
+   — the primary store; the Settings UI (⌘,) edits and persists there directly, including the API
+   key, which never touches `UserDefaults`:
+
+   ```json
+   {
+     "provider": "f1-realtime",
+     "baseURL": "https://api.example.com/v1",
+     "model": "example-model",
+     "voice": "example-voice",
+     "apiKey": "optional-secret",
+     "softGateMode": "ask-before-write"
+   }
+   ```
+
+2. legacy `UserDefaults` values (fields the file does not set), and
+3. the `PRIME_CALL_LLM_URL` / `PRIME_CALL_LLM_MODEL` / `PRIME_CALL_API_KEY` environment variables.
+
+The base URL may be an API base (`…/v1`) or a full `/chat/completions` URL; the chat,
+`/audio/transcriptions`, and `/audio/speech` endpoints are derived from it. Placeholder provider
+configuration example:
 
 ```swift
 // F2, purely illustrative — use your own endpoint values.

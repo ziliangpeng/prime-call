@@ -9,15 +9,19 @@ import CallCore
 struct SingleSessionView: View {
     @Bindable var model: TextModeViewModel
     let voice: VoiceModeController
+    let settings: SettingsStore
     @State private var showingSwitcher = false
     @State private var showingSettings = false
-    @State private var settingsStore = SettingsStore()
+    /// Set when the Settings sheet opens because Voice Mode was requested while
+    /// unconfigured, so the sheet shows the configuration banner.
+    @State private var showingConfigurationBanner = false
     @State private var pill: FloatingPillController
     @State private var hotkeys = GlobalHotkeys()
 
-    init(model: TextModeViewModel, voice: VoiceModeController) {
+    init(model: TextModeViewModel, voice: VoiceModeController, settings: SettingsStore) {
         self.model = model
         self.voice = voice
+        self.settings = settings
         _pill = State(
             initialValue: FloatingPillController(
                 rootView: FloatingPillView(voice: voice, model: model)
@@ -39,7 +43,14 @@ struct SingleSessionView: View {
                 }
             }
             if voice.showsVoiceBar {
-                VoiceBarView(voice: voice, childCount: model.activeChildren.count)
+                VoiceBarView(
+                    voice: voice,
+                    childCount: model.activeChildren.count,
+                    onOpenSettings: {
+                        showingConfigurationBanner = voice.needsConfiguration
+                        showingSettings = true
+                    }
+                )
                 Divider()
             }
             ComposerView(model: model, voice: voice)
@@ -48,7 +59,7 @@ struct SingleSessionView: View {
             SessionSwitcherView(model: model)
         }
         .sheet(isPresented: $showingSettings) {
-            SettingsView(store: settingsStore)
+            SettingsView(store: settings, showsConfigurationBanner: showingConfigurationBanner)
         }
         .confirmationDialog(
             "Enter Voice Mode on this session?",
@@ -83,6 +94,15 @@ struct SingleSessionView: View {
         .onChange(of: model.currentSessionID) { _, sessionID in
             guard let sessionID else { return }
             Task { await voice.switchSession(to: sessionID) }
+        }
+        .onChange(of: voice.pendingConfigurationNotice) { _, pending in
+            // Voice Mode was requested (button, ⌘⇧V, or the global hotkey) while
+            // unconfigured: open Settings with a clear banner instead of a raw
+            // configuration error.
+            guard pending else { return }
+            voice.clearConfigurationNotice()
+            showingConfigurationBanner = true
+            showingSettings = true
         }
         .onChange(of: voice.pendingComposerDraft) { _, draft in
             // I15: unprocessed speech from the ended segment becomes a composer
@@ -131,6 +151,7 @@ struct SingleSessionView: View {
             .keyboardShortcut(".", modifiers: .command)
             .help("Abort the running turn and clear the queue")
             Button {
+                showingConfigurationBanner = false
                 showingSettings = true
             } label: {
                 Image(systemName: "gearshape")
@@ -147,6 +168,9 @@ struct SingleSessionView: View {
         if voice.isVoiceActive {
             Task { await voice.endVoiceMode() }
         } else {
+            // Unconfigured stores never enter Voice Mode: the controller raises
+            // `pendingConfigurationNotice` and the onChange above opens Settings
+            // with the configuration banner.
             Task {
                 await voice.requestVoiceMode(externalSession: model.isCurrentSessionExternal)
             }

@@ -1,22 +1,30 @@
 import SwiftUI
 
-/// Settings sheet (issue #17 Part 1): provider picker, generic base URL and model,
-/// API key (stored only in the Keychain), soft-gate mode, and the Audio Check
-/// status button.
+/// Settings sheet (issue #17 Part 1): provider picker, generic base URL, model,
+/// and TTS voice, API key, soft-gate mode, and the Audio Check status button.
+/// Everything persists to the local config file (owner-only permissions); the
+/// API key never touches `UserDefaults`.
 @MainActor
 public struct SettingsView: View {
     @Bindable private var store: SettingsStore
+    /// Shown when the sheet opened because Voice Mode was requested while
+    /// unconfigured.
+    private let showsConfigurationBanner: Bool
 
     @State private var apiKeyDraft: String
     @State private var apiKeyNote: String?
 
-    public init(store: SettingsStore) {
+    public init(store: SettingsStore, showsConfigurationBanner: Bool = false) {
         self.store = store
+        self.showsConfigurationBanner = showsConfigurationBanner
         _apiKeyDraft = State(initialValue: store.apiKey() ?? "")
     }
 
     public var body: some View {
         Form {
+            if showsConfigurationBanner {
+                configurationBanner
+            }
             providerSection
             endpointSection
             apiKeySection
@@ -25,6 +33,17 @@ public struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(minWidth: 480, minHeight: 420)
+    }
+
+    private var configurationBanner: some View {
+        Section {
+            Label(
+                "Configure your Voice provider URL and model to start Voice Mode.",
+                systemImage: "waveform.badge.exclamationmark"
+            )
+            .font(.callout)
+            .padding(.vertical, 4)
+        }
     }
 
     private var providerSection: some View {
@@ -38,12 +57,17 @@ public struct SettingsView: View {
     }
 
     private var endpointSection: some View {
-        Section("Endpoint") {
+        Section {
             TextField("Base URL (for example https://api.example.com/v1)", text: $store.baseURLText)
             if case .invalid(let reason) = store.validatedBaseURL, !store.baseURLText.isEmpty {
                 Text(reason).font(.caption).foregroundStyle(.secondary)
             }
             TextField("Model", text: $store.model)
+            TextField("TTS voice (F1/F2)", text: $store.voiceName)
+        } header: {
+            Text("Endpoint")
+        } footer: {
+            Text("The base URL may be an API base (…/v1) or a full /chat/completions URL; chat, transcription, and speech endpoints are derived from it. Settings persist to the config file at \(store.configFilePath).")
         }
     }
 
@@ -77,7 +101,7 @@ public struct SettingsView: View {
         } header: {
             Text("API Key")
         } footer: {
-            Text("Stored only in the macOS Keychain — never in UserDefaults or plain files.")
+            Text("Stored in the local config file (owner-only permissions) — never in UserDefaults.")
         }
     }
 

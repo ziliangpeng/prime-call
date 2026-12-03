@@ -244,6 +244,8 @@ public enum OpenAIRealtimeProviderError: Error, Equatable, CustomStringConvertib
     case responseTimedOut(utterance: String)
     /// No conversation item id is known for the utterance (`deleteUnspokenItem`).
     case noItemForUtterance(String)
+    /// A spoken-utterance submission carried no audio at all.
+    case emptyAudioInput
 
     public var description: String {
         switch self {
@@ -253,6 +255,7 @@ public enum OpenAIRealtimeProviderError: Error, Equatable, CustomStringConvertib
         case .responseCreateRejected(let code): return "response.create rejected (soft error \(code))"
         case .responseTimedOut(let utterance): return "response timed out for \(utterance)"
         case .noItemForUtterance(let utterance): return "no conversation item known for \(utterance)"
+        case .emptyAudioInput: return "spoken utterance carried no audio"
         }
     }
 }
@@ -300,6 +303,8 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
     private var answeredCallKeys: Set<String> = []
     /// Digest transcripts of out-of-band (unattributed) responses.
     private var digestBuffers: [String: String] = [:]
+    private var spokenUtteranceCount = 0
+    private var typedUtteranceCount = 0
 
     // MARK: Event observation
 
@@ -520,6 +525,61 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
             "content_index": .int(audioItem.contentIndex),
             "audio_end_ms": .int(playedMilliseconds),
         ]))
+    }
+
+    // MARK: Spoken and typed input (M7 audio path)
+
+    /// One captured spoken utterance (24 kHz mono PCM16): appends the audio to
+    /// the input buffer, commits it, and — client arbitration — creates the
+    /// attributed reply. The transcript is not known locally on this dialect
+    /// (the server hears the audio item), so `userSpeechFinal` carries an empty
+    /// transcript and the model's intent tools carry the instruction.
+    @discardableResult
+    public func sendUserAudio(_ pcm24k: Data) async throws -> UtteranceID {
+        try requireSession()
+        guard !pcm24k.isEmpty else { throw OpenAIRealtimeProviderError.emptyAudioInput }
+        spokenUtteranceCount += 1
+        let utteranceID = UtteranceID("spoken_\(spokenUtteranceCount)")
+        onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: ""))
+
+        try await send(.object([
+            "type": .string("input_audio_buffer.append"),
+            "audio": .string(pcm24k.base64EncodedString()),
+        ]))
+
+        // Commit, then wait for the committed ack before creating the response.
+        let commitWaiterID = registerWaiter { $0.kind == .inputAudioBufferCommitted || $0.kind == .error }
+        do {
+            try await send(.object(["type": .string("input_audio_buffer.commit")]))
+        } catch {
+            removeWaiter(commitWaiterID)
+            throw error
+        }
+        guard let committed = await awaitWaiter(commitWaiterID, timeout: configuration.ackTimeout) else {
+            throw OpenAIRealtimeProviderError.responseTimedOut(utterance: "input_audio_buffer.commit")
+        }
+        if committed.kind == .error {
+            throw OpenAIRealtimeProviderError.sessionUpdateRejected(
+                committed.errorMessage ?? committed.errorCode ?? "input_audio_buffer.commit rejected"
+            )
+        }
+
+        try await createResponse(utteranceID: utteranceID, kind: .smallTalk, response: .object([:]))
+        try await awaitDone(utteranceID: utteranceID)
+        return utteranceID
+    }
+
+    /// Typed-as-speech input (the same seam the T1 provider implements): the
+    /// typed text becomes a user conversation item and the attributed reply is
+    /// created, so the Voice Bar simulator works on F1.
+    @discardableResult
+    public func submitTypedUtterance(_ text: String) async throws -> UtteranceID {
+        try requireSession()
+        typedUtteranceCount += 1
+        let utteranceID = UtteranceID("typed_\(typedUtteranceCount)")
+        onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: text))
+        try await sendUserSpeech(utteranceID: utteranceID, transcript: text)
+        return utteranceID
     }
 
     // MARK: DigesterProtocol

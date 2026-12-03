@@ -916,3 +916,84 @@ private func waitUntil(
         // Expected.
     }
 }
+
+
+// MARK: - Spoken audio input + typed-as-speech input (M7 audio path)
+
+@Test func sendUserAudioAppendsCommitsAndCreatesAttributedResponse() async throws {
+    let mock = MockRealtimeTransport()
+    scriptStandardServer(mock)
+    mock.whenSent("input_audio_buffer.append") { _, _ in [] }
+    mock.whenSent("input_audio_buffer.commit") { _, _ in
+        [frame("input_audio_buffer.committed")]
+    }
+    let events = EventLog()
+    let provider = makeProvider(transports: [mock], events: events)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeBoard(["Deploy the widget"])
+    )
+
+    let pcm = Data([0x01, 0x02, 0x03, 0x04])
+    let utteranceID = try await provider.sendUserAudio(pcm)
+
+    #expect(utteranceID.rawValue.hasPrefix("spoken_"))
+    // Wire shape: one append carrying the base64 PCM, one commit, one
+    // attributed response.create (client arbitration).
+    let append = try #require(mock.sentObjects(ofType: "input_audio_buffer.append").first)
+    #expect(append["audio"] as? String == pcm.base64EncodedString())
+    #expect(mock.sentObjects(ofType: "input_audio_buffer.commit").count == 1)
+    #expect(mock.sentObjects(ofType: "response.create").count == 1)
+
+    // The utterance flowed as speech: finalized for the coordinator, then the
+    // attributed reply's start/end triplet (I15 + A3).
+    #expect(events.all.contains(.userSpeechFinal(utteranceID: utteranceID, transcript: "")))
+    #expect(events.all.contains(.agentSpeechStarted(utteranceID: utteranceID, kind: .smallTalk)))
+    #expect(events.all.contains(.agentSpeechEnded(utteranceID: utteranceID)))
+}
+
+@Test func sendUserAudioRejectsEmptyPCM() async throws {
+    let mock = MockRealtimeTransport()
+    scriptStandardServer(mock)
+    let events = EventLog()
+    let provider = makeProvider(transports: [mock], events: events)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeBoard([])
+    )
+
+    await #expect(throws: OpenAIRealtimeProviderError.self) {
+        try await provider.sendUserAudio(Data())
+    }
+    #expect(mock.sentObjects(ofType: "input_audio_buffer.append").isEmpty)
+}
+
+@Test func submitTypedUtteranceRunsTheUserItemPath() async throws {
+    let mock = MockRealtimeTransport()
+    scriptStandardServer(mock)
+    let events = EventLog()
+    let provider = makeProvider(transports: [mock], events: events)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeBoard([])
+    )
+
+    let utteranceID = try await provider.submitTypedUtterance("Hello there")
+
+    #expect(utteranceID.rawValue.hasPrefix("typed_"))
+    #expect(events.all.contains(.userSpeechFinal(utteranceID: utteranceID, transcript: "Hello there")))
+    // The typed text became a user conversation item and the attributed reply
+    // was created (the exact `sendUserSpeech` wire shape).
+    let userItem = try #require(mock.sentObjects(ofType: "conversation.item.create").first { object in
+        ((object["item"] as? [String: Any])?["role"] as? String) == "user"
+    })
+    let content = try #require(
+        ((userItem["item"] as? [String: Any])?["content"] as? [[String: Any]])?.first
+    )
+    #expect(content["text"] as? String == "Hello there")
+    #expect(mock.sentObjects(ofType: "response.create").count == 1)
+    #expect(events.all.contains(.agentSpeechEnded(utteranceID: utteranceID)))
+}
