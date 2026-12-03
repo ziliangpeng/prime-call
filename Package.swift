@@ -32,7 +32,7 @@ let package = Package(
         // lives next to the window code in Sources/PrimeCall/.
         .testTarget(
             name: "PrimeCallTests",
-            dependencies: ["PrimeCall", "CallCore", "DaemonKit"]
+            dependencies: ["PrimeCall", "CallCore", "DaemonKit", "prime-call-probe"]
         ),
     ]
 )

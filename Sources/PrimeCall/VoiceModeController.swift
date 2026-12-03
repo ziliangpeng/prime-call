@@ -159,6 +159,20 @@ public final class VoiceModeController {
     public private(set) var sidecarRecordCount = 0
     /// Invariant violations observed after reducer steps (A5; empty in a healthy run).
     public private(set) var invariantViolations: [String] = []
+    /// Soft mic mute (issue #17): while muted, typed-as-speech is refused exactly
+    /// like a muted microphone would refuse capture; the real mic gate lands with
+    /// the AudioIO wiring.
+    public private(set) var isMicMuted = false
+    /// The utterance the agent is currently streaming or draining, for the
+    /// Interrupt button's armed state (barge-in, I3). It stays armed after
+    /// `agentSpeechEnded` — the tail is still playing — and is disarmed only by
+    /// `playbackDrained` (I4), a barge-in truncation, or leaving Voice Mode.
+    public private(set) var activeAgentUtteranceID: UtteranceID?
+    /// Compact TaskBoard projection for the Voice Bar and the floating pill.
+    public private(set) var taskBoardEntries: [TaskBoardEntry] = []
+    /// Timeline speech marks projected from the in-memory sidecar (issue #17),
+    /// rendered as badges in the transcript when present.
+    public private(set) var speechMarks: [TimelineSpeechMark] = []
 
     public var isVoiceActive: Bool {
         if case .voice = mode { return true }
@@ -190,6 +204,9 @@ public final class VoiceModeController {
     private var deferredEvents: [CallEvent] = []
 
     @ObservationIgnored private let channel = ForegroundEventChannel()
+    /// The voice-sidecar records kept this app run (the on-disk JSONL lands with
+    /// the flight recorder); `speechMarks` is the timeline projection of these.
+    @ObservationIgnored private var sidecarRecords: [VoiceSidecarRecord] = []
     @ObservationIgnored private var started = false
     @ObservationIgnored nonisolated(unsafe) private var foregroundTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var workerTask: Task<Void, Never>?
@@ -273,6 +290,11 @@ public final class VoiceModeController {
         lastAgentCaption = nil
         activeSegmentID = nil
         isHoldingDispatch = false
+        isMicMuted = false
+        activeAgentUtteranceID = nil
+        taskBoardEntries = []
+        speechMarks = []
+        sidecarRecords = []
         updateProjections()
     }
 
@@ -314,7 +336,7 @@ public final class VoiceModeController {
     /// finalized ASR transcript would (`userSpeechFinal` → intent tools → spoken
     /// acknowledgement), without any microphone.
     public func submitSimulatedSpeech(_ text: String) async {
-        guard !text.isEmpty, isVoiceActive, let foreground else { return }
+        guard !text.isEmpty, isVoiceActive, !isMicMuted, let foreground else { return }
         lastUserCaption = text
         do {
             try await foreground.submitTypedUtterance(text)
@@ -335,6 +357,19 @@ public final class VoiceModeController {
     /// foreground instructions, so a change applies from the next segment start.
     public func setAskBeforeWrite(_ enabled: Bool) {
         askBeforeWrite = enabled
+    }
+
+    /// Toggles the mic mute (issue #17): muted speech is refused, not queued.
+    public func setMicMuted(_ muted: Bool) {
+        isMicMuted = muted
+    }
+
+    /// Interrupt (barge-in, I3): the confirmed barge-in audio event runs through
+    /// the reducer, which flushes playback, truncates the streaming utterance, and
+    /// hands the floor back to the user.
+    public func interruptSpeaking() async {
+        guard isVoiceActive else { return }
+        await process(.audio(.bargeInConfirmed))
     }
 
     /// Hands the exit-converted draft (I15) to the composer and clears it here.
@@ -389,6 +424,12 @@ public final class VoiceModeController {
                 lastUserCaption = transcript
             case .agentSpeechDelta(_, let text):
                 lastAgentCaption = text
+            case .agentSpeechStarted(let utteranceID, _):
+                // A late-arriving start (for example racing the exit transition)
+                // must not re-arm an utterance in Text Mode.
+                if case .voice = state.session.mode {
+                    activeAgentUtteranceID = utteranceID
+                }
             default:
                 break
             }
@@ -397,6 +438,12 @@ public final class VoiceModeController {
             if case .agentSpeechEnded(let utteranceID) = foregroundEvent {
                 deferredEvents.append(.audio(.playbackDrained(utteranceID: utteranceID)))
             }
+        }
+        // The utterance stays armed (interrupt-able) while it streams or drains;
+        // only the drained audio event (I4) disarms it here.
+        if case .audio(.playbackDrained(let utteranceID)) = timestamped.event,
+           activeAgentUtteranceID == utteranceID {
+            activeAgentUtteranceID = nil
         }
 
         updateProjections()
@@ -421,6 +468,10 @@ public final class VoiceModeController {
         workerState = state.session.worker
         activeSegmentID = state.voice?.segmentID
         isHoldingDispatch = state.voice?.heldDispatch != nil
+        taskBoardEntries = state.voice?.taskBoard.entries ?? []
+        if state.voice == nil {
+            activeAgentUtteranceID = nil
+        }
         pendingComposerDraft = reducer.pendingComposerDraft
         switch state.voice?.floor {
         case nil: floorBadge = .inactive
@@ -466,6 +517,9 @@ public final class VoiceModeController {
 
             case .truncate(let utteranceID):
                 try? await foreground?.truncate(utteranceID: utteranceID)
+                if activeAgentUtteranceID == utteranceID {
+                    activeAgentUtteranceID = nil
+                }
 
             case .startCapture, .stopCapture, .duckPlayback, .flushPlayback:
                 // Typed mode has no audio hardware; the AudioIO engine lands in M4.
@@ -476,8 +530,10 @@ public final class VoiceModeController {
                 // `agentSpeechEnded`, so no epoch bookkeeping is needed here.
                 break
 
-            case .sidecarAppend:
+            case .sidecarAppend(let record):
                 sidecarRecordCount += 1
+                sidecarRecords.append(record)
+                speechMarks = SpeechMarkProjection.project(sidecarRecords)
 
             case .scheduleTimer(let request):
                 armTimer(request)

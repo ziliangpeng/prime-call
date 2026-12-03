@@ -3,15 +3,22 @@ import SwiftUI
 import CallCore
 
 /// The scrollable session transcript: chat messages (Markdown for assistant output,
-/// verbatim for user input) and collapsed tool-activity rows, auto-following the
-/// latest content.
+/// verbatim for user input), collapsed tool-activity rows, voice timeline badges
+/// (issue #17) when speech marks are present, auto-following the latest content.
 struct TranscriptView: View {
     let model: TextModeViewModel
+    /// Voice timeline marks projected from the voice sidecar; rendered as badges
+    /// while present (empty in Text Mode or before any voice activity).
+    var speechMarks: [TimelineSpeechMark] = []
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                if model.transcript.isEmpty {
+                if !speechMarks.isEmpty {
+                    SpeechMarkStrip(marks: speechMarks)
+                        .padding(.bottom, 4)
+                }
+                if model.transcript.isEmpty && speechMarks.isEmpty {
                     ContentUnavailableView(
                         "No messages",
                         systemImage: "text.bubble",
@@ -153,5 +160,96 @@ struct ToolActivityRow: View {
 
     private var firstLine: String {
         message.text.split(separator: "\n").first.map(String.init) ?? "Tool activity"
+    }
+}
+
+/// The voice timeline strip (issue #17 part 2): the speech marks projected from the
+/// voice sidecar, as compact badges above the transcript.
+struct SpeechMarkStrip: View {
+    let marks: [TimelineSpeechMark]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform.badge.mic")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Voice timeline (segments, speech, voice-only content)")
+                ForEach(marks) { mark in
+                    SpeechMarkBadge(mark: mark)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+        }
+    }
+}
+
+/// One timeline badge: a segment boundary, a user utterance, or voice-only content.
+struct SpeechMarkBadge: View {
+    let mark: TimelineSpeechMark
+
+    var body: some View {
+        Label(labelText, systemImage: iconName)
+            .font(.caption2)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.14), in: Capsule())
+            .foregroundStyle(tint)
+            .help(helpText)
+    }
+
+    private var labelText: String {
+        switch mark.kind {
+        case .segmentStart(let reason):
+            return "Segment start · \(reason.rawValue)"
+        case .segmentEnd(let reason):
+            return "Segment end · \(reason.rawValue)"
+        case .userUtterance(let transcript, let disposition):
+            return "\"\(transcript)\" · \(Self.dispositionLabel(disposition))"
+        case .voiceOnlyMessage(let kind, let text):
+            return "\(kind.rawValue) · \(text)"
+        }
+    }
+
+    private var iconName: String {
+        switch mark.kind {
+        case .segmentStart: return "arrow.right.circle"
+        case .segmentEnd: return "stop.circle"
+        case .userUtterance: return "person.wave.2"
+        case .voiceOnlyMessage: return "speaker.wave.2"
+        }
+    }
+
+    private var tint: Color {
+        switch mark.kind {
+        case .segmentStart: return .green
+        case .segmentEnd: return .gray
+        case .userUtterance: return .accentColor
+        case .voiceOnlyMessage: return .purple
+        }
+    }
+
+    private var helpText: String {
+        switch mark.kind {
+        case .segmentStart(let reason):
+            return "Voice segment started (\(reason.rawValue))"
+        case .segmentEnd(let reason):
+            return "Voice segment ended (\(reason.rawValue))"
+        case .userUtterance(let transcript, let disposition):
+            return "You said: \(transcript) — \(Self.dispositionLabel(disposition))"
+        case .voiceOnlyMessage(let kind, let text):
+            return "Voice-only \(kind.rawValue): \(text)"
+        }
+    }
+
+    private static func dispositionLabel(_ disposition: UtteranceDisposition) -> String {
+        switch disposition {
+        case .dispatched: return "dispatched"
+        case .foregroundAnswered: return "answered"
+        case .composerDraft: return "to composer"
+        }
     }
 }

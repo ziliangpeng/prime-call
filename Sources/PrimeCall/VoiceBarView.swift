@@ -1,19 +1,25 @@
 import SwiftUI
 
-/// The expandable bottom Voice Bar (P3, issue #13): shown directly above the composer
-/// only while a Voice segment is starting or live. Floor status, the active segment,
-/// the typed-as-speech simulator, the soft-gate toggle, live captions, and End Voice.
+/// The expandable bottom Voice Bar (P3, issue #13; issue #17 part 2 polish): shown
+/// directly above the composer only while a Voice segment is starting or live. Floor
+/// status, the active segment, the mic mute and Interrupt controls, a subtle mic
+/// level bar, the TaskBoard/children pill, the typed-as-speech simulator, the
+/// soft-gate toggle, an expandable speech-transcript drawer, and End Voice.
 ///
 /// A thin, read-only projection of `VoiceModeController` — the reducer owns all state.
 struct VoiceBarView: View {
     @Bindable var voice: VoiceModeController
+    /// Live delegated subagents on the attached session, shown as a pill.
+    let childCount: Int
     @State private var speechDraft = ""
+    @State private var showTranscriptDrawer = false
     @FocusState private var speechFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             statusRow
             captionRow
+            transcriptDrawer
             simulatorRow
             Text(hint)
                 .font(.caption2)
@@ -50,7 +56,21 @@ struct VoiceBarView: View {
                     .foregroundStyle(.secondary)
                     .help("Held for the 1.2 s settle window (A4); speaking again voids it")
             }
+            taskPill
             Spacer()
+            MicLevelBar(active: voice.floorBadge == .listening, muted: voice.isMicMuted)
+            Button {
+                voice.setMicMuted(!voice.isMicMuted)
+            } label: {
+                Image(systemName: voice.isMicMuted ? "mic.slash.fill" : "mic.fill")
+            }
+            .buttonStyle(.borderless)
+            .help(voice.isMicMuted ? "Unmute the microphone (muted speech is refused)" : "Mute the microphone")
+            Button("Interrupt") {
+                Task { await voice.interruptSpeaking() }
+            }
+            .disabled(voice.activeAgentUtteranceID == nil)
+            .help("Barge in: stop the agent's speech and take the floor")
             Toggle("Ask before write", isOn: gateBinding)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
@@ -66,12 +86,76 @@ struct VoiceBarView: View {
 
     private var captionRow: some View {
         HStack(alignment: .top, spacing: 12) {
+            Button {
+                withAnimation(.easeOut(duration: 0.15)) {
+                    showTranscriptDrawer.toggle()
+                }
+            } label: {
+                Label(
+                    showTranscriptDrawer ? "Hide transcript" : "Show transcript",
+                    systemImage: showTranscriptDrawer ? "chevron.down.square" : "chevron.right.square"
+                )
+                .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .help("Expand the speech transcript drawer")
             caption(text: voice.lastUserCaption, icon: "person.wave.2", label: "Heard")
             caption(text: voice.lastAgentCaption, icon: "speaker.wave.2", label: "Spoken")
             Spacer(minLength: 0)
         }
         .font(.caption)
         .foregroundStyle(.secondary)
+    }
+
+    /// The expandable speech-transcript drawer: the full latest captions, unwrapped.
+    @ViewBuilder
+    private var transcriptDrawer: some View {
+        if showTranscriptDrawer {
+            VStack(alignment: .leading, spacing: 6) {
+                drawerLine(label: "Heard", icon: "person.wave.2", text: voice.lastUserCaption)
+                drawerLine(label: "Spoken", icon: "speaker.wave.2", text: voice.lastAgentCaption)
+            }
+            .font(.callout)
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    private func drawerLine(label: String, icon: String, text: String?) -> some View {
+        Label {
+            Text(text ?? "—")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        } icon: {
+            Image(systemName: icon)
+        }
+        .foregroundStyle(text == nil ? .secondary : .primary)
+    }
+
+    /// The active TaskBoard + live-children pill.
+    @ViewBuilder
+    private var taskPill: some View {
+        let running = voice.taskBoardEntries.filter { $0.phase == .running }
+        if !running.isEmpty || childCount > 0 {
+            HStack(spacing: 8) {
+                if !running.isEmpty {
+                    Label(running.count == 1 ? (running.first?.title ?? "1 task") : "\(running.count) tasks", systemImage: "list.clipboard")
+                        .lineLimit(1)
+                        .help(running.map(\.title).joined(separator: "\n"))
+                }
+                if childCount > 0 {
+                    Label("\(childCount)", systemImage: "person.2")
+                        .help("Live delegated subagents")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+        }
     }
 
     private var simulatorRow: some View {
@@ -128,6 +212,44 @@ struct VoiceBarView: View {
     private var hint: String {
         if !voice.isVoiceActive { return "Attaching the foreground voice…" }
         return "Typed speech runs through the voice loop · the composer below still sends byte-identical text (I12) · exit never aborts the worker (I13)"
+    }
+}
+
+/// A subtle mic-level bar (issue #17 part 2). The typed run has no live mic level
+/// yet: the bar pulses while the floor is the user's and the mic is unmuted, sits
+/// flat when muted or idle, and reads real RMS levels once the AudioIO capture
+/// wiring lands.
+struct MicLevelBar: View {
+    let active: Bool
+    let muted: Bool
+
+    var body: some View {
+        Capsule()
+            .fill(Color.primary.opacity(0.1))
+            .frame(width: 44, height: 5)
+            .overlay(alignment: .leading) {
+                if muted {
+                    Capsule()
+                        .fill(.red.opacity(0.8))
+                        .frame(width: 8)
+                        .padding(.horizontal, 2)
+                } else if active {
+                    PhaseAnimator([0.15, 0.9]) { phase in
+                        Capsule()
+                            .fill(Color.accentColor)
+                            .frame(width: 40 * phase)
+                            .padding(.horizontal, 2)
+                    } animation: { _ in
+                        .easeInOut(duration: 0.45)
+                    }
+                } else {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.5))
+                        .frame(width: 8)
+                        .padding(.horizontal, 2)
+                }
+            }
+            .help(muted ? "Muted" : active ? "Mic live (simulated level; real input lands with AudioIO)" : "Mic idle")
     }
 }
 

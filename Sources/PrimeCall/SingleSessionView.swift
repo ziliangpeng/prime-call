@@ -10,13 +10,27 @@ struct SingleSessionView: View {
     @Bindable var model: TextModeViewModel
     let voice: VoiceModeController
     @State private var showingSwitcher = false
+    @State private var showingSettings = false
+    @State private var settingsStore = SettingsStore()
+    @State private var pill: FloatingPillController
+    @State private var hotkeys = GlobalHotkeys()
+
+    init(model: TextModeViewModel, voice: VoiceModeController) {
+        self.model = model
+        self.voice = voice
+        _pill = State(
+            initialValue: FloatingPillController(
+                rootView: FloatingPillView(voice: voice, model: model)
+            )
+        )
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
             ZStack(alignment: .top) {
-                TranscriptView(model: model)
+                TranscriptView(model: model, speechMarks: voice.speechMarks)
                 if let banner = model.statusBanner {
                     StatusBannerView(banner: banner)
                 }
@@ -25,13 +39,16 @@ struct SingleSessionView: View {
                 }
             }
             if voice.showsVoiceBar {
-                VoiceBarView(voice: voice)
+                VoiceBarView(voice: voice, childCount: model.activeChildren.count)
                 Divider()
             }
             ComposerView(model: model, voice: voice)
         }
         .sheet(isPresented: $showingSwitcher) {
             SessionSwitcherView(model: model)
+        }
+        .sheet(isPresented: $showingSettings) {
+            SettingsView(store: settingsStore)
         }
         .confirmationDialog(
             "Enter Voice Mode on this session?",
@@ -52,6 +69,16 @@ struct SingleSessionView: View {
             // so a re-created view never connects twice).
             await model.start()
             await voice.start()
+            pill.setVisible(voice.isVoiceActive)
+            enableHotkeys()
+        }
+        .onDisappear {
+            pill.setVisible(false)
+            hotkeys.disableAll()
+        }
+        .onChange(of: voice.isVoiceActive) { _, active in
+            // The floating pill lives exactly as long as Voice Mode (issue #17).
+            pill.setVisible(active)
         }
         .onChange(of: model.currentSessionID) { _, sessionID in
             guard let sessionID else { return }
@@ -103,6 +130,14 @@ struct SingleSessionView: View {
             .disabled(model.isStopping)
             .keyboardShortcut(".", modifiers: .command)
             .help("Abort the running turn and clear the queue")
+            Button {
+                showingSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .buttonStyle(.borderless)
+            .keyboardShortcut(",", modifiers: .command)
+            .help("Settings (⌘,) — provider, endpoint, Keychain, soft gate, audio check")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -115,6 +150,51 @@ struct SingleSessionView: View {
             Task {
                 await voice.requestVoiceMode(externalSession: model.isCurrentSessionExternal)
             }
+        }
+    }
+
+    /// Opts the three global hotkeys in (issue #17 part 2): opt-in registration,
+    /// handlers bound to this window's voice controller. Push-to-Talk unmutes while
+    /// the key is held; mute and voice-mode toggles apply only while Voice Mode is
+    /// active (so global keys never steer a text session unexpectedly).
+    private func enableHotkeys() {
+        let voice = self.voice
+        let model = self.model
+        do {
+            try hotkeys.enable(
+                .pushToTalk,
+                onPress: {
+                    if voice.isVoiceActive { voice.setMicMuted(false) }
+                },
+                onRelease: {
+                    if voice.isVoiceActive { voice.setMicMuted(true) }
+                }
+            )
+            try hotkeys.enable(
+                .toggleMute,
+                onPress: {
+                    if voice.isVoiceActive {
+                        voice.setMicMuted(!voice.isMicMuted)
+                    }
+                }
+            )
+            try hotkeys.enable(
+                .toggleVoiceMode,
+                onPress: {
+                    if voice.isVoiceActive {
+                        Task { await voice.endVoiceMode() }
+                    } else {
+                        Task {
+                            await voice.requestVoiceMode(
+                                externalSession: model.isCurrentSessionExternal
+                            )
+                        }
+                    }
+                }
+            )
+        } catch {
+            // A conflicting system-wide combo is not fatal: the in-window controls
+            // (⌘⇧V, the Voice Bar, the pill) keep working.
         }
     }
 
