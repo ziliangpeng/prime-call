@@ -348,11 +348,12 @@ final class MicCaptureBuffer: @unchecked Sendable {
 /// is — the `EpochPlayer` ring holds just 2.73 s, so pushing a full TTS body
 /// straight into it would silently drop everything past the ring (review
 /// P0-1). A single feeder task is the ONLY caller of `pipeline.enqueue`
-/// (and therefore of `EpochPlayer.push`): it tops the ring up as render
-/// space frees, and forwards `endUtterance` to the player only once the
-/// FIFO is empty and the provider ended the stream, so `.playbackDrained`
-/// (I4) fires only after the last sample actually rendered. The render
-/// callback itself never touches the FIFO lock.
+/// (and therefore of `EpochPlayer.push`): woken by every append, epoch open
+/// and end-of-stream — it never polls while idle — it tops the ring up as
+/// render space frees, and forwards `endUtterance` to the player only once
+/// the FIFO is empty and the provider ended the stream, so
+/// `.playbackDrained` (I4) fires only after the last sample actually
+/// rendered. The render callback itself never touches the FIFO lock.
 ///
 /// Append, epoch open, truncate, and "ended" all mutate the FIFO under the
 /// same lock, so frames can never be reordered or stranded across the
@@ -393,7 +394,12 @@ open class VoiceAudioWiring: @unchecked Sendable {
     /// the ring at a time (SPSC discipline on `EpochPlayer.push`).
     private let feederGate = NSLock()
     private nonisolated(unsafe) var feederTask: Task<Void, Never>?
-    /// Feeder poll cadence while the FIFO holds samples the ring cannot fit.
+    /// Wakes the feeder: fired on enqueue / endUtterance / epoch open. The
+    /// feeder otherwise sleeps — an idle wiring must never poll (issue #34 CI:
+    /// constant 10 ms ticks across every live wiring starved the cooperative
+    /// pool and stretched unrelated timeout tests on small runners).
+    private let feederWake: AsyncStream<Void>.Continuation
+    /// Retry cadence while the FIFO holds samples the ring cannot fit yet.
     private static let feederInterval: Duration = .milliseconds(10)
     /// Largest chunk the feeder copies per pass (one ring capacity is enough:
     /// the ring cannot accept more between renders).
@@ -402,11 +408,16 @@ open class VoiceAudioWiring: @unchecked Sendable {
     init(pipeline: AudioPipeline, micBuffer: MicCaptureBuffer) {
         self.pipeline = pipeline
         self.micBuffer = micBuffer
-        startFeeder()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        feederWake = continuation
+        startFeeder(stream)
     }
 
     deinit {
         feederTask?.cancel()
+        feederWake.finish()
     }
 
     /// The live wiring: hardware `AVAudioEngine` pipeline; `nil` only if the
@@ -441,7 +452,8 @@ open class VoiceAudioWiring: @unchecked Sendable {
     public func enqueue(utteranceID: UtteranceID, pcm: [Int16]) -> Int {
         guard !pcm.isEmpty else { return 0 }
         if dropped.withLock({ $0.contains(utteranceID) }) { return 0 }
-        return fifo.withLock { state -> Int in
+        var wakeFeederOnUnlock = false
+        let accepted = fifo.withLock { state -> Int in
             if state.utteranceID != utteranceID {
                 // A new utterance's frames replace any stale buffered ones
                 // (the previous id will never open an epoch again).
@@ -457,10 +469,15 @@ open class VoiceAudioWiring: @unchecked Sendable {
                 state.samples.removeAll()
                 state.head = 0
                 state.ended = true
+                wakeFeederOnUnlock = true
                 return 0
             }
+            wakeFeederOnUnlock = true
             return pcm.count
         }
+        // The feeder owns no poll loop: every append wakes it.
+        if wakeFeederOnUnlock { wakeFeeder() }
+        return accepted
     }
 
     /// The number of samples currently held in the playback FIFO
@@ -482,6 +499,8 @@ open class VoiceAudioWiring: @unchecked Sendable {
     /// previously dropped id is re-armed (a fresh grant is a new attempt).
     public func setPlaybackEpoch(utteranceID: UtteranceID) async {
         await pipeline.setPlaybackEpoch(utteranceID: utteranceID)
+        // The epoch is open: buffered frames for this id can now flow.
+        wakeFeeder()
         dropped.withLock { $0.removeAll { $0 == utteranceID } }
         fifo.withLock { state in
             if state.utteranceID != utteranceID {
@@ -565,22 +584,42 @@ open class VoiceAudioWiring: @unchecked Sendable {
         }
         if forwardNow {
             pipeline.endUtterance(utteranceID: utteranceID)
+        } else {
+            // The FIFO may already be empty: the feeder must forward the end.
+            wakeFeeder()
         }
     }
 
     // MARK: The feeder (issue #34)
 
-    /// The background feeder: polls the FIFO and tops the player ring up as
-    /// render space frees. One per wiring, started at init, cancelled on
-    /// deinit. Offline (manual rendering) it coexists with the test-driven
-    /// render loop; `feederGate` keeps passes serialized.
-    private func startFeeder() {
+    /// The background feeder: woken by `enqueue` / `endUtterance` /
+    /// `setPlaybackEpoch`, it tops the player ring up as render space frees.
+    /// One per wiring, started at init; `feederWake.finish()` in deinit ends
+    /// it. It sleeps while idle (no polling) and retries at
+    /// `feederInterval` only while the FIFO still holds samples the ring
+    /// cannot fit. `feederGate` keeps its passes serialized with any direct
+    /// `feed()` call (offline tests drive the feeder explicitly).
+    private func startFeeder(_ stream: AsyncStream<Void>) {
         feederTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: Self.feederInterval)
+            for await _ in stream {
                 guard let self else { return }
-                self.feed()
+                await self.drainFeeder()
             }
+        }
+    }
+
+    /// Wakes the feeder (idempotent, cheap — at most one buffered signal).
+    private func wakeFeeder() {
+        feederWake.yield()
+    }
+
+    /// Pushes until nothing more fits; retries every `feederInterval` only
+    /// while samples are still waiting (render consumption is not a wake
+    /// source, so a full ring needs the short poll).
+    private func drainFeeder() async {
+        while !Task.isCancelled {
+            if !feed() { return }
+            try? await Task.sleep(for: Self.feederInterval)
         }
     }
 
@@ -589,7 +628,10 @@ open class VoiceAudioWiring: @unchecked Sendable {
     /// ring accepts them, then — only when the FIFO is empty AND the provider
     /// ended the stream — forwards `endUtterance` to the pipeline and frees
     /// the FIFO. Uses `push`'s return value as the backpressure signal.
-    func feed() {
+    /// Returns true when the FIFO still holds samples for the active
+    /// utterance (more to push once render frees ring space).
+    @discardableResult
+    func feed() -> Bool {
         feederGate.lock()
         defer { feederGate.unlock() }
         while true {
@@ -605,7 +647,7 @@ open class VoiceAudioWiring: @unchecked Sendable {
                     return (id, Array(state.samples[state.head..<(state.head + count)]),
                             state.generation, state.ended)
                 }
-            guard let snapshot else { return }
+            guard let snapshot else { return false }
             if snapshot.chunk.isEmpty {
                 // Empty and ended: hand the end to the player and free the
                 // FIFO. Empty and NOT ended: wait for more frames.
@@ -620,13 +662,21 @@ open class VoiceAudioWiring: @unchecked Sendable {
                         state.generation &+= 1
                     }
                 }
-                return
+                return false
             }
             let accepted = pipeline.enqueue(utteranceID: snapshot.id, pcm: snapshot.chunk)
-            guard accepted > 0 else { return } // ring full or epoch not open (yet)
+            guard accepted > 0 else {
+                // Nothing fit: ring full, or the epoch closed between the
+                // claim and the push. Poll only while the epoch is actually
+                // open for this id (an epoch-open wake will re-start the
+                // feeder otherwise).
+                return pipeline.isActiveUtterance(snapshot.id)
+            }
             fifo.withLock { state in
                 guard state.utteranceID == snapshot.id, state.generation == snapshot.generation else {
-                    return // truncated/replaced mid-pass: drop the advance
+                    // Truncated/replaced mid-pass: drop the advance; the
+                    // outer loop's next pass re-reads the state.
+                    return
                 }
                 state.head += accepted
                 if state.head > Self.feederChunkSamples, state.head * 2 > state.samples.count {
