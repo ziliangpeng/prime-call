@@ -1,0 +1,620 @@
+import Foundation
+import Observation
+
+import CallCore
+import DaemonKit
+import VoiceProviders
+
+// MARK: - Typed-speech foreground seam (M3)
+
+/// Delivery channel for foreground-voice events: the provider (or a test mock) emits
+/// through `send`; the controller serializes everything onto one ordered queue.
+/// A class (not a bare closure) so provider factories can keep it without escape
+/// gymnastics.
+public final class ForegroundEventChannel: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncStream<ForegroundEvent>.Continuation?
+
+    public init() {}
+
+    /// Opens the ordered event stream; call once when the coordinator starts.
+    public func open() -> AsyncStream<ForegroundEvent> {
+        lock.lock()
+        defer { lock.unlock() }
+        let (stream, continuation) = AsyncStream<ForegroundEvent>.makeStream(bufferingPolicy: .unbounded)
+        self.continuation = continuation
+        return stream
+    }
+
+    /// Closes the stream; further sends are dropped.
+    public func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        continuation?.finish()
+        continuation = nil
+    }
+
+    /// Emits one foreground event, in call order.
+    public func send(_ event: ForegroundEvent) {
+        lock.lock()
+        defer { lock.unlock() }
+        continuation?.yield(event)
+    }
+}
+
+/// A foreground voice that also accepts typed input as if it were finalized speech
+/// (M3 typed-as-speech). `TextForegroundProvider` conforms; tests inject a mock.
+public protocol TypedSpeechForegroundVoice: ForegroundVoiceProtocol {
+    /// Typed-as-speech input: treated exactly like a finalized ASR transcript.
+    @discardableResult
+    func submitTypedUtterance(_ text: String) async throws -> UtteranceID
+}
+
+extension TextForegroundProvider: TypedSpeechForegroundVoice {}
+
+// MARK: - Environment configuration (zero hardcoded endpoints)
+
+/// User-supplied foreground-voice configuration (requirements P5, A1: no default
+/// endpoint, key, or model ships in this package). The app reads the same variable
+/// names as `prime-call-probe voice-sim --live`.
+public enum VoiceModeEnvironment {
+    public static let llmURLVariable = "PRIME_CALL_LLM_URL"
+    public static let apiKeyVariable = "PRIME_CALL_API_KEY"
+    public static let llmModelVariable = "PRIME_CALL_LLM_MODEL"
+
+    /// The Chat Completions endpoint from the environment, or `nil` when the URL or
+    /// model is unset. An unset API key passes through as empty (a local gateway may
+    /// need no key); real keys belong in the macOS Keychain (P5, M6).
+    public static func chatEndpoint() -> HTTPChatEndpoint? {
+        let environment = ProcessInfo.processInfo.environment
+        guard
+            let urlText = environment[llmURLVariable],
+            let url = URL(string: urlText),
+            url.scheme != nil,
+            let model = environment[llmModelVariable], !model.isEmpty
+        else { return nil }
+        let apiKey = environment[apiKeyVariable] ?? ""
+        return HTTPChatEndpoint(baseURL: url, apiKey: apiKey, model: model)
+    }
+}
+
+/// Entry failures surfaced to the UI.
+public enum VoiceModeError: Error, Equatable, LocalizedError {
+    /// The foreground-voice endpoint is not configured.
+    case missingConfiguration
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingConfiguration:
+            return "Voice Mode needs \(VoiceModeEnvironment.llmURLVariable) and \(VoiceModeEnvironment.llmModelVariable) set (API key via \(VoiceModeEnvironment.apiKeyVariable))."
+        }
+    }
+}
+
+// MARK: - Floor badge
+
+/// The live Floor state shown in the Voice Bar (P3).
+public enum FloorBadge: Equatable, Sendable {
+    case inactive
+    case open
+    case listening
+    case thinking
+    case speaking
+
+    public var label: String {
+        switch self {
+        case .inactive: return "Inactive"
+        case .open: return "Open"
+        case .listening: return "Listening"
+        case .thinking: return "Thinking"
+        case .speaking: return "Speaking"
+        }
+    }
+}
+
+// MARK: - Voice Mode coordinator
+
+/// The Voice Mode coordinator (issue #13, requirements A2, A3, P1, P5): the runtime
+/// that owns `CallState` + `CallReducer` for the attached session and executes the
+/// reducer's effects against the real seams.
+///
+/// - Every input (UI, foreground, worker, timer) is serialized onto the main actor
+///   and stamped with the injected clock before reaching the pure reducer (A2).
+/// - `CallEffect.daemonCommand` maps onto `TextDaemonService` (`prompt` /
+///   `followUp` / `steer` / `abort`), always with user provenance (I7).
+/// - Announcements run through the out-of-band digester before `speak` (A3, I7).
+/// - Typed-as-speech (M3): `submitSimulatedSpeech` drives the exact same
+///   `ForegroundVoice` seam a microphone would — the P2 loop without audio hardware.
+/// - Typed composer messages go through `.ui(composerSubmitted)` and are dispatched
+///   byte-identical with no voice envelope and no foreground involvement (I12).
+/// - Exit emits zero `.abort` (I13), flushes a held dispatch (I14), and converts an
+///   unprocessed utterance into a composer draft (I15).
+///
+/// M3 has no audio hardware: captions replace playback, so `playbackDrained` — the
+/// only source of `delivered` (I4) — is simulated when the provider finishes
+/// streaming an utterance. Mic-capture effects are no-ops (AudioIO lands in M4).
+@MainActor @Observable
+public final class VoiceModeController {
+    // MARK: Observable projections (the UI reads only these)
+
+    public private(set) var mode: Mode = .text
+    public private(set) var workerState: WorkerState = .offline
+    public private(set) var floorBadge: FloorBadge = .inactive
+    public private(set) var activeSegmentID: SegmentID?
+    public private(set) var providerID: String?
+    /// Live captions of both sides (P3 trust guardrail).
+    public private(set) var lastUserCaption: String?
+    public private(set) var lastAgentCaption: String?
+    /// A held dispatch is waiting out the 1.2 s settle window (A4).
+    public private(set) var isHoldingDispatch = false
+    /// Soft autonomy gate (P5): prompt-level, default ask-before-write.
+    public private(set) var askBeforeWrite = true
+    /// One-time entry confirmation for an external session (P4).
+    public private(set) var pendingEntryConfirmation = false
+    /// Unprocessed speech converted on exit (I15); the composer adopts it.
+    public private(set) var pendingComposerDraft: String?
+    public private(set) var lastError: String?
+    /// Voice-sidecar records kept this app run (the on-disk JSONL lands with the
+    /// flight recorder in M6).
+    public private(set) var sidecarRecordCount = 0
+    /// Invariant violations observed after reducer steps (A5; empty in a healthy run).
+    public private(set) var invariantViolations: [String] = []
+
+    public var isVoiceActive: Bool {
+        if case .voice = mode { return true }
+        return false
+    }
+
+    /// The Voice Bar is visible from the entry request until the exit completes.
+    public var showsVoiceBar: Bool {
+        if case .text = mode { return false }
+        return true
+    }
+
+    // MARK: Wiring
+
+    private let service: any TextDaemonService
+    private let clock: any ClockProtocol
+    private let digester: (any DigesterProtocol)?
+    private let makeForeground: (_ instructions: String, _ channel: ForegroundEventChannel) throws -> any TypedSpeechForegroundVoice
+
+    private var state = CallState()
+    private var reducer: CallReducer
+    private var sessionID: SessionID
+    private var foreground: (any TypedSpeechForegroundVoice)?
+    /// Sessions whose external-entry confirmation was given (one prompt per session
+    /// per app run, P4).
+    private var confirmedExternalSessions: Set<SessionID> = []
+    /// Events the runtime itself generated while executing a step's effects (the
+    /// typed-mode `playbackDrained` simulation and foreground entry failures).
+    private var deferredEvents: [CallEvent] = []
+
+    @ObservationIgnored private let channel = ForegroundEventChannel()
+    @ObservationIgnored private var started = false
+    @ObservationIgnored nonisolated(unsafe) private var foregroundTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var workerTask: Task<Void, Never>?
+    @ObservationIgnored private var timerTasks: [TimerKind: [Task<Void, Never>]] = [:]
+
+    public init(
+        sessionID: SessionID,
+        service: any TextDaemonService,
+        clock: any ClockProtocol = SystemClock(),
+        digester: (any DigesterProtocol)? = nil,
+        makeForeground: @escaping (_ instructions: String, _ channel: ForegroundEventChannel) throws -> any TypedSpeechForegroundVoice
+    ) {
+        self.sessionID = sessionID
+        self.service = service
+        self.clock = clock
+        self.digester = digester
+        self.makeForeground = makeForeground
+        self.reducer = CallReducer(sessionID: sessionID)
+    }
+
+    deinit {
+        foregroundTask?.cancel()
+        workerTask?.cancel()
+        for tasks in timerTasks.values {
+            for task in tasks { task.cancel() }
+        }
+    }
+
+    // MARK: Lifecycle
+
+    /// Subscribes to the daemon event stream and opens the foreground event channel.
+    /// Idempotent: the window's `.task` may re-run.
+    public func start() async {
+        guard !started else { return }
+        started = true
+
+        let stream = channel.open()
+        foregroundTask = Task { [weak self] in
+            for await event in stream {
+                guard let self else { break }
+                await self.process(.foreground(event))
+            }
+        }
+        workerTask = Task { [weak self] in
+            guard let service = self?.service else { return }
+            let events = await service.events()
+            for await event in events {
+                guard let self else { break }
+                await self.process(.worker(event))
+            }
+        }
+    }
+
+    public func shutdown() async {
+        foregroundTask?.cancel()
+        workerTask?.cancel()
+        foregroundTask = nil
+        workerTask = nil
+        channel.close()
+        cancelAllTimers()
+        let provider = foreground
+        foreground = nil
+        await provider?.stop()
+        started = false
+    }
+
+    /// Rebinds the coordinator to another session (P3: the switcher is locked while
+    /// in Voice Mode, so this only ever runs from Text Mode).
+    public func switchSession(to newSessionID: String) async {
+        guard case .text = state.session.mode else { return }
+        guard newSessionID != sessionID.rawValue else { return }
+        sessionID = SessionID(newSessionID)
+        state = CallState()
+        reducer = CallReducer(sessionID: sessionID)
+        deferredEvents.removeAll()
+        cancelAllTimers()
+        foreground = nil
+        providerID = nil
+        pendingComposerDraft = nil
+        lastUserCaption = nil
+        lastAgentCaption = nil
+        activeSegmentID = nil
+        isHoldingDispatch = false
+        updateProjections()
+    }
+
+    // MARK: UI actions
+
+    /// Requests Voice Mode. An external (not created by Prime Call) session needs a
+    /// one-time confirmation first (P4) so voice input cannot accidentally steer an
+    /// unrelated standing session.
+    public func requestVoiceMode(externalSession: Bool) async {
+        guard case .text = state.session.mode else { return }
+        if externalSession, !confirmedExternalSessions.contains(sessionID) {
+            pendingEntryConfirmation = true
+            return
+        }
+        pendingEntryConfirmation = false
+        await process(.ui(.voiceModeRequested))
+    }
+
+    /// The user confirmed entry on an external session.
+    public func confirmVoiceModeEntry() async {
+        guard pendingEntryConfirmation else { return }
+        pendingEntryConfirmation = false
+        confirmedExternalSessions.insert(sessionID)
+        await process(.ui(.voiceModeRequested))
+    }
+
+    /// The user declined entry on an external session.
+    public func cancelVoiceModeEntry() {
+        pendingEntryConfirmation = false
+    }
+
+    /// Ends Voice Mode: zero `.abort`, held dispatch flushed, unprocessed speech
+    /// becomes a composer draft (I13/I14/I15).
+    public func endVoiceMode() async {
+        await process(.ui(.textModeRequested))
+    }
+
+    /// Typed-as-speech (M3): the text runs through the exact `ForegroundVoice` seam a
+    /// finalized ASR transcript would (`userSpeechFinal` → intent tools → spoken
+    /// acknowledgement), without any microphone.
+    public func submitSimulatedSpeech(_ text: String) async {
+        guard !text.isEmpty, isVoiceActive, let foreground else { return }
+        lastUserCaption = text
+        do {
+            try await foreground.submitTypedUtterance(text)
+        } catch {
+            lastError = Self.describe(error)
+        }
+    }
+
+    /// A composer message submitted while Voice Mode is active. It enters the reducer
+    /// as `.composerSubmitted` and is dispatched byte-identical with no voice envelope
+    /// and no foreground involvement (I12).
+    public func submitTypedComposer(_ text: String) async {
+        guard !text.isEmpty else { return }
+        await process(.ui(.composerSubmitted(text: text)))
+    }
+
+    /// Toggles the soft autonomy gate (P5). The gate hint is baked into the
+    /// foreground instructions, so a change applies from the next segment start.
+    public func setAskBeforeWrite(_ enabled: Bool) {
+        askBeforeWrite = enabled
+    }
+
+    /// Hands the exit-converted draft (I15) to the composer and clears it here.
+    @discardableResult
+    public func adoptComposerDraft() -> String? {
+        guard let draft = pendingComposerDraft else { return nil }
+        pendingComposerDraft = nil
+        reducer.pendingComposerDraft = nil
+        return draft
+    }
+
+    // MARK: Event intake
+
+    /// Processes one event plus everything it defers (caption-drain simulation,
+    /// foreground entry failures), strictly in order.
+    private func process(_ event: CallEvent) async {
+        var queue = [event]
+        while let next = queue.first {
+            queue.removeFirst()
+            let deferred = await stepOne(TimestampedEvent(at: clock.now(), event: next))
+            queue.append(contentsOf: deferred)
+        }
+    }
+
+    /// Runs one reducer step, updates projections, and executes the effects.
+    /// Returns events the runtime itself generated (typed-mode drain, entry failure).
+    private func stepOne(_ timestamped: TimestampedEvent) async -> [CallEvent] {
+        let previous = state
+        let (nextState, nextReducer, effects) = CallReducer.reduce(
+            state: state,
+            reducer: reducer,
+            event: timestamped
+        )
+        state = nextState
+        reducer = nextReducer
+        deferredEvents.removeAll()
+
+        // Runtime contract (A4): the coordinator arms the FIRST liveness beat when a
+        // worker turn starts inside Voice Mode; the reducer re-arms the ramp itself.
+        if case .worker(.turnStarted) = timestamped.event,
+           isVoiceActive, timerTasks[.livenessBeat] == nil {
+            armTimer(TimerRequest(
+                kind: .livenessBeat,
+                fireAt: timestamped.at.adding(SpeechQueueScheduler.livenessBackoffMilliseconds[0])
+            ))
+        }
+
+        // Typed-mode captions track both sides of the conversation (P3).
+        if case .foreground(let foregroundEvent) = timestamped.event {
+            switch foregroundEvent {
+            case .userSpeechFinal(_, let transcript):
+                lastUserCaption = transcript
+            case .agentSpeechDelta(_, let text):
+                lastAgentCaption = text
+            default:
+                break
+            }
+            // M3 has no audio: the caption finishing IS playback draining — I4's
+            // only `delivered` source, simulated for the typed run.
+            if case .agentSpeechEnded(let utteranceID) = foregroundEvent {
+                deferredEvents.append(.audio(.playbackDrained(utteranceID: utteranceID)))
+            }
+        }
+
+        updateProjections()
+
+        for violation in InvariantChecker.check(
+            previous: previous,
+            event: timestamped,
+            next: nextState,
+            effects: effects
+        ) where !invariantViolations.contains(violation.description) {
+            invariantViolations.append(violation.description)
+        }
+
+        await execute(effects)
+        let deferred = deferredEvents
+        deferredEvents.removeAll()
+        return deferred
+    }
+
+    private func updateProjections() {
+        mode = state.session.mode
+        workerState = state.session.worker
+        activeSegmentID = state.voice?.segmentID
+        isHoldingDispatch = state.voice?.heldDispatch != nil
+        pendingComposerDraft = reducer.pendingComposerDraft
+        switch state.voice?.floor {
+        case nil: floorBadge = .inactive
+        case .open: floorBadge = .open
+        case .user: floorBadge = .listening
+        case .thinking: floorBadge = .thinking
+        case .agent, .draining: floorBadge = .speaking
+        }
+    }
+
+    // MARK: Effect execution
+
+    private func execute(_ effects: [CallEffect]) async {
+        for effect in effects {
+            switch effect {
+            case .daemonCommand(_, let command):
+                await sendDaemonCommand(command)
+
+            case .foregroundStart(_, let segmentID, let board):
+                do {
+                    let provider = try makeForeground(foregroundInstructions(), channel)
+                    foreground = provider
+                    providerID = provider.providerID
+                    try await provider.start(sessionID: sessionID, segmentID: segmentID, board: board)
+                } catch {
+                    let description = Self.describe(error)
+                    lastError = description
+                    foreground = nil
+                    providerID = nil
+                    // Entry failure: hand it back to the reducer, which returns to
+                    // Text Mode with zero worker side effects (I13).
+                    deferredEvents.append(.foreground(.error(message: description)))
+                }
+
+            case .foregroundStop:
+                let provider = foreground
+                foreground = nil
+                providerID = nil
+                await provider?.stop()
+
+            case .speak(let utteranceID, let text, let kind):
+                await speakAnnouncement(utteranceID: utteranceID, text: text, kind: kind)
+
+            case .truncate(let utteranceID):
+                try? await foreground?.truncate(utteranceID: utteranceID)
+
+            case .startCapture, .stopCapture, .duckPlayback, .flushPlayback:
+                // Typed mode has no audio hardware; the AudioIO engine lands in M4.
+                break
+
+            case .setPlaybackEpoch:
+                // Captions replace playback in M3 and the drain is simulated on
+                // `agentSpeechEnded`, so no epoch bookkeeping is needed here.
+                break
+
+            case .sidecarAppend:
+                sidecarRecordCount += 1
+
+            case .scheduleTimer(let request):
+                armTimer(request)
+
+            case .cancelTimer(let kind):
+                cancelTimers(kind: kind)
+            }
+        }
+    }
+
+    /// Maps a reducer daemon command onto the typed daemon surface (A3: the
+    /// foreground never speaks raw verbs). `abort` follows P6 —
+    /// `abort_and_clear_queue` plus `resume_queue` — which is exactly
+    /// `TextDaemonService.stop()`.
+    private func sendDaemonCommand(_ command: DaemonCommand) async {
+        do {
+            switch command {
+            case .prompt(let text):
+                _ = try await service.prompt(text, asFollowUp: false, hiddenContext: nil)
+            case .followUp(let text):
+                _ = try await service.prompt(text, asFollowUp: true, hiddenContext: nil)
+            case .steer(let text):
+                _ = try await service.steer(text)
+            case .abort:
+                try await service.stop()
+            }
+            lastError = nil
+        } catch {
+            lastError = Self.describe(error)
+        }
+    }
+
+    /// One announcement: digest the distilled worker text out-of-band (A3), then
+    /// speak it with tools disabled (I7). Digester failures fall back to the raw
+    /// distilled text so finals are never silently dropped (I5).
+    private func speakAnnouncement(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async {
+        guard let foreground else { return }
+        var spokenText = text
+        if let digester,
+           let voice = state.voice,
+           let announcement = voice.speechQueue.announcements.first(where: { $0.id == utteranceID }) {
+            let message = TranscriptMessage(
+                id: MessageID(utteranceID.rawValue),
+                seq: announcement.asOfSeq,
+                role: .assistant,
+                text: text,
+                at: announcement.createdAt
+            )
+            spokenText = await digester.speechText(for: message, board: voice.taskBoard)
+        }
+        do {
+            try await foreground.speak(utteranceID: utteranceID, text: spokenText, kind: kind)
+        } catch {
+            lastError = Self.describe(error)
+        }
+    }
+
+    /// PR1 instructions plus the soft-gate hint for the segment being started (P5:
+    /// prompt-level only — the daemon protocol has no hard permission intercept).
+    private func foregroundInstructions() -> String {
+        let gateLine = askBeforeWrite
+            ? "Autonomy soft gate: ask the user before starting or updating any task that writes files or runs destructive commands; for anything else, dispatch immediately."
+            : "Autonomy soft gate: none — no extra confirmation is required before writes."
+        return CallPrompts.foregroundVoiceSystemPrompt + "\n\n" + gateLine
+    }
+
+    // MARK: Timers
+
+    private func armTimer(_ request: TimerRequest) {
+        // The reducer only issues one-shot timers; recurring requests are unused.
+        guard let fireAt = request.fireAt else { return }
+        let delay = max(0, fireAt.millisecondsSinceEpoch - clock.now().millisecondsSinceEpoch)
+        let task = Task { [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(for: .milliseconds(delay))
+            }
+            guard !Task.isCancelled else { return }
+            await self?.process(.timer(Self.timerEvent(for: request)))
+        }
+        timerTasks[request.kind, default: []].append(task)
+    }
+
+    private func cancelTimers(kind: TimerKind) {
+        for task in timerTasks[kind] ?? [] { task.cancel() }
+        timerTasks[kind] = nil
+    }
+
+    private func cancelAllTimers() {
+        for kind in TimerKind.allCases {
+            cancelTimers(kind: kind)
+        }
+    }
+
+    /// Mirrors the reducer's timer vocabulary (the same mapping the test harness uses).
+    private static func timerEvent(for request: TimerRequest) -> TimerEvent {
+        switch request.kind {
+        case .settleWindow: .settleWindowElapsed
+        case .speechTTL: .speechTTLExpired(utteranceID: request.utteranceID ?? UtteranceID("unknown"))
+        case .livenessBeat: .livenessBeat
+        case .quietWindow: .quietWindowElapsed
+        case .openFloor: .openFloorElapsed
+        case .rollover: .rolloverDue(segmentID: request.segmentID ?? SegmentID("unknown"))
+        }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        if let localized = error as? LocalizedError, let text = localized.errorDescription {
+            return text
+        }
+        return String(describing: error)
+    }
+}
+
+// MARK: - Production wiring
+
+extension VoiceModeController {
+    /// The production coordinator: the text-LLM foreground provider plus the
+    /// out-of-band HTTP digester, configured strictly from the environment (zero
+    /// hardcoded endpoints, P5). Entry fails with a clear error until the variables
+    /// are set.
+    public static func live(sessionID: SessionID, service: any TextDaemonService) -> VoiceModeController {
+        VoiceModeController(
+            sessionID: sessionID,
+            service: service,
+            digester: VoiceModeEnvironment.chatEndpoint().map { HTTPForegroundDigester(endpoint: $0) },
+            makeForeground: { instructions, channel in
+                guard let endpoint = VoiceModeEnvironment.chatEndpoint() else {
+                    throw VoiceModeError.missingConfiguration
+                }
+                return TextForegroundProvider(
+                    configuration: TextForegroundProvider.Configuration(
+                        endpoint: endpoint,
+                        instructions: instructions
+                    ),
+                    onEvent: { channel.send($0) }
+                )
+            }
+        )
+    }
+}

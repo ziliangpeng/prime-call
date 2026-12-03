@@ -44,6 +44,9 @@ actor FakeTextDaemon: TextDaemonService {
     private(set) var disconnectCount = 0
     private(set) var listCount = 0
     private(set) var promptCalls: [PromptCall] = []
+    /// The hidden context of each recorded prompt call, in the same order (`nil`
+    /// proves a typed message carried no voice envelope, I12).
+    private(set) var promptHiddenContexts: [DaemonClient.HiddenCustomMessage?] = []
     private(set) var steerCalls: [String] = []
     private(set) var stopCount = 0
     private(set) var attachCalls: [String] = []
@@ -154,6 +157,7 @@ actor FakeTextDaemon: TextDaemonService {
             throw FakeServiceError(what: "prompt")
         }
         promptCalls.append(PromptCall(text: text, asFollowUp: asFollowUp))
+        promptHiddenContexts.append(hiddenContext)
         if asFollowUp {
             // S1: a queued follow-up immediately emits a session_action_update.
             followUpsQueued += 1

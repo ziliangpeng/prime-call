@@ -23,12 +23,15 @@ public enum StatusBanner: Equatable, Sendable {
     case needsInput
     case reconnecting
     case offline
+    /// A Voice Mode entry failure (for example missing endpoint configuration).
+    case voiceError(String)
 
     public var label: String {
         switch self {
         case .needsInput: return "Needs input"
         case .reconnecting: return "Reconnecting…"
         case .offline: return "Offline"
+        case .voiceError(let text): return text
         }
     }
 }
@@ -62,6 +65,8 @@ public final class TextModeViewModel {
     public private(set) var activeChildren: [ChildID] = []
     public private(set) var isStopping = false
     public private(set) var lastError: String?
+    /// Sessions this app run created itself; everything else is external (P4).
+    public private(set) var createdSessionIDs: Set<String> = []
 
     /// The composer draft. Sent byte-identical (I12).
     public var composerText = ""
@@ -80,6 +85,13 @@ public final class TextModeViewModel {
 
     public var rows: [TranscriptRow] {
         TranscriptFormatter.rows(from: transcript, streaming: worker == .running)
+    }
+
+    /// True when the attached session existed before Prime Call attached to it (P4):
+    /// entering Voice Mode on it needs a one-time confirmation.
+    public var isCurrentSessionExternal: Bool {
+        guard let id = currentSessionID else { return false }
+        return !createdSessionIDs.contains(id)
     }
 
     public var currentSessionTitle: String {
@@ -175,6 +187,7 @@ public final class TextModeViewModel {
         let created: DaemonClient.CreatedSession
         do {
             created = try await service.createSession(cwd: cwd, provider: provider, model: model)
+            createdSessionIDs.insert(created.activeSessionId)
         } catch {
             lastError = Self.describe(error)
             return
@@ -317,20 +330,5 @@ public final class TextModeViewModel {
             return text
         }
         return String(describing: error)
-    }
-}
-
-// MARK: - Production wiring
-
-extension TextModeViewModel {
-    /// The production view model: a `DaemonClient` that discovers the daemon socket
-    /// through `prime-agent status --json` at runtime (no default endpoint, A1).
-    public static func live(clientId: String = "prime-call") -> TextModeViewModel {
-        TextModeViewModel(
-            service: DaemonClient(
-                clientId: clientId,
-                configuration: DaemonClient.Configuration(socket: .discover())
-            )
-        )
     }
 }

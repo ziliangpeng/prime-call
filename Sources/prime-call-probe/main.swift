@@ -26,6 +26,7 @@ case "--help", "-h":
            prime-call-probe daemon-spike [--socket <path>] [--model <p/m>] [--only <name>[,<name>...]]
            prime-call-probe realtime-spike [--model <id>] [--voice <name>] [--timeout <seconds>]
            prime-call-probe audio-spike <mode> [--seconds N]
+           prime-call-probe voice-sim [--scripted | --live [options]]
 
     Options:
       --version   Print the CallCore version.
@@ -40,6 +41,10 @@ case "--help", "-h":
                   and PRIME_CALL_API_KEY. See `realtime-spike --help`.
       audio-spike Spike S3 measurements (formats, flush, route-change, speaker-echo);
                   run 'prime-call-probe audio-spike' for the mode list.
+      voice-sim   M3 typed-as-speech Voice Mode loop: deterministic offline trace
+                  (--scripted, default) or a live run against the daemon and the
+                  text-LLM foreground provider on a throwaway session (--live).
+                  See 'prime-call-probe voice-sim' for options.
       --help      Show this help.
     """)
     exit(0)
@@ -60,6 +65,9 @@ case "realtime-spike":
 
 case "audio-spike":
     exit(AudioSpike.run(Array(arguments.dropFirst())))
+
+case "voice-sim":
+    exit(await VoiceSim.run(Array(arguments.dropFirst())))
 
 default:
     FileHandle.standardError.write("prime-call-probe: unknown option(s): \(arguments.joined(separator: " "))\n".data(using: .utf8)!)

@@ -1,9 +1,14 @@
 import SwiftUI
 
 /// The bottom composer: multi-line draft, mode-aware send, steer while running, and
-/// the queued-follow-up strip.
+/// the queued-follow-up strip. While Voice Mode is active, Send routes through the
+/// voice coordinator's typed path — still byte-identical, still no voice envelope
+/// (I12) — so one reducer tracks every task origin.
 struct ComposerView: View {
     @Bindable var model: TextModeViewModel
+    /// Present while the window has a voice coordinator; `nil` keeps old call sites
+    /// (and previews) working in pure Text Mode.
+    var voice: VoiceModeController?
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -42,7 +47,7 @@ struct ComposerView: View {
                         .help("Redirect the worker now (⌘⏎)")
                     }
                     Button(model.isRunning ? "Queue" : "Send") {
-                        Task { await model.send() }
+                        send()
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.composerText.isEmpty)
@@ -67,8 +72,22 @@ struct ComposerView: View {
             return .handled
         }
         guard press.modifiers.isEmpty else { return .ignored }
-        Task { await model.send() }
+        send()
         return .handled
+    }
+
+    /// The send path (I12): while Voice Mode is active the message goes through the
+    /// coordinator's typed path — byte-identical, no voice envelope, never through
+    /// ForegroundVoice — and otherwise straight through the Text Mode view model.
+    private func send() {
+        let text = model.composerText
+        guard !text.isEmpty else { return }
+        if let voice, voice.isVoiceActive {
+            model.composerText = ""
+            Task { await voice.submitTypedComposer(text) }
+        } else {
+            Task { await model.send() }
+        }
     }
 
     private var queuedStrip: some View {
