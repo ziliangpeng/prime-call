@@ -157,10 +157,13 @@ final class FakeDaemonServer: @unchecked Sendable {
 
     /// Starts listening on a fresh temp socket path. `helloDelay` delays the
     /// `daemon_hello` after accept (the slow-handshake scenario); `helloOverride`
-    /// replaces the greeting frame (the protocol-mismatch scenario).
+    /// replaces the greeting frame (the protocol-mismatch scenario);
+    /// `silentHello` accepts connections but never greets (the dead-daemon
+    /// handshake-timeout scenario).
     static func start(
         helloDelay: TimeInterval = 0,
-        helloOverride: JSONDictionary? = nil
+        helloOverride: JSONDictionary? = nil,
+        silentHello: Bool = false
     ) throws -> FakeDaemonServer {
         // Keep the path short: sockaddr_un.sun_path is 104 bytes on macOS and the
         // per-user temp directory prefix already eats into that budget.
@@ -170,7 +173,8 @@ final class FakeDaemonServer: @unchecked Sendable {
         let server = FakeDaemonServer(
             socketPath: path,
             helloDelay: helloDelay,
-            helloOverride: helloOverride
+            helloOverride: helloOverride,
+            silentHello: silentHello
         )
         try server.bindAndListen()
         server.startAccepting()
@@ -180,9 +184,17 @@ final class FakeDaemonServer: @unchecked Sendable {
     /// The greeting line, pre-encoded so delayed sends stay Sendable-clean.
     private let helloData: Data
 
-    private init(socketPath: String, helloDelay: TimeInterval, helloOverride: JSONDictionary?) {
+    private let silentHello: Bool
+
+    private init(
+        socketPath: String,
+        helloDelay: TimeInterval,
+        helloOverride: JSONDictionary?,
+        silentHello: Bool
+    ) {
         self.socketPath = socketPath
         self.helloDelay = helloDelay
+        self.silentHello = silentHello
         let hello: JSONDictionary = helloOverride ?? [
             "type": "daemon_hello",
             "protocol": ["name": "prime-agent.daemon", "version": 7],
@@ -256,7 +268,9 @@ final class FakeDaemonServer: @unchecked Sendable {
             self?.clients.append(client)
         }
 
-        if helloDelay > 0 {
+        if silentHello {
+            // Accept and stay silent: the client's handshake wait must time out.
+        } else if helloDelay > 0 {
             let delayedHello = helloData
             stateQueue.asyncAfter(deadline: .now() + helloDelay) { [weak client] in
                 client?.sendData(delayedHello)

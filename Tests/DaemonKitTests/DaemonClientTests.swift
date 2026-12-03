@@ -128,6 +128,58 @@ private func attachScript(
     await client.disconnect()
 }
 
+// MARK: - Timeout bounds (PR #21 review: waits must fail fast, not hang)
+
+@Test func missingHelloTimesOutConnectWithinTheBound() async throws {
+    // A daemon that accepts the socket but never sends daemon_hello: connect()
+    // must throw helloTimeout within the configured bound (previously the wait
+    // hung forever because a cancelled continuation never resumed).
+    let server = try FakeDaemonServer.start(silentHello: true)
+    defer { server.stop() }
+
+    var configuration = fastConfiguration(path: server.path)
+    configuration.helloTimeout = 0.5
+    let client = DaemonClient(clientId: "test:hello-timeout", configuration: configuration)
+    _ = await subscribe(client)
+
+    let started = Date()
+    do {
+        try await client.connect()
+        Issue.record("connect() should time out without daemon_hello")
+    } catch let error as DaemonError {
+        #expect(error == .helloTimeout)
+    }
+    let elapsed = Date().timeIntervalSince(started)
+    #expect(elapsed < 1.5, "connect() took \(elapsed)s to time out; the bound is 0.5s")
+
+    await client.disconnect()
+}
+
+@Test func silentDaemonTimesOutCommandsWithinTheBound() async throws {
+    // A connected daemon that never answers a command: sendCommand must throw
+    // responseTimeout within the configured bound.
+    let server = try FakeDaemonServer.start()
+    defer { server.stop() }
+    // Handshake arrives, but every command is swallowed.
+    server.onCommand = { _, _ in }
+
+    let client = DaemonClient(clientId: "test:command-timeout", configuration: fastConfiguration(path: server.path))
+    _ = await subscribe(client)
+    try await client.connect()
+
+    let started = Date()
+    do {
+        _ = try await client.sendCommand("list", timeout: 0.5)
+        Issue.record("sendCommand should time out against a silent daemon")
+    } catch let error as DaemonError {
+        #expect(error == DaemonError.responseTimeout("list", 0.5))
+    }
+    let elapsed = Date().timeIntervalSince(started)
+    #expect(elapsed < 1.5, "sendCommand took \(elapsed)s to time out; the bound is 0.5s")
+
+    await client.disconnect()
+}
+
 // MARK: - Framing (arbitrary chunk splits, >1 MiB frames, multi-frame reads)
 
 @Test func largeFrameSurvivesArbitraryChunkSplits() async throws {
