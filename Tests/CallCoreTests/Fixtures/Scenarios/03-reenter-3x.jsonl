@@ -1,0 +1,15 @@
+{"t":0,"worker":{"connected":{}}}
+{"t":100,"ui":{"voiceModeRequested":{}}}
+{"t":120,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":5000,"ui":{"textModeRequested":{}}}
+{"t":10000,"ui":{"voiceModeRequested":{}}}
+{"t":10020,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":15000,"ui":{"textModeRequested":{}}}
+{"t":20000,"ui":{"voiceModeRequested":{}}}
+{"t":20020,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":20500,"audio":{"speechOnset":{}}}
+{"t":20900,"fg":{"userSpeechFinal":{"utteranceID":"fg-1","transcript":"Status please"}}}
+{"t":21000,"fg":{"toolCall":{"name":"get_status","argumentsJSON":"{}"}}}
+{"t":21100,"fg":{"agentSpeechStarted":{"utteranceID":"fg-2","kind":"smallTalk"}}}
+{"t":21400,"fg":{"agentSpeechEnded":{"utteranceID":"fg-2"}}}
+{"t":21600,"audio":{"playbackDrained":{"utteranceID":"fg-2"}}}

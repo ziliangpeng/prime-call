@@ -19,9 +19,20 @@ let package = Package(
             name: "prime-call-probe",
             dependencies: ["CallCore", "DaemonKit", "VoiceProviders", "AudioIO"]
         ),
-        .testTarget(name: "CallCoreTests", dependencies: ["CallCore"]),
+        .testTarget(
+            name: "CallCoreTests",
+            dependencies: ["CallCore"],
+            resources: [.copy("Fixtures/Scenarios")]
+        ),
         .testTarget(name: "DaemonKitTests", dependencies: ["DaemonKit", "CallCore"]),
         .testTarget(name: "VoiceProvidersTests", dependencies: ["VoiceProviders"]),
         .testTarget(name: "AudioIOTests", dependencies: ["AudioIO"]),
+        // Tests the @MainActor view model against a scripted fake TextDaemonService;
+        // the executable target itself is importable for testing, so the view model
+        // lives next to the window code in Sources/PrimeCall/.
+        .testTarget(
+            name: "PrimeCallTests",
+            dependencies: ["PrimeCall", "CallCore", "DaemonKit"]
+        ),
     ]
 )

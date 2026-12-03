@@ -1,0 +1,14 @@
+{"t":0,"worker":{"connected":{}}}
+{"t":100,"ui":{"composerSubmitted":{"text":"Draft the weekly report."}}}
+{"t":300,"worker":{"turnStarted":{"turnID":"wturn-1","wokenBy":{"userTurn":{"turnID":"turn-1"}}}}}
+{"t":500,"worker":{"transcriptAppended":{"_0":{"id":"msg-1","seq":1,"role":"assistant","text":"On it — drafting the outline.","at":{"millisecondsSinceEpoch":500},"taskID":"task-1","turnID":"wturn-1"}}}}
+{"t":1000,"worker":{"childSpawned":{"childID":"child-1","taskID":"task-1"}}}
+{"t":1500,"worker":{"transcriptAppended":{"_0":{"id":"msg-2","seq":2,"role":"assistant","text":"Hidden note: compile metrics.","at":{"millisecondsSinceEpoch":1500},"taskID":"task-1","turnID":"wturn-1"}}}}
+{"t":2000,"ui":{"voiceModeRequested":{}}}
+{"t":2010,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":2100,"worker":{"childProgress":{"childID":"child-1"}}}
+{"t":3000,"worker":{"transcriptAppended":{"_0":{"id":"msg-3","seq":3,"role":"assistant","text":"Outline drafted; writing sections.","at":{"millisecondsSinceEpoch":3000},"taskID":"task-1","turnID":"wturn-1"}}}}
+{"t":4000,"worker":{"turnEnded":{"turnID":"wturn-1","finalText":"Draft is ready for review."}}}
+{"t":4100,"fg":{"agentSpeechStarted":{"utteranceID":"utt-1","kind":"final"}}}
+{"t":4600,"fg":{"agentSpeechEnded":{"utteranceID":"utt-1"}}}
+{"t":5200,"audio":{"playbackDrained":{"utteranceID":"utt-1"}}}
