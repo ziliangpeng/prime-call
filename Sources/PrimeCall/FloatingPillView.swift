@@ -19,6 +19,9 @@ struct FloatingPillView: View {
             }
             taskSummary
             Spacer(minLength: 12)
+            if voice.inputMode == .pushToTalk {
+                PushToTalkHoldButton(voice: voice)
+            }
             Button {
                 voice.setMicMuted(!voice.isMicMuted)
             } label: {

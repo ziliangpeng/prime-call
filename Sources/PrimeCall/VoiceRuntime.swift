@@ -283,9 +283,14 @@ public enum VoiceRuntime {
 final class MicCaptureBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Int16] = []
-    /// Upper bound (~5.5 s at 24 kHz): an unbounded mic must never grow memory
-    /// without limit; the overflow tail is dropped.
-    private static let sampleLimit = 131_072
+    /// Whether captured frames are stored. Open by default (hands-free); in
+    /// push-to-talk mode the coordinator closes it except while the key is
+    /// held, so speaker output and room noise are never captured.
+    private var gateOpen = true
+    /// Upper bound (60 s at 24 kHz): an unbounded mic must never grow memory
+    /// without limit; the overflow tail is dropped. Long spoken turns fit
+    /// without clipping.
+    private static let sampleLimit = 1_440_000
 
     /// Clears the buffer (capture start/stop: a fresh segment begins, or the
     /// segment ended and no mic audio is retained).
@@ -295,10 +300,21 @@ final class MicCaptureBuffer: @unchecked Sendable {
         samples.removeAll(keepingCapacity: true)
     }
 
-    /// Appends one captured frame (capture thread).
+    /// Opens or closes the capture gate (any thread; lock-guarded). While
+    /// closed, `append` is a no-op — frames from the capture thread are
+    /// discarded before they are ever stored.
+    func setCaptureGate(_ open: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        gateOpen = open
+    }
+
+    /// Appends one captured frame (capture thread). A no-op while the gate is
+    /// closed.
     func append(_ frame: [Int16]) {
         lock.lock()
         defer { lock.unlock() }
+        guard gateOpen else { return }
         samples.append(contentsOf: frame)
         if samples.count > Self.sampleLimit {
             samples.removeFirst(samples.count - Self.sampleLimit)

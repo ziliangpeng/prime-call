@@ -68,6 +68,9 @@ struct VoiceBarView: View {
             }
             taskPill
             Spacer()
+            if voice.inputMode == .pushToTalk {
+                PushToTalkHoldButton(voice: voice)
+            }
             MicLevelBar(active: voice.floorBadge == .listening, muted: voice.isMicMuted)
             Button {
                 voice.setMicMuted(!voice.isMicMuted)
@@ -222,6 +225,48 @@ struct VoiceBarView: View {
     private var hint: String {
         if !voice.isVoiceActive { return "Attaching the foreground voice…" }
         return "Typed speech runs through the voice loop · the composer below still sends byte-identical text (I12) · exit never aborts the worker (I13)"
+    }
+}
+
+/// Hold-to-talk control (push-to-talk input mode): mirrors the Spacebar —
+/// press and hold with the mouse (or trackpad) to capture, release to send.
+/// Also visible as the live state of a Spacebar / ⌥Space hold.
+struct PushToTalkHoldButton: View {
+    let voice: VoiceModeController
+    @State private var mouseHeld = false
+
+    var body: some View {
+        let active = voice.isPushToTalkActive
+        Label(
+            active ? "Listening… release to send" : "Hold Space to Talk",
+            systemImage: active ? "mic.fill" : "keyboard"
+        )
+        .font(active ? .callout.weight(.semibold) : .callout)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(
+            active ? AnyShapeStyle(.red.opacity(0.85)) : AnyShapeStyle(Color.primary.opacity(0.08)),
+            in: Capsule()
+        )
+        .foregroundStyle(active ? .white : .primary)
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    guard !mouseHeld else { return }
+                    mouseHeld = true
+                    Task { await voice.beginPushToTalk() }
+                }
+                .onEnded { _ in
+                    guard mouseHeld else { return }
+                    mouseHeld = false
+                    Task { await voice.endPushToTalk() }
+                }
+        )
+        .help(active ? "Release to send your speech" : "Hold Space (or press and hold here) to talk")
+        .accessibilityElement()
+        .accessibilityLabel(active ? "Listening, release to send" : "Hold to talk")
+        .accessibilityHint("Press and hold to capture speech; release to send it")
+        .accessibilityAddTraits(.isButton)
     }
 }
 

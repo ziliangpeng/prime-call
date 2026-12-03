@@ -166,6 +166,14 @@ public final class VoiceModeController {
     /// like a muted microphone would refuse capture; the real mic gate lands with
     /// the AudioIO wiring.
     public private(set) var isMicMuted = false
+    /// True while a push-to-talk key (Space, ⌥Space, or the on-screen button)
+    /// is held: the capture gate is open and the floor is the user's.
+    public private(set) var isPushToTalkActive = false
+    /// How Voice Mode captures the microphone. Push-to-talk is the default:
+    /// the capture gate stays closed except while the key is held, and the
+    /// pipeline's automatic VAD / barge-in verdicts are ignored, so speaker
+    /// audio and ambient alerts can never interrupt the agent.
+    public var inputMode: VoiceInputMode = .pushToTalk
     /// True when neither settings (config file / UserDefaults) nor the
     /// `PRIME_CALL_*` environment provide a usable provider URL + model. The
     /// UI reacts by opening Settings instead of entering Voice Mode.
@@ -253,6 +261,7 @@ public final class VoiceModeController {
         // it on (the strictest prompt-level gate available).
         if let settings {
             askBeforeWrite = settings.softGateMode != .full
+            inputMode = settings.inputMode
         }
     }
 
@@ -292,6 +301,12 @@ public final class VoiceModeController {
             audioTask = Task { [weak self] in
                 for await event in audio.pipeline.events {
                     guard let self else { break }
+                    // Push-to-talk: the pipeline's automatic VAD / barge-in
+                    // verdicts never reach the reducer — only playback drains
+                    // and route changes pass through.
+                    guard Self.forwardsPipelineAudioEvent(event, inputMode: self.inputMode) else {
+                        continue
+                    }
                     await self.process(.audio(event))
                 }
             }
@@ -333,6 +348,7 @@ public final class VoiceModeController {
         activeSegmentID = nil
         isHoldingDispatch = false
         isMicMuted = false
+        isPushToTalkActive = false
         activeAgentUtteranceID = nil
         taskBoardEntries = []
         speechMarks = []
@@ -358,9 +374,11 @@ public final class VoiceModeController {
             return
         }
         pendingEntryConfirmation = false
-        // The soft gate follows the settings each time a segment starts.
+        // The soft gate and the input mode follow the settings each time a
+        // segment starts.
         if let settings {
             askBeforeWrite = settings.softGateMode != .full
+            inputMode = settings.inputMode
         }
         await process(.ui(.voiceModeRequested))
     }
@@ -384,8 +402,11 @@ public final class VoiceModeController {
     }
 
     /// Ends Voice Mode: zero `.abort`, held dispatch flushed, unprocessed speech
-    /// becomes a composer draft (I13/I14/I15).
+    /// becomes a composer draft (I13/I14/I15). A held push-to-talk key releases
+    /// with the segment and the capture gate closes.
     public func endVoiceMode() async {
+        isPushToTalkActive = false
+        audio?.micBuffer.setCaptureGate(false)
         await process(.ui(.textModeRequested))
     }
 
@@ -443,6 +464,77 @@ public final class VoiceModeController {
     public func interruptSpeaking() async {
         guard isVoiceActive else { return }
         await process(.audio(.bargeInConfirmed))
+    }
+
+    // MARK: Push-to-talk (default input mode)
+
+    /// Which pipeline audio events reach the reducer. Hands-free forwards
+    /// everything the VAD / barge-in chain emits. Push-to-talk forwards only
+    /// `.playbackDrained` (I4) and `.routeChanged` (the engine rebuild) —
+    /// speaker echo and ambient alerts can never interrupt the agent.
+    static func forwardsPipelineAudioEvent(_ event: AudioEvent, inputMode: VoiceInputMode) -> Bool {
+        guard inputMode == .pushToTalk else { return true }
+        switch event {
+        case .playbackDrained, .routeChanged: return true
+        default: return false
+        }
+    }
+
+    /// Minimum captured PCM (bytes) a push-to-talk hold must produce to be
+    /// sent: 100 ms of 24 kHz mono PCM16 (4800 bytes). Shorter holds are
+    /// dropped as accidental taps.
+    static let pushToTalkMinimumPCMBytes = 4_800
+
+    /// Begins a push-to-talk hold (Space / ⌥Space down, or the on-screen
+    /// button pressed). The hold arms synchronously — buffer reset, gate open,
+    /// flag set — before the first `await`, so a quick tap's release (or a
+    /// second press from another input path) can never race past the arming
+    /// and leave the gate stuck open. If the agent is speaking, the barge-in
+    /// (I3: flush playback, truncate the utterance) runs next as an awaited
+    /// round trip; audio captured during it is the user's speech from press
+    /// time on, which is exactly what should be captured. A draining tail
+    /// with the floor already `.thinking`/`.draining` is NOT flushed — the
+    /// same window hands-free VAD has; only a confirmed press interrupts.
+    public func beginPushToTalk() async {
+        guard isVoiceActive, inputMode == .pushToTalk, !isMicMuted, !isPushToTalkActive else {
+            return
+        }
+        // Arm before any await (see above): everything below this line is
+        // interruptible, and `endPushToTalk`'s guard must already see an
+        // armed hold when a release arrives mid-barge-in.
+        audio?.micBuffer.reset()
+        audio?.micBuffer.setCaptureGate(true)
+        isPushToTalkActive = true
+        if activeAgentUtteranceID != nil {
+            await interruptSpeaking()
+        }
+        await process(.audio(.speechOnset))
+    }
+
+    /// Ends a push-to-talk hold: the capture gate closes, the floor moves on,
+    /// and the exactly-captured PCM is dispatched to the provider as one
+    /// finalized utterance (100 ms minimum; shorter holds are dropped).
+    public func endPushToTalk() async {
+        guard isPushToTalkActive else { return }
+        audio?.micBuffer.setCaptureGate(false)
+        isPushToTalkActive = false
+        // Collect before the reducer step (its `.speechEnded` handler drains
+        // the buffer for the hands-free path; here the PCM goes out directly).
+        let pcm = audio?.micBuffer.collect() ?? Data()
+        await process(.audio(.speechEnded))
+        guard !isMicMuted, pcm.count >= Self.pushToTalkMinimumPCMBytes else { return }
+        guard let provider = foreground as? any AudioForegroundVoice else {
+            // The user spoke but there is no audio-capable provider to send
+            // to (segment ending, typed-only provider): surface it instead of
+            // silently dropping the hold.
+            lastError = "Voice provider is not accepting audio right now."
+            return
+        }
+        do {
+            try await provider.sendUserAudio(pcm)
+        } catch {
+            lastError = Self.describe(error)
+        }
     }
 
     /// Hands the exit-converted draft (I15) to the composer and clears it here.
@@ -620,6 +712,9 @@ public final class VoiceModeController {
                 if let audio, settings?.provider != .t1TextForeground {
                     do {
                         audio.micBuffer.reset()
+                        // Push-to-talk keeps the gate closed until the key is
+                        // held; hands-free captures from the start.
+                        audio.micBuffer.setCaptureGate(inputMode == .handsFree)
                         try await audio.startCapture()
                     } catch {
                         lastError = "Microphone unavailable: \(Self.describe(error))"
@@ -631,6 +726,7 @@ public final class VoiceModeController {
                 // so the system mic indicator turns off immediately (I11); no
                 // mic audio is retained past the segment.
                 await audio?.stopCapture()
+                audio?.micBuffer.setCaptureGate(false)
                 audio?.micBuffer.reset()
 
             case .duckPlayback(let decibels):

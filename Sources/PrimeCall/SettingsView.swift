@@ -28,6 +28,7 @@ public struct SettingsView: View {
             providerSection
             endpointSection
             apiKeySection
+            voiceInputSection
             softGateSection
             audioCheckSection
         }
@@ -106,6 +107,20 @@ public struct SettingsView: View {
             Text("API Key")
         } footer: {
             Text("Stored in the local config file (owner-only permissions) — never in UserDefaults.")
+        }
+    }
+
+    private var voiceInputSection: some View {
+        Section {
+            Picker("Input mode", selection: $store.inputMode) {
+                ForEach(VoiceInputMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+        } header: {
+            Text("Voice Input")
+        } footer: {
+            Text("Push-to-Talk captures audio only while you hold Space (or ⌥Space), so laptop speakers and ambient alerts never interrupt the agent. Hands-Free keeps the microphone open with automatic voice detection. Applies from the next Voice segment.")
         }
     }
 
