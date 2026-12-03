@@ -8,8 +8,9 @@ public protocol ForegroundVoiceProvider: Sendable {
 }
 
 public enum VoiceProviders {
-    /// No concrete providers yet; F1 lands in M5, F2 in M7 (requirements A3).
-    public static let availableProviderIDs: [String] = []
+    /// F1 (OpenAI-Realtime dialect) is the M5 first voice engine (A3, pc-001);
+    /// F2 lands in M7.
+    public static let availableProviderIDs: [String] = [OpenAIRealtimeProvider.providerIdentifier]
 
     /// Scaffold smoke check proving the CallCore dependency links.
     public static func smoke() -> String {
