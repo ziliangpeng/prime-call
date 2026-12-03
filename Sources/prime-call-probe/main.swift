@@ -6,36 +6,48 @@ import DaemonKit
 import VoiceProviders
 
 // CLI entrypoint for live spikes (S1-S3) and deterministic ledger/sidecar replay
-// (requirements A1, A7). Only the scaffold smoke checks exist so far.
+// (requirements A1, A7). Scaffold smoke checks plus the Spike S2 realtime probe.
 
-let args = Set(CommandLine.arguments.dropFirst())
+let arguments = Array(CommandLine.arguments.dropFirst())
 
-if args.contains("--help") || args.contains("-h") {
-    print("""
-    prime-call-probe - spike and replay CLI for Prime Call (scaffold)
-
-    USAGE: prime-call-probe [--version] [--smoke]
-
-    Options:
-      --version   Print the CallCore version.
-      --smoke     Print one line per linked module.
-      --help      Show this help.
-    """)
-    exit(0)
-}
-
-if args.contains("--version") {
-    print(CallCore.version)
-    exit(0)
-}
-
-if args.contains("--smoke") || args.isEmpty {
+func printSmoke() {
     print(CallCore.version)
     print(DaemonKit.smoke())
     print(VoiceProviders.smoke())
     print(AudioIO.smoke())
-    exit(0)
 }
 
-FileHandle.standardError.write("prime-call-probe: unknown option(s): \(args.sorted().joined(separator: " "))\n".data(using: .utf8)!)
-exit(2)
+switch arguments.first {
+case "--help", "-h":
+    print("""
+    prime-call-probe - spike and replay CLI for Prime Call (scaffold)
+
+    USAGE: prime-call-probe [--version] [--smoke]
+           prime-call-probe realtime-spike [--model <id>] [--voice <name>] [--timeout <seconds>]
+
+    Options:
+      --version   Print the CallCore version.
+      --smoke     Print one line per linked module.
+      realtime-spike
+                  Run the Spike S2 client-arbitration checks (issue #3) against an
+                  OpenAI-Realtime compatible endpoint configured via PRIME_CALL_REALTIME_URL
+                  and PRIME_CALL_API_KEY. See `realtime-spike --help`.
+      --help      Show this help.
+    """)
+    exit(0)
+
+case "--version":
+    print(CallCore.version)
+    exit(0)
+
+case nil, "--smoke":
+    printSmoke()
+    exit(0)
+
+case "realtime-spike":
+    exit(await RealtimeSpike.run(Array(arguments.dropFirst())))
+
+default:
+    FileHandle.standardError.write("prime-call-probe: unknown option(s): \(arguments.joined(separator: " "))\n".data(using: .utf8)!)
+    exit(2)
+}
