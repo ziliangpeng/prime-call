@@ -1,0 +1,8 @@
+{
+    "session": "session-alpha",
+    "note": "Synthetic fixture only; no real session data (AGENTS.md section 0).",
+    "messages": [
+        { "role": "user", "text": "Hello from a fake session." },
+        { "role": "assistant", "text": "This is a synthetic reply used only for scaffold tests." }
+    ]
+}
