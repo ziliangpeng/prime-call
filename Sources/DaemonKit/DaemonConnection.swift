@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-public enum DaemonError: Error, CustomStringConvertible {
+public enum DaemonError: Error, Equatable, CustomStringConvertible {
     case socketCreateFailed(Int32)
     case connectFailed(String, Int32)
     case writeFailed(Int32)
@@ -11,6 +11,11 @@ public enum DaemonError: Error, CustomStringConvertible {
     case eventTimeout(String)
     case helloTimeout
     case refused(String, String)
+    case notAttached
+    case handshakeIncomplete
+    case protocolMismatch(String)
+    case discoveryFailed(String)
+    case sideQuestionCancelled(String)
 
     public var description: String {
         switch self {
@@ -23,6 +28,11 @@ public enum DaemonError: Error, CustomStringConvertible {
         case .eventTimeout(let what): return "timed out waiting for \(what)"
         case .helloTimeout: return "daemon did not send daemon_hello"
         case .refused(let command, let error): return "daemon refused '\(command)': \(error)"
+        case .notAttached: return "no session is attached"
+        case .handshakeIncomplete: return "daemon_hello has not arrived yet"
+        case .protocolMismatch(let found): return "unexpected daemon protocol: \(found)"
+        case .discoveryFailed(let why): return "daemon socket discovery failed: \(why)"
+        case .sideQuestionCancelled(let id): return "side question \(id) was cancelled"
         }
     }
 }

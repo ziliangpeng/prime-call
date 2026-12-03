@@ -109,7 +109,7 @@ private func parse(_ text: String) -> JSONDictionary {
 }
 
 @Test func decodesAbortedAssistantMessage() {
-    let message = TranscriptMessage.decode(parse(
+    let message = WireTranscriptMessage.decode(parse(
         #"{"role":"assistant","content":[{"type":"text","text":""}],"stopReason":"aborted","errorMessage":"Request was aborted","timestamp":1796283593742}"#
     ))
     #expect(message.role == "assistant")
@@ -118,21 +118,21 @@ private func parse(_ text: String) -> JSONDictionary {
 }
 
 @Test func assistantTextContentExtractsTextBlocksOnly() {
-    let message = TranscriptMessage.decode(parse(
+    let message = WireTranscriptMessage.decode(parse(
         #"{"role":"assistant","content":[{"type":"thinking","thinking":"internal reasoning"},{"type":"text","text":"MAIN-DONE"}],"stopReason":"stop"}"#
     ))
     #expect(message.textContent == "MAIN-DONE")
 }
 
 @Test func hiddenCustomMessageIsFlagged() {
-    let hidden = TranscriptMessage.decode(parse(
+    let hidden = WireTranscriptMessage.decode(parse(
         #"{"role":"custom","customType":"prime_call_probe_marker","display":false,"content":"Probe marker: the secret word is ALPHA.","timestamp":1796283067689}"#
     ))
     #expect(hidden.isCustom)
     #expect(hidden.isHiddenCustom)
     #expect(hidden.textContent?.contains("ALPHA") == true)
 
-    let shown = TranscriptMessage.decode(parse(
+    let shown = WireTranscriptMessage.decode(parse(
         #"{"role":"custom","customType":"async_bash_completion","display":true,"content":"[bash-done pid: 321 exit:0]","details":{"pid":321,"exitCode":0}}"#
     ))
     #expect(shown.isHiddenCustom == false)
@@ -198,7 +198,7 @@ private func parse(_ text: String) -> JSONDictionary {
         ),
         rawLine: ""
     )
-    let message = record.sessionEvent.flatMap { TranscriptMessage.fromEvent($0) }
+    let message = record.sessionEvent.flatMap { WireTranscriptMessage.fromEvent($0) }
     #expect(message?.customType == "agent_message")
     let senderRole = message?.details?["senderRole"] as? String
     #expect(senderRole == "child")

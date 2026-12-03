@@ -31,7 +31,11 @@ public struct DaemonHello {
 
 /// A command reply, matched to the request by envelope `id`.
 /// `success: false` is a definitive refusal (data, not a transport failure).
-public struct DaemonResponse {
+///
+/// `@unchecked Sendable`: `data` and `raw` are immutable JSONSerialization property
+/// lists, safe to read from any thread (the spike's threaded client already hands
+/// them across threads).
+public struct DaemonResponse: @unchecked Sendable {
     public let id: String
     public let commandType: String
     public let success: Bool
@@ -91,7 +95,7 @@ public struct FrameRecord {
 /// A transcript message as it appears in snapshots, `message_start`, and `message_end`
 /// events: `user` / `assistant` / `toolResult` roles, plus `custom` messages with a
 /// `customType`, an optional `display` flag, `content`, and a `details` object.
-public struct TranscriptMessage {
+public struct WireTranscriptMessage {
     public let role: String?
     public let content: String?
     public let customType: String?
@@ -101,8 +105,8 @@ public struct TranscriptMessage {
     public let timestamp: String?
     public let raw: JSONDictionary
 
-    public static func decode(_ json: JSONDictionary) -> TranscriptMessage {
-        TranscriptMessage(
+    public static func decode(_ json: JSONDictionary) -> WireTranscriptMessage {
+        WireTranscriptMessage(
             role: json["role"] as? String,
             content: json["content"] as? String,
             customType: json["customType"] as? String,
@@ -133,8 +137,15 @@ public struct TranscriptMessage {
         return texts.isEmpty ? nil : texts.joined(separator: "\n")
     }
 
+    /// The `timestamp` when it is a u64 epoch-milliseconds number, as custom
+    /// messages require (verified S1); string timestamps stay unparsed.
+    public var timestampMilliseconds: Int64? {
+        if let number = raw["timestamp"] as? Int { return Int64(number) }
+        return nil
+    }
+
     /// The `message` payload of a `message_end`-style session event, if present.
-    public static func fromEvent(_ event: JSONDictionary) -> TranscriptMessage? {
+    public static func fromEvent(_ event: JSONDictionary) -> WireTranscriptMessage? {
         guard let message = event["message"] as? JSONDictionary else { return nil }
         return decode(message)
     }

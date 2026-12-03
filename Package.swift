@@ -20,7 +20,7 @@ let package = Package(
             dependencies: ["CallCore", "DaemonKit", "VoiceProviders", "AudioIO"]
         ),
         .testTarget(name: "CallCoreTests", dependencies: ["CallCore"]),
-        .testTarget(name: "DaemonKitTests", dependencies: ["DaemonKit"]),
+        .testTarget(name: "DaemonKitTests", dependencies: ["DaemonKit", "CallCore"]),
         .testTarget(name: "VoiceProvidersTests", dependencies: ["VoiceProviders"]),
         .testTarget(name: "AudioIOTests", dependencies: ["AudioIO"]),
     ]
