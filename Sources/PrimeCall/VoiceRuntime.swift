@@ -105,6 +105,10 @@ public struct ResolvedVoiceConfiguration: Sendable, Equatable {
     /// The F1 realtime endpoint: `https` maps to `wss` (and `http` to `ws`).
     public let realtimeEndpoint: URL
     public let model: String
+    /// Effective F2 STT model (explicit `sttModel`, else `model`).
+    public let sttModel: String
+    /// Effective F2 TTS model (explicit `ttsModel`, else `model`).
+    public let ttsModel: String
     /// API key from the config file / Keychain / environment; empty when none.
     public let apiKey: String
     /// TTS voice name for F1/F2; empty when unset.
@@ -139,11 +143,15 @@ public enum VoiceRuntime {
         guard case .valid = SettingsStore.validateBaseURL(urlText) else { return nil }
         guard let apiBase = VoiceEndpointNormalization.apiBaseURL(from: urlText) else { return nil }
         guard let realtimeEndpoint = Self.realtimeEndpoint(from: urlText) else { return nil }
+        let stt = settings.sttModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tts = settings.ttsModel.trimmingCharacters(in: .whitespacesAndNewlines)
         return ResolvedVoiceConfiguration(
             provider: settings.provider,
             apiBase: apiBase,
             realtimeEndpoint: realtimeEndpoint,
             model: model,
+            sttModel: stt.isEmpty ? model : stt,
+            ttsModel: tts.isEmpty ? model : tts,
             apiKey: settings.apiKey() ?? "",
             voice: settings.voiceName
         )
@@ -227,7 +235,7 @@ public enum VoiceRuntime {
                     apiKey: configuration.apiKey,
                     stt: F2ServiceEndpoint(
                         baseURL: configuration.apiBase,
-                        model: configuration.model,
+                        model: configuration.sttModel,
                         path: VoiceEndpointNormalization.transcriptionsPath
                     ),
                     chat: F2ServiceEndpoint(
@@ -237,7 +245,7 @@ public enum VoiceRuntime {
                     ),
                     tts: F2ServiceEndpoint(
                         baseURL: configuration.apiBase,
-                        model: configuration.model,
+                        model: configuration.ttsModel,
                         path: VoiceEndpointNormalization.speechPath
                     ),
                     ttsVoice: configuration.voice,

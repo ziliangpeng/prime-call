@@ -62,7 +62,11 @@ public struct SettingsView: View {
             if case .invalid(let reason) = store.validatedBaseURL, !store.baseURLText.isEmpty {
                 Text(reason).font(.caption).foregroundStyle(.secondary)
             }
-            TextField("Model", text: $store.model)
+            TextField("Model (Chat / Realtime)", text: $store.model)
+            if store.provider == .f2HTTP {
+                TextField("STT model (optional override)", text: $store.sttModel)
+                TextField("TTS model (optional override)", text: $store.ttsModel)
+            }
             TextField("TTS voice (F1/F2)", text: $store.voiceName)
         } header: {
             Text("Endpoint")
@@ -75,12 +79,12 @@ public struct SettingsView: View {
         Section {
             SecureField("API key", text: $apiKeyDraft)
             HStack {
-                Button("Save to Keychain") {
+                Button("Save API Key") {
                     do {
                         try store.setAPIKey(apiKeyDraft)
-                        apiKeyNote = apiKeyDraft.isEmpty ? "Key removed." : "Key saved to Keychain."
+                        apiKeyNote = apiKeyDraft.isEmpty ? "Key removed." : "Key saved to config file."
                     } catch {
-                        apiKeyNote = "Keychain error: \(error.localizedDescription)"
+                        apiKeyNote = "Save error: \(error.localizedDescription)"
                     }
                 }
                 .disabled(apiKeyDraft == (store.apiKey() ?? ""))
