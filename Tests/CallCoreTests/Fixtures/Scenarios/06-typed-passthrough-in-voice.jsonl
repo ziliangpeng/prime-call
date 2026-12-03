@@ -1,0 +1,10 @@
+{"t":0,"worker":{"connected":{}}}
+{"t":100,"ui":{"voiceModeRequested":{}}}
+{"t":120,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":1000,"ui":{"composerSubmitted":{"text":"Please also run the linter."}}}
+{"t":1500,"worker":{"turnStarted":{"turnID":"wturn-1","wokenBy":{"userTurn":{"turnID":"turn-1"}}}}}
+{"t":2000,"worker":{"transcriptAppended":{"_0":{"id":"msg-1","seq":1,"role":"assistant","text":"Running the linter.","at":{"millisecondsSinceEpoch":2000},"taskID":"task-1","turnID":"wturn-1"}}}}
+{"t":8000,"worker":{"turnEnded":{"turnID":"wturn-1","finalText":"Lint finished: two warnings fixed."}}}
+{"t":8100,"fg":{"agentSpeechStarted":{"utteranceID":"utt-1","kind":"final"}}}
+{"t":8500,"fg":{"agentSpeechEnded":{"utteranceID":"utt-1"}}}
+{"t":8800,"audio":{"playbackDrained":{"utteranceID":"utt-1"}}}

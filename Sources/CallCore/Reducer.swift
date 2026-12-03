@@ -896,12 +896,16 @@ public struct CallReducer: Equatable, Sendable, Codable {
             scheduler.recordLivenessBeat()
             if var q = state.voice?.speechQueue {
                 let uttID = allocUtteranceID()
+                // The liveness beat is not transcript-derived content, but it still
+                // carries the current transcript watermark: a placeholder 0 would
+                // regress the per-task watermark (I6) and count as pre-segment
+                // history (I14) once the transcript has advanced.
                 _ = scheduler.enqueue(
                     id: uttID,
                     kind: .liveness,
                     text: "Still working on your request.",
                     taskID: state.session.tasks.last(where: { $0.phase == .running })?.id,
-                    asOfSeq: 0,
+                    asOfSeq: distiller.latestSeq,
                     now: now,
                     into: &q
                 )

@@ -1,0 +1,24 @@
+{"t":0,"worker":{"connected":{}}}
+{"t":100,"ui":{"voiceModeRequested":{}}}
+{"t":120,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":500,"audio":{"speechOnset":{}}}
+{"t":900,"fg":{"userSpeechFinal":{"utteranceID":"fg-1","transcript":"Summarize the deploy notes"}}}
+{"t":1000,"fg":{"toolCall":{"name":"start_task","argumentsJSON":"{\"instruction\": \"Summarize the deploy notes\"}"}}}
+{"t":1100,"fg":{"agentSpeechStarted":{"utteranceID":"fg-2","kind":"smallTalk"}}}
+{"t":1300,"fg":{"agentSpeechEnded":{"utteranceID":"fg-2"}}}
+{"t":1500,"audio":{"playbackDrained":{"utteranceID":"fg-2"}}}
+{"t":2200,"timer":{"settleWindowElapsed":{}}}
+{"t":2600,"worker":{"turnStarted":{"turnID":"wturn-1","wokenBy":{"userTurn":{"turnID":"turn-1"}}}}}
+{"t":3000,"worker":{"transcriptAppended":{"_0":{"id":"msg-1","seq":1,"role":"assistant","text":"Reading the notes.","at":{"millisecondsSinceEpoch":3000},"taskID":"task-1","turnID":"wturn-1"}}}}
+{"t":6000,"worker":{"turnEnded":{"turnID":"wturn-1","finalText":"The deploy notes are summarized: three fixes shipped. The full write-up is in the doc."}}}
+{"t":6100,"fg":{"agentSpeechStarted":{"utteranceID":"utt-1","kind":"final"}}}
+{"t":6300,"audio":{"bargeInTentative":{}}}
+{"t":6500,"audio":{"bargeInConfirmed":{}}}
+{"t":7000,"fg":{"userSpeechFinal":{"utteranceID":"fg-3","transcript":"Great, thanks"}}}
+{"t":7200,"fg":{"agentSpeechStarted":{"utteranceID":"fg-4","kind":"smallTalk"}}}
+{"t":7400,"fg":{"agentSpeechEnded":{"utteranceID":"fg-4"}}}
+{"t":7600,"audio":{"playbackDrained":{"utteranceID":"fg-4"}}}
+{"t":8300,"timer":{"openFloorElapsed":{}}}
+{"t":8400,"fg":{"agentSpeechStarted":{"utteranceID":"utt-1","kind":"final"}}}
+{"t":8800,"fg":{"agentSpeechEnded":{"utteranceID":"utt-1"}}}
+{"t":9000,"audio":{"playbackDrained":{"utteranceID":"utt-1"}}}

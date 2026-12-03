@@ -1,0 +1,30 @@
+{"t":0,"worker":{"connected":{}}}
+{"t":100,"ui":{"voiceModeRequested":{}}}
+{"t":120,"fg":{"connected":{"providerID":"fake-voice"}}}
+{"t":500,"audio":{"speechOnset":{}}}
+{"t":900,"fg":{"userSpeechFinal":{"utteranceID":"fg-1","transcript":"Run the refactor task"}}}
+{"t":1000,"fg":{"toolCall":{"name":"start_task","argumentsJSON":"{\"instruction\": \"Run the refactor task\"}"}}}
+{"t":1100,"fg":{"agentSpeechStarted":{"utteranceID":"fg-2","kind":"smallTalk"}}}
+{"t":1300,"fg":{"agentSpeechEnded":{"utteranceID":"fg-2"}}}
+{"t":1500,"audio":{"playbackDrained":{"utteranceID":"fg-2"}}}
+{"t":2200,"timer":{"settleWindowElapsed":{}}}
+{"t":2600,"worker":{"turnStarted":{"turnID":"wturn-1","wokenBy":{"userTurn":{"turnID":"turn-1"}}}}}
+{"t":2800,"worker":{"childSpawned":{"childID":"child-1","taskID":"task-1"}}}
+{"t":3200,"worker":{"transcriptAppended":{"_0":{"id":"msg-1","seq":1,"role":"assistant","text":"Delegating the refactor.","at":{"millisecondsSinceEpoch":3200},"taskID":"task-1","turnID":"wturn-1"}}}}
+{"t":4000,"worker":{"turnEnded":{"turnID":"wturn-1","finalText":"Delegated to a subagent."}}}
+{"t":4700,"timer":{"openFloorElapsed":{}}}
+{"t":5400,"timer":{"openFloorElapsed":{}}}
+{"t":5500,"fg":{"agentSpeechStarted":{"utteranceID":"utt-1","kind":"final"}}}
+{"t":5600,"worker":{"turnStarted":{"turnID":"wturn-2","wokenBy":{"unsolicited":{"trigger":"heartbeat"}}}}}
+{"t":5700,"worker":{"transcriptAppended":{"_0":{"id":"msg-2","seq":2,"role":"assistant","text":"Heartbeat: still alive.","at":{"millisecondsSinceEpoch":5700},"turnID":"wturn-2"}}}}
+{"t":5800,"worker":{"turnEnded":{"turnID":"wturn-2","finalText":"Heartbeat check complete."}}}
+{"t":6000,"fg":{"agentSpeechEnded":{"utteranceID":"utt-1"}}}
+{"t":6300,"audio":{"playbackDrained":{"utteranceID":"utt-1"}}}
+{"t":6500,"worker":{"childProgress":{"childID":"child-1"}}}
+{"t":7000,"worker":{"childCompleted":{"childID":"child-1"}}}
+{"t":7500,"worker":{"turnStarted":{"turnID":"wturn-3","wokenBy":{"trackedChild":{"childID":"child-1"}}}}}
+{"t":8000,"worker":{"transcriptAppended":{"_0":{"id":"msg-3","seq":3,"role":"assistant","text":"Subagent finished the refactor.","at":{"millisecondsSinceEpoch":8000},"taskID":"task-1","turnID":"wturn-3"}}}}
+{"t":9000,"worker":{"turnEnded":{"turnID":"wturn-3","finalText":"The refactor is complete and all tests pass."}}}
+{"t":9100,"fg":{"agentSpeechStarted":{"utteranceID":"utt-2","kind":"final"}}}
+{"t":9500,"fg":{"agentSpeechEnded":{"utteranceID":"utt-2"}}}
+{"t":9800,"audio":{"playbackDrained":{"utteranceID":"utt-2"}}}
