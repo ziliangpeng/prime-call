@@ -17,6 +17,9 @@ struct SingleSessionView: View {
     @State private var showingConfigurationBanner = false
     @State private var pill: FloatingPillController
     @State private var hotkeys = GlobalHotkeys()
+    /// Local Spacebar hold-to-talk (push-to-talk input mode): armed only while
+    /// Voice Mode is active in push-to-talk mode.
+    @State private var spacebarMonitor: SpacebarPushToTalkMonitor?
 
     init(model: TextModeViewModel, voice: VoiceModeController, settings: SettingsStore) {
         self.model = model
@@ -81,15 +84,25 @@ struct SingleSessionView: View {
             await model.start()
             await voice.start()
             pill.setVisible(voice.isVoiceActive)
+            spacebarMonitor = SpacebarPushToTalkMonitor(
+                onPress: { Task { await voice.beginPushToTalk() } },
+                onRelease: { Task { await voice.endPushToTalk() } }
+            )
+            updateSpacebarMonitor()
             enableHotkeys()
         }
         .onDisappear {
             pill.setVisible(false)
+            spacebarMonitor?.stop()
             hotkeys.disableAll()
         }
         .onChange(of: voice.isVoiceActive) { _, active in
             // The floating pill lives exactly as long as Voice Mode (issue #17).
             pill.setVisible(active)
+            updateSpacebarMonitor()
+        }
+        .onChange(of: voice.inputMode) { _, _ in
+            updateSpacebarMonitor()
         }
         .onChange(of: model.currentSessionID) { _, sessionID in
             guard let sessionID else { return }
@@ -178,9 +191,10 @@ struct SingleSessionView: View {
     }
 
     /// Opts the three global hotkeys in (issue #17 part 2): opt-in registration,
-    /// handlers bound to this window's voice controller. Push-to-Talk unmutes while
-    /// the key is held; mute and voice-mode toggles apply only while Voice Mode is
-    /// active (so global keys never steer a text session unexpectedly).
+    /// handlers bound to this window's voice controller. Push-to-Talk (⌥Space)
+    /// begins and ends a hold exactly like the in-app Spacebar; mute and
+    /// voice-mode toggles apply only while Voice Mode is active (so global keys
+    /// never steer a text session unexpectedly).
     private func enableHotkeys() {
         let voice = self.voice
         let model = self.model
@@ -188,10 +202,10 @@ struct SingleSessionView: View {
             try hotkeys.enable(
                 .pushToTalk,
                 onPress: {
-                    if voice.isVoiceActive { voice.setMicMuted(false) }
+                    Task { await voice.beginPushToTalk() }
                 },
                 onRelease: {
-                    if voice.isVoiceActive { voice.setMicMuted(true) }
+                    Task { await voice.endPushToTalk() }
                 }
             )
             try hotkeys.enable(
@@ -219,6 +233,18 @@ struct SingleSessionView: View {
         } catch {
             // A conflicting system-wide combo is not fatal: the in-window controls
             // (⌘⇧V, the Voice Bar, the pill) keep working.
+        }
+    }
+
+    /// Arms the local Spacebar hold-to-talk monitor exactly while Voice Mode
+    /// is active in push-to-talk mode; a mode or segment change releases any
+    /// in-flight hold.
+    private func updateSpacebarMonitor() {
+        guard let spacebarMonitor else { return }
+        if voice.isVoiceActive, voice.inputMode == .pushToTalk {
+            spacebarMonitor.start()
+        } else {
+            spacebarMonitor.stop()
         }
     }
 

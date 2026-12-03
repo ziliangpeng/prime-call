@@ -22,6 +22,27 @@ public enum SettingsProvider: String, Codable, CaseIterable, Sendable, Identifia
     }
 }
 
+/// How Voice Mode captures microphone input (push-to-talk issue).
+/// Raw values are the config-file schema's kebab-case form.
+public enum VoiceInputMode: String, CaseIterable, Identifiable, Sendable, Codable {
+    /// Hold Space (or the ⌥Space hotkey, or the on-screen button) to talk:
+    /// the mic gate is closed otherwise, so laptop speakers and ambient
+    /// alerts can never interrupt the agent.
+    case pushToTalk = "push-to-talk"
+    /// Hands-free: the mic gate stays open and the local VAD / barge-in
+    /// chain drives the floor automatically.
+    case handsFree = "hands-free"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .pushToTalk: "Push-to-Talk (Hold Space)"
+        case .handsFree: "Hands-Free (Auto VAD)"
+        }
+    }
+}
+
 /// How much the worker may do on its own while the user watches (soft gate).
 /// Raw values are the config-file schema's kebab-case form.
 public enum SoftGateMode: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -85,6 +106,7 @@ struct VoiceConfigFile: Codable, Equatable, Sendable {
     var voice: String?
     var apiKey: String?
     var softGateMode: String?
+    var inputMode: String?
 
     /// Reads and decodes the file; `nil` when absent or not valid JSON (an
     /// invalid file is ignored, not fatal).
@@ -140,6 +162,7 @@ public final class SettingsStore {
         public static let model = "settings.model"
         public static let voice = "settings.voice"
         public static let softGateMode = "settings.softGateMode"
+        public static let inputMode = "settings.inputMode"
     }
 
     /// The Keychain account used when an explicit Keychain store is injected.
@@ -207,6 +230,11 @@ public final class SettingsStore {
         didSet { persist() }
     }
 
+    /// How Voice Mode captures the microphone (push-to-talk by default).
+    public var inputMode: VoiceInputMode {
+        didSet { persist() }
+    }
+
     public private(set) var audioCheck: AudioCheckStatus = .notRun
 
     /// Where the config file lives, shown as a hint in the Settings UI.
@@ -249,6 +277,9 @@ public final class SettingsStore {
         softGateMode = configFile.softGateMode.flatMap(SoftGateMode.fromStoredValue)
             ?? defaults.string(forKey: Key.softGateMode).flatMap(SoftGateMode.fromStoredValue)
             ?? .askBeforeWrite
+        inputMode = configFile.inputMode.flatMap(VoiceInputMode.init(rawValue:))
+            ?? defaults.string(forKey: Key.inputMode).flatMap(VoiceInputMode.init(rawValue:))
+            ?? .pushToTalk
     }
 
     public var validatedBaseURL: BaseURLValidation {
@@ -330,6 +361,7 @@ public final class SettingsStore {
         configFile.ttsModel = ttsModel.isEmpty ? nil : ttsModel
         configFile.voice = voiceName.isEmpty ? nil : voiceName
         configFile.softGateMode = softGateMode.rawValue
+        configFile.inputMode = inputMode.rawValue
         VoiceConfigFile.save(configFile, to: configFileURL)
     }
 

@@ -446,6 +446,9 @@ struct SettingsVoiceWiringTests {
                 return foreground
             }
         )
+        // This test exercises the hands-free VAD loop; push-to-talk is now the
+        // default input mode, so pin the mode explicitly.
+        voice.inputMode = .handsFree
         await voice.start()
         await daemon.emit(.connected)
         await voice.requestVoiceMode(externalSession: false)
