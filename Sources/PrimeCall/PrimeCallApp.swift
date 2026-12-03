@@ -2,18 +2,12 @@ import SwiftUI
 
 @main
 struct PrimeCallApp: App {
+    @State private var model = TextModeViewModel.live()
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            SingleSessionView(model: model)
+                .frame(minWidth: 620, minHeight: 460)
         }
-    }
-}
-
-/// Empty scaffold window; real session UI lands with M1 (requirements A1).
-struct ContentView: View {
-    var body: some View {
-        Text("Prime Call")
-            .font(.title)
-            .padding()
     }
 }
