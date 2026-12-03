@@ -112,19 +112,40 @@ final class FakeDaemonServer: @unchecked Sendable {
             }
         }
 
-        /// Sends one JSON frame split into `chunkSize`-byte writes with a small pause
-        /// between them, so the client's line buffer sees arbitrary chunk splits.
-        func sendChunked(_ json: JSONDictionary, chunkSize: Int, chunkPause: TimeInterval = 0.002) {
+        /// Sends one JSON frame split into `chunkSize`-byte writes strictly in order on
+        /// `writeQueue`, avoiding `asyncAfter` timer-coalescing reordering under CI load.
+        func sendChunked(_ json: JSONDictionary, chunkSize: Int, chunkPause: TimeInterval = 0.001) {
             let text = JSONText.compact(json) + "\n"
-            let bytes = Array(text.utf8)
-            var offset = 0
-            while offset < bytes.count {
-                let end = min(offset + chunkSize, bytes.count)
-                let piece = String(decoding: bytes[offset..<end], as: UTF8.self)
-                writeQueue.asyncAfter(deadline: .now() + chunkPause * Double(offset / max(chunkSize, 1))) { [weak self] in
-                    self?.sendRaw(piece)
+            let data = Data(text.utf8)
+            let step = max(chunkSize, 1)
+            let pauseMicros = useconds_t(max(0, Int(chunkPause * 1_000_000)))
+            writeQueue.async { [weak self] in
+                guard let self, !self.closed else { return }
+                data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    var offset = 0
+                    while offset < data.count && !self.closed {
+                        let end = min(offset + step, data.count)
+                        var sent = offset
+                        while sent < end && !self.closed {
+                            let n = Darwin.send(self.fd, raw.baseAddress!.advanced(by: sent), end - sent, 0)
+                            if n > 0 {
+                                sent += n
+                                continue
+                            }
+                            if errno == EINTR { continue }
+                            if errno == EAGAIN {
+                                var descriptor = pollfd(fd: self.fd, events: Int16(POLLOUT), revents: 0)
+                                if Darwin.poll(&descriptor, 1, 2_000) > 0 { continue }
+                                return
+                            }
+                            return
+                        }
+                        offset = end
+                        if offset < data.count && pauseMicros > 0 {
+                            usleep(pauseMicros)
+                        }
+                    }
                 }
-                offset = end
             }
         }
 
