@@ -210,6 +210,7 @@ public actor DaemonClient: DaemonClientProtocol {
     private var settledChildren: Set<String> = []
 
     private var reconnectTask: Task<Void, Never>?
+    private var ingestTask: Task<Void, Never>?
     private var reconnectAttempt = 0
 
     // MARK: - Lifecycle
@@ -261,13 +262,23 @@ public actor DaemonClient: DaemonClientProtocol {
         let socketPath = try await resolveSocketPath()
         let slot = AsyncSlot<Void>()
         helloSlot = slot
+        // Strictly FIFO stream: spawning one unstructured Task per read chunk allows
+        // Swift's cooperative pool to reorder chunks mid-frame and corrupt large JSONL lines.
+        let (chunkStream, chunkContinuation) = AsyncStream<Data>.makeStream()
+        ingestTask?.cancel()
+        ingestTask = Task { [weak self] in
+            for await chunk in chunkStream {
+                guard let self else { break }
+                await self.ingest(chunk)
+            }
+        }
         let transport = try DaemonSocketTransport.connect(
             socketPath: socketPath,
-            onBytes: { [weak self] data in
-                guard let self else { return }
-                Task { await self.ingest(data) }
+            onBytes: { data in
+                chunkContinuation.yield(data)
             },
             onClosed: { [weak self] reason in
+                chunkContinuation.finish()
                 guard let self else { return }
                 Task { await self.handleTransportClosed(reason: reason) }
             }
