@@ -452,6 +452,53 @@ final class EventBox: @unchecked Sendable {
         #expect(restored.allSatisfy { $0 == 0 })
     }
 
+    // Regression (review B1): after a confirmed barge-in (duck -> confirmed
+    // -> flush), the next utterance must render at unity gain, not at the
+    // leftover -12 dB duck. The confirmed stage latches, so no
+    // tentativeCancelled ever releases the duck — the flush and the fresh
+    // epoch are the release points.
+    @Test func confirmedBargeInReleasesDuckForNextUtterance() async throws {
+        let pipeline = try makePipeline()
+        let box = EventBox(pipeline.events.makeAsyncIterator())
+        let loud = speechFrame(amplitude: 0.05)
+
+        try await pipeline.startCapture()
+        let u1 = UtteranceID("utt-ducked")
+        await pipeline.setPlaybackEpoch(utteranceID: u1)
+        #expect(pipeline.enqueue(utteranceID: u1, pcm: pcm(1024, amplitude: 16000)) == 1024)
+
+        // The reducer ducks on the tentative stage.
+        await pipeline.duckPlayback(decibels: -12)
+        let duckedCycle = try pipeline.renderCycle()
+        let duckedAmplitude = pow(10.0, -12.0 / 20.0) * 16000.0 / 32768.0
+        #expect(duckedCycle.allSatisfy { abs($0 - Float32(duckedAmplitude)) < 0.001 },
+                "the tentative duck scales the in-flight utterance")
+
+        // Speech sustains to confirmed barge-in.
+        for _ in 0..<3 { pipeline.ingestCapturedFrame(loud) }
+        #expect(await nextEvent(box) == .speechOnset)
+        for _ in 0..<5 { pipeline.ingestCapturedFrame(loud) }
+        #expect(await nextEvent(box) == .bargeInTentative)
+        for _ in 0..<7 { pipeline.ingestCapturedFrame(loud) }
+        #expect(await nextEvent(box) == .bargeInConfirmed)
+
+        // The reducer flushes on confirmed barge-in.
+        await pipeline.flushPlayback(utteranceID: u1)
+
+        // The next utterance plays at full unity amplitude: the 512 stale
+        // u1 samples are skipped silently in the same cycle (I3).
+        let u2 = UtteranceID("utt-fresh")
+        await pipeline.setPlaybackEpoch(utteranceID: u2)
+        #expect(pipeline.enqueue(utteranceID: u2, pcm: pcm(512, amplitude: 16000)) == 512)
+        let freshCycle = try pipeline.renderCycle()
+        #expect(freshCycle.allSatisfy { abs($0 - 16000.0 / 32768.0) < 0.001 },
+                "no leftover duck after a confirmed barge-in flush")
+        // 512 ducked u1 samples played before the flush; 512 stale ones were
+        // skipped silently; then 512 u2 samples played at unity gain.
+        #expect(pipeline.player.playedSamples == 1024)
+        #expect(pipeline.player.skippedSamples == 512)
+    }
+
     // Route-change recovery: a real configuration-change notification
     // rebuilds the engine and emits .routeChanged without crashing, and the
     // pipeline keeps rendering afterwards.

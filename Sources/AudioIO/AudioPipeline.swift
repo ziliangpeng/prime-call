@@ -332,6 +332,10 @@ public final class AudioPipeline: AudioEngineProtocol, @unchecked Sendable {
             // An interrupted utterance never reports drained (I4); the
             // barge-in detector disarms with nothing to barge into.
             captureChain.agentSpeaking.store(false, ordering: .releasing)
+            // A confirmed barge-in latches the detector, so the tentative
+            // duck can never be released through a `.tentativeCancelled`;
+            // the flush itself is the release point.
+            duck.restore()
         }
     }
 
@@ -347,6 +351,9 @@ public final class AudioPipeline: AudioEngineProtocol, @unchecked Sendable {
         }
         player.beginUtterance(epoch)
         captureChain.agentSpeaking.store(true, ordering: .releasing)
+        // Defense in depth: a fresh utterance always plays at unity gain,
+        // never at a duck left over from a previous barge-in cycle.
+        duck.restore()
     }
 
     // MARK: Offline test surface
