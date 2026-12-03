@@ -371,10 +371,19 @@ public actor DaemonClient: DaemonClientProtocol {
 
     /// Sends one raw daemon command and awaits its response envelope. A `success:
     /// false` response is returned, not thrown — refusals are protocol data.
+    /// Convenience overload with no fields so callers outside the actor never send a non-Sendable default dictionary (Swift 6.0 CI compatibility).
     @discardableResult
     public func sendCommand(
         _ type: String,
-        _ fields: JSONDictionary = [:],
+        timeout: TimeInterval? = nil
+    ) async throws -> DaemonResponse {
+        try await sendCommand(type, [:], timeout: timeout)
+    }
+
+    @discardableResult
+    public func sendCommand(
+        _ type: String,
+        _ fields: JSONDictionary,
         timeout: TimeInterval? = nil
     ) async throws -> DaemonResponse {
         guard let transport else { throw DaemonError.connectionClosed }
