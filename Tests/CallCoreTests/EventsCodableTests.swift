@@ -44,6 +44,9 @@ private func roundTrip<T: Codable & Equatable>(_ value: T) throws -> T {
         .toolCall(name: "start_task", argumentsJSON: #"{"instruction": "run tests"}"#),
         .toolResult(name: "start_task", status: "dispatched"),
         .error(message: "provider timed out"),
+        .turnFinished(utteranceID: utteranceID("utt-1"), spoke: false),
+        .turnFinished(utteranceID: utteranceID("utt-2"), spoke: true),
+        .speakFailed(utteranceID: utteranceID("utt-3")),
     ]
     for event in events {
         #expect(try roundTrip(event) == event)
@@ -83,6 +86,8 @@ private func roundTrip<T: Codable & Equatable>(_ value: T) throws -> T {
         .quietWindowElapsed,
         .openFloorElapsed,
         .rolloverDue(segmentID: segmentID("seg-1")),
+        .floorStuckElapsed(utteranceID: utteranceID("utt-1")),
+        .floorStuckElapsed(utteranceID: nil),
     ]
     for event in events {
         #expect(try roundTrip(event) == event)

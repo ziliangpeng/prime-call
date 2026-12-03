@@ -997,3 +997,48 @@ private func waitUntil(
     #expect(mock.sentObjects(ofType: "response.create").count == 1)
     #expect(events.all.contains(.agentSpeechEnded(utteranceID: utteranceID)))
 }
+
+
+// MARK: - turnFinished: exactly one terminal event per turn (issue #34)
+
+@Test func sendUserAudioEmitsTurnFinishedSpokeTrueOnSuccess() async throws {
+    let mock = MockRealtimeTransport()
+    scriptStandardServer(mock)
+    mock.whenSent("input_audio_buffer.append") { _, _ in [] }
+    mock.whenSent("input_audio_buffer.commit") { _, _ in
+        [frame("input_audio_buffer.committed")]
+    }
+    let events = EventLog()
+    let provider = makeProvider(transports: [mock], events: events)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeBoard(["Deploy the widget"])
+    )
+
+    let utteranceID = try await provider.sendUserAudio(Data([0x01, 0x02]))
+    let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
+    #expect(finished == [.turnFinished(utteranceID: utteranceID, spoke: true)])
+}
+
+@Test func sendUserAudioEmitsTurnFinishedSpokeFalseWhenTheTurnDiesEarly() async throws {
+    let mock = MockRealtimeTransport()
+    scriptStandardServer(mock)
+    mock.whenSent("input_audio_buffer.append") { _, _ in [] }
+    // The commit is never acknowledged: the turn times out before any
+    // response (and before any agent speech) exists.
+    mock.whenSent("input_audio_buffer.commit") { _, _ in [] }
+    let events = EventLog()
+    let provider = makeProvider(transports: [mock], events: events)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeBoard(["Deploy the widget"])
+    )
+
+    await #expect(throws: OpenAIRealtimeProviderError.self) {
+        _ = try await provider.sendUserAudio(Data([0x01, 0x02]))
+    }
+    let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
+    #expect(finished == [.turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: false)])
+}

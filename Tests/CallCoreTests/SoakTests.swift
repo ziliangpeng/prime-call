@@ -82,7 +82,21 @@ private struct SoakDriver {
             guard runawayGuard <= Self.maxIterations else { return }
             let horizon = index < entries.count ? entries[index].at : simEnd
 
-            // 1. Reducer-requested timers due at or before the horizon.
+            // 1. A pending (reactive) event scheduled EARLIER than the
+            //    earliest due timer runs first: virtual-time order must hold
+            //    (for example a granted announcement's agentSpeechStarted at
+            //    +120 ms must land before a 20 s backstop timer armed by the
+            //    same grant, or the backstop fires on an announcement that is
+            //    already speaking).
+            if let next = pending.first,
+               let earliestTimer = harness.timerQueue.earliestDue(at: horizon),
+               next.at < earliestTimer, next.at < horizon {
+                pending.removeFirst()
+                await deliver(TimestampedEvent(at: next.at, event: next.event))
+                continue
+            }
+
+            // 2. Reducer-requested timers due at or before the horizon.
             let dueTimers = harness.timerQueue.dueTimers(at: horizon)
             if let first = dueTimers.first {
                 for timer in dueTimers {
@@ -92,7 +106,7 @@ private struct SoakDriver {
                 continue
             }
 
-            // 2. Pending (reactive) events strictly before the horizon.
+            // 3. Pending (reactive) events strictly before the horizon.
             if let next = pending.first, next.at < horizon {
                 pending.removeFirst()
                 await deliver(TimestampedEvent(at: next.at, event: next.event))

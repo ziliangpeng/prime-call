@@ -341,25 +341,72 @@ final class MicCaptureBuffer: @unchecked Sendable {
 
 /// The live audio loop handed to `VoiceModeController`: one `AudioPipeline`
 /// (mic capture + epoch-gated playback) plus the mic buffer the capture sink
-/// fills. Playback frames produced by a provider for an utterance whose Floor
-/// epoch is not set yet (the provider streams slightly ahead of the reducer's
-/// `setPlaybackEpoch`) are buffered here and flushed the moment the epoch
-/// opens — the pipeline itself stays the strict I1 gate.
-public final class VoiceAudioWiring: @unchecked Sendable {
+/// fills (issue #34: the per-utterance playback FIFO).
+///
+/// Playback path: providers only ever APPEND complete frames to a
+/// lock-guarded per-utterance FIFO (`enqueue`), however long the utterance
+/// is — the `EpochPlayer` ring holds just 2.73 s, so pushing a full TTS body
+/// straight into it would silently drop everything past the ring (review
+/// P0-1). A single feeder task is the ONLY caller of `pipeline.enqueue`
+/// (and therefore of `EpochPlayer.push`): it tops the ring up as render
+/// space frees, and forwards `endUtterance` to the player only once the
+/// FIFO is empty and the provider ended the stream, so `.playbackDrained`
+/// (I4) fires only after the last sample actually rendered. The render
+/// callback itself never touches the FIFO lock.
+///
+/// Append, epoch open, truncate, and "ended" all mutate the FIFO under the
+/// same lock, so frames can never be reordered or stranded across the
+/// epoch-open race; a rejected or truncated id is dropped and ignored from
+/// then on until it is freshly granted again.
+open class VoiceAudioWiring: @unchecked Sendable {
     public let pipeline: AudioPipeline
     let micBuffer: MicCaptureBuffer
 
-    /// Frames buffered for an utterance whose epoch is not open yet.
-    private struct PendingFrames {
-        var utteranceID: UtteranceID
-        var samples: [Int16]
+    /// The per-utterance playback FIFO (issue #34). All mutation happens
+    /// under `fifo`'s lock.
+    private struct PlaybackFIFO: Sendable {
+        /// The utterance the FIFO currently belongs to; `nil` when empty and
+        /// unclaimed.
+        var utteranceID: UtteranceID?
+        var samples: [Int16] = []
+        /// Consumed prefix of `samples` (the feeder advances this; compaction
+        /// removes it) — avoids an O(n) shift on every top-up.
+        var head = 0
+        /// The provider ended the stream for `utteranceID`.
+        var ended = false
+        /// Bumped on every clear/claim, so a feeder pass aborted by a
+        /// concurrent truncate can detect that its snapshot is stale.
+        var generation = 0
+        /// Upper bound (60 s at 24 kHz): the FIFO lives for one utterance
+        /// and never grows without limit. Overflow drops the utterance's
+        /// unplayed tail (a truncated playback, never a crash).
+        static let sampleLimit = 1_440_000
     }
 
-    private let pending = Mutex<PendingFrames?>(nil)
+    private let fifo = Mutex(PlaybackFIFO())
+    /// Ids the Floor owner dropped (`dropPlayback`): their frames are ignored
+    /// until a fresh `setPlaybackEpoch` re-arms them (issue #34).
+    private let dropped = Mutex<[UtteranceID]>([])
+    private static let droppedLimit = 64
+
+    /// Serializes feeder passes so exactly one pusher moves FIFO samples into
+    /// the ring at a time (SPSC discipline on `EpochPlayer.push`).
+    private let feederGate = NSLock()
+    private nonisolated(unsafe) var feederTask: Task<Void, Never>?
+    /// Feeder poll cadence while the FIFO holds samples the ring cannot fit.
+    private static let feederInterval: Duration = .milliseconds(10)
+    /// Largest chunk the feeder copies per pass (one ring capacity is enough:
+    /// the ring cannot accept more between renders).
+    private static let feederChunkSamples = 65_536
 
     init(pipeline: AudioPipeline, micBuffer: MicCaptureBuffer) {
         self.pipeline = pipeline
         self.micBuffer = micBuffer
+        startFeeder()
+    }
+
+    deinit {
+        feederTask?.cancel()
     }
 
     /// The live wiring: hardware `AVAudioEngine` pipeline; `nil` only if the
@@ -385,55 +432,206 @@ public final class VoiceAudioWiring: @unchecked Sendable {
 
     // MARK: Playback producer side (called from the provider)
 
-    /// Appends playback PCM16 for `utteranceID`. When the Floor epoch is not
-    /// open for it yet, the samples are buffered (bounded) and flushed on
-    /// `setPlaybackEpoch`; returns the number of samples handed to the player.
+    /// Appends playback PCM16 for `utteranceID` to the per-utterance FIFO
+    /// (issue #34). Returns the number of samples buffered for the utterance;
+    /// 0 for a dropped (truncated/rejected) id or when the body overflowed
+    /// the FIFO bound. The feeder moves the samples into the player ring as
+    /// render space frees — providers never push the ring directly.
     @discardableResult
     public func enqueue(utteranceID: UtteranceID, pcm: [Int16]) -> Int {
-        if pipeline.isActiveUtterance(utteranceID) {
-            return pipeline.enqueue(utteranceID: utteranceID, pcm: pcm)
-        }
-        pending.withLock { pendingFrames in
-            if let current = pendingFrames, current.utteranceID == utteranceID {
-                pendingFrames?.samples.append(contentsOf: pcm)
-            } else {
-                pendingFrames = PendingFrames(utteranceID: utteranceID, samples: pcm)
+        guard !pcm.isEmpty else { return 0 }
+        if dropped.withLock({ $0.contains(utteranceID) }) { return 0 }
+        return fifo.withLock { state -> Int in
+            if state.utteranceID != utteranceID {
+                // A new utterance's frames replace any stale buffered ones
+                // (the previous id will never open an epoch again).
+                state.utteranceID = utteranceID
+                state.samples = []
+                state.head = 0
+                state.ended = false
+                state.generation &+= 1
             }
+            state.samples.append(contentsOf: pcm)
+            if state.samples.count - state.head > PlaybackFIFO.sampleLimit {
+                // Overflow: drop the unplayed tail and end the stream.
+                state.samples.removeAll()
+                state.head = 0
+                state.ended = true
+                return 0
+            }
+            return pcm.count
         }
-        return 0
+    }
+
+    /// The number of samples currently held in the playback FIFO
+    /// (diagnostics and tests: the FIFO must never outlive its utterance).
+    var fifoSampleCount: Int {
+        fifo.withLock { $0.samples.count - $0.head }
+    }
+
+    /// The utterance the playback FIFO currently belongs to.
+    var fifoUtteranceID: UtteranceID? {
+        fifo.withLock { $0.utteranceID }
     }
 
     // MARK: Control plane (called from the coordinator)
 
-    /// Opens the Floor epoch for `utteranceID` and flushes any frames buffered
-    /// for it; frames buffered for any other utterance are stale and dropped.
+    /// Opens the Floor epoch for `utteranceID` and claims the FIFO for it
+    /// (issue #34): frames buffered for it (arrived before the epoch opened)
+    /// are kept in order; frames of any other id are stale and dropped; a
+    /// previously dropped id is re-armed (a fresh grant is a new attempt).
     public func setPlaybackEpoch(utteranceID: UtteranceID) async {
         await pipeline.setPlaybackEpoch(utteranceID: utteranceID)
-        let buffered = pending.withLock { pendingFrames -> [Int16]? in
-            guard let current = pendingFrames else { return nil }
-            pendingFrames = nil
-            return current.utteranceID == utteranceID ? current.samples : nil
-        }
-        if let buffered, !buffered.isEmpty {
-            _ = pipeline.enqueue(utteranceID: utteranceID, pcm: buffered)
+        dropped.withLock { $0.removeAll { $0 == utteranceID } }
+        fifo.withLock { state in
+            if state.utteranceID != utteranceID {
+                state.utteranceID = utteranceID
+                state.samples.removeAll()
+                state.head = 0
+                state.generation &+= 1
+            }
+            state.ended = false
         }
     }
 
     /// Drops buffered frames for `utteranceID` and flushes the player (I3).
     public func flushPlayback(utteranceID: UtteranceID) async {
-        pending.withLock { pendingFrames in
-            if pendingFrames?.utteranceID == utteranceID {
-                pendingFrames = nil
-            }
-        }
+        clearFIFO(utteranceID: utteranceID)
         await pipeline.flushPlayback(utteranceID: utteranceID)
     }
 
-    public func endUtterance(utteranceID: UtteranceID) {
-        pipeline.endUtterance(utteranceID: utteranceID)
+    /// Drops everything the FIFO holds for `utteranceID`, flushes the player,
+    /// and remembers the id as truncated/rejected so late provider frames for
+    /// it are ignored until a fresh `setPlaybackEpoch` (issue #34).
+    public func dropPlayback(utteranceID: UtteranceID) async {
+        dropped.withLock { ids in
+            if !ids.contains(utteranceID) {
+                ids.append(utteranceID)
+                if ids.count > Self.droppedLimit {
+                    ids.removeFirst(ids.count - Self.droppedLimit)
+                }
+            }
+        }
+        clearFIFO(utteranceID: utteranceID)
+        await pipeline.flushPlayback(utteranceID: utteranceID)
     }
 
-    public func startCapture() async throws {
+    /// Clears all playback state (segment end): the FIFO, the dropped-id
+    /// memory, and whatever epoch the player still holds.
+    public func resetPlayback() async {
+        fifo.withLock { state in
+            state.utteranceID = nil
+            state.samples.removeAll()
+            state.head = 0
+            state.ended = false
+            state.generation &+= 1
+        }
+        dropped.withLock { $0.removeAll() }
+        if let active = pipeline.activePlaybackUtterance {
+            await pipeline.flushPlayback(utteranceID: active)
+        }
+    }
+
+    private func clearFIFO(utteranceID: UtteranceID) {
+        fifo.withLock { state in
+            guard state.utteranceID == utteranceID else { return }
+            state.utteranceID = nil
+            state.samples.removeAll()
+            state.head = 0
+            state.ended = false
+            state.generation &+= 1
+        }
+    }
+
+    /// Producer end-of-stream for `utteranceID` (issue #34): marks the FIFO
+    /// ended; the feeder forwards `endUtterance` to the pipeline only when
+    /// the FIFO is empty AND ended, so `.playbackDrained` (I4) can fire only
+    /// after every sample has actually been rendered.
+    public func endUtterance(utteranceID: UtteranceID) {
+        let forwardNow = fifo.withLock { state -> Bool in
+            if state.utteranceID == utteranceID {
+                state.ended = true
+                return false
+            }
+            // No buffered samples for it (empty body or already drained):
+            // forward the end straight to the pipeline.
+            return true
+        }
+        if forwardNow {
+            pipeline.endUtterance(utteranceID: utteranceID)
+        }
+    }
+
+    // MARK: The feeder (issue #34)
+
+    /// The background feeder: polls the FIFO and tops the player ring up as
+    /// render space frees. One per wiring, started at init, cancelled on
+    /// deinit. Offline (manual rendering) it coexists with the test-driven
+    /// render loop; `feederGate` keeps passes serialized.
+    private func startFeeder() {
+        feederTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.feederInterval)
+                guard let self else { return }
+                self.feed()
+            }
+        }
+    }
+
+    /// One feeder pass (the ONLY caller of `pipeline.enqueue` and therefore
+    /// of `EpochPlayer.push`): pushes FIFO samples into the ring while the
+    /// ring accepts them, then — only when the FIFO is empty AND the provider
+    /// ended the stream — forwards `endUtterance` to the pipeline and frees
+    /// the FIFO. Uses `push`'s return value as the backpressure signal.
+    func feed() {
+        feederGate.lock()
+        defer { feederGate.unlock() }
+        while true {
+            // Snapshot a bounded chunk under the lock; push outside it.
+            let snapshot: (id: UtteranceID, chunk: [Int16], generation: Int, ended: Bool)? =
+                fifo.withLock { state in
+                    guard let id = state.utteranceID else { return nil }
+                    let available = state.samples.count - state.head
+                    guard available > 0 else {
+                        return (id, [], state.generation, state.ended)
+                    }
+                    let count = min(available, Self.feederChunkSamples)
+                    return (id, Array(state.samples[state.head..<(state.head + count)]),
+                            state.generation, state.ended)
+                }
+            guard let snapshot else { return }
+            if snapshot.chunk.isEmpty {
+                // Empty and ended: hand the end to the player and free the
+                // FIFO. Empty and NOT ended: wait for more frames.
+                if snapshot.ended {
+                    pipeline.endUtterance(utteranceID: snapshot.id)
+                    fifo.withLock { state in
+                        guard state.utteranceID == snapshot.id, state.head >= state.samples.count else { return }
+                        state.utteranceID = nil
+                        state.samples.removeAll()
+                        state.head = 0
+                        state.ended = false
+                        state.generation &+= 1
+                    }
+                }
+                return
+            }
+            let accepted = pipeline.enqueue(utteranceID: snapshot.id, pcm: snapshot.chunk)
+            guard accepted > 0 else { return } // ring full or epoch not open (yet)
+            fifo.withLock { state in
+                guard state.utteranceID == snapshot.id, state.generation == snapshot.generation else {
+                    return // truncated/replaced mid-pass: drop the advance
+                }
+                state.head += accepted
+                if state.head > Self.feederChunkSamples, state.head * 2 > state.samples.count {
+                    state.samples.removeFirst(state.head)
+                    state.head = 0
+                }
+            }
+        }
+    }
+
+    open func startCapture() async throws {
         try await pipeline.startCapture()
     }
 

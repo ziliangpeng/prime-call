@@ -122,6 +122,11 @@ struct FuzzRuntime {
     private var workerHistory: [WorkerEvent] = []
     private(set) var appliedSteps = 0
     private(set) var trace: [(at: Int64, event: CallEvent)] = []
+    /// Issue #34 invariant tracking: when the Floor first became stuck without
+    /// audio (`.thinking`, or a silent `.agent`), in virtual ms.
+    private var floorStuckSinceMs: Int64?
+    /// Issue #34 invariant violations across the run (empty in a healthy run).
+    private(set) var floorStuckViolations: [String] = []
 
     init(seed: UInt64) {
         rng = SplitMix64(seed: seed)
@@ -402,6 +407,42 @@ struct FuzzRuntime {
                 workerHistory.append(workerEvent)
             }
             afterStep(entry: entry, effects: effects)
+            checkFloorStuckInvariant(at: entry.at)
+        }
+    }
+
+    /// Issue #34 fuzz invariant: the Floor never stays non-open for more than
+    /// `CallReducer.floorStuckMilliseconds` virtual milliseconds without
+    /// audio. "Stuck" means `.thinking`, or `.agent` whose audio never
+    /// started (the silent digest/TTS phase); `.user` (the user is talking),
+    /// `.draining` and a playing `.agent` are legitimate non-open states, and
+    /// user speech resets the clock (the user is being served). Both the
+    /// terminal events (`turnFinished`, `speakFailed`, `playbackDrained`) and
+    /// the `floorStuck` watchdog backstop keep this bound.
+    private mutating func checkFloorStuckInvariant(at nowMs: Int64) {
+        var stuck = false
+        if let voice = harness.state.voice {
+            switch voice.floor {
+            case .thinking:
+                stuck = true
+            case .agent:
+                stuck = harness.playingUtterance == nil
+            case .open, .user, .draining:
+                stuck = false
+            }
+        }
+        if !stuck {
+            floorStuckSinceMs = nil
+            return
+        }
+        if floorStuckSinceMs == nil {
+            floorStuckSinceMs = nowMs
+        }
+        let bound = CallReducer.floorStuckMilliseconds
+        if nowMs - floorStuckSinceMs! > bound {
+            floorStuckViolations.append(
+                "Floor stuck without audio for \(nowMs - floorStuckSinceMs!) ms (bound \(bound) ms), floor=\(String(describing: harness.state.voice?.floor)), since=\(floorStuckSinceMs!) ms"
+            )
         }
     }
 
@@ -526,6 +567,7 @@ struct FuzzRuntime {
         default:
             arguments = ("", "")
         }
+        var spoke = false
         if !arguments.name.isEmpty {
             enqueue(
                 at: at + rng.ms(in: 40...120),
@@ -533,6 +575,7 @@ struct FuzzRuntime {
             )
             // The provider often confirms the tool call out loud (tools: none).
             if rng.chance(6, 10) {
+                spoke = true
                 let ack = UtteranceID("fg-\(nextFgUtterance())")
                 enqueue(
                     at: at + rng.ms(in: 80...250),
@@ -540,10 +583,9 @@ struct FuzzRuntime {
                     chain: ack.rawValue
                 )
             }
-            return
-        }
-        if roll < 90 {
+        } else if roll < 90 {
             // A direct spoken answer from the foreground voice itself.
+            spoke = true
             let answer = UtteranceID("fg-\(nextFgUtterance())")
             enqueue(
                 at: at + rng.ms(in: 60...150),
@@ -551,7 +593,13 @@ struct FuzzRuntime {
                 chain: answer.rawValue
             )
         }
-        _ = utteranceID
+        // Every turn ends with exactly one terminal event (issue #34), like
+        // the real providers — unchained, so a truncation of the reply chain
+        // can never swallow it and leave the Floor stuck.
+        enqueue(
+            at: at + rng.ms(in: 400...900),
+            .foreground(.turnFinished(utteranceID: utteranceID, spoke: spoke))
+        )
     }
 
     // MARK: Helpers
@@ -582,9 +630,12 @@ struct FuzzRuntime {
 
     /// A compact, complete reproduction report for a failing seed.
     func reproductionReport() -> String {
-        var lines = ["seed failed with \(harness.violations.count) violation(s):"]
+        var lines = ["seed failed with \(harness.violations.count) violation(s) and \(floorStuckViolations.count) floor-stuck violation(s):"]
         for violation in harness.violations {
             lines.append("  \(violation)")
+        }
+        for violation in floorStuckViolations {
+            lines.append("  [floor-stuck] \(violation)")
         }
         lines.append("applied \(appliedSteps) events (trace):")
         let encoder = JSONEncoder()
@@ -619,7 +670,7 @@ private func ts(_ ms: Int64) -> Timestamp {
             var runtime = FuzzRuntime(seed: UInt64(seed))
             await runtime.run()
             totalEvents += runtime.appliedSteps
-            if !runtime.harness.violations.isEmpty {
+            if !runtime.harness.violations.isEmpty || !runtime.floorStuckViolations.isEmpty {
                 failures.append("seed \(seed):\n\(runtime.reproductionReport())")
             }
         }
@@ -642,6 +693,8 @@ private func ts(_ ms: Int64) -> Timestamp {
 
         #expect(first.harness.violations.isEmpty)
         #expect(second.harness.violations.isEmpty)
+        #expect(first.floorStuckViolations.isEmpty)
+        #expect(second.floorStuckViolations.isEmpty)
         #expect(first.harness.state == second.harness.state)
         #expect(first.harness.effectsLog == second.harness.effectsLog)
         #expect(first.harness.reducer == second.harness.reducer)

@@ -274,6 +274,7 @@ private func waitUntil(
         .agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk),
         .agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: "On it."),
         .agentSpeechEnded(utteranceID: UtteranceID("typed_1")),
+        .turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true),
     ])
 
     // The follow-up round carries the assistant tool call and the immediate
@@ -711,5 +712,64 @@ private enum MockOutcome: CaseIterable {
         #expect(userText.contains(index == 0 ? "Alpha task" : "Beta task"))
         #expect(userText.contains(index == 0 ? "First task output." : "Second task output."))
         #expect(!userText.contains(index == 0 ? "Second task output." : "First task output."))
+    }
+}
+
+
+// MARK: - turnFinished (issue #34)
+
+@Suite struct T1TurnFinishedTests {
+
+    private func makeEndpoint() -> HTTPChatEndpoint {
+        HTTPChatEndpoint(
+            baseURL: URL(string: "https://api.example.com/v1")!,
+            apiKey: "test-key",
+            model: "test-model"
+        )
+    }
+
+    @Test func chatFailureEmitsTurnFinishedSpokeFalseAndThrows() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = TextForegroundProvider(
+            configuration: .init(endpoint: makeEndpoint()),
+            transport: mock,
+            onEvent: { events.append($0) }
+        )
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: TaskBoard()
+        )
+        mock.enqueue(HTTPResponse(statusCode: 500, body: Data("boom".utf8)))
+
+        await #expect(throws: (any Error).self) {
+            _ = try await provider.submitTypedUtterance("run the tests")
+        }
+        #expect(events.all.last == .turnFinished(utteranceID: UtteranceID("typed_1"), spoke: false))
+        #expect(events.all.filter { if case .turnFinished = $0 { return true }; return false }.count == 1)
+    }
+
+    @Test func successEmitsExactlyOneTurnFinishedSpokeTrue() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = TextForegroundProvider(
+            configuration: .init(endpoint: makeEndpoint()),
+            transport: mock,
+            onEvent: { events.append($0) }
+        )
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: TaskBoard()
+        )
+        mock.enqueue(HTTPResponse(
+            statusCode: 200,
+            body: Data(#"{"choices":[{"message":{"content":"On it."}}]}"#.utf8)
+        ))
+
+        _ = try await provider.submitTypedUtterance("run the tests")
+        let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
+        #expect(finished == [.turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true)])
     }
 }

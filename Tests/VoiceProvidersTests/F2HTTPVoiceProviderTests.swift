@@ -189,6 +189,7 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
         .agentSpeechStarted(utteranceID: UtteranceID("spoken_1"), kind: .smallTalk),
         .agentSpeechDelta(utteranceID: UtteranceID("spoken_1"), text: "On it."),
         .agentSpeechEnded(utteranceID: UtteranceID("spoken_1")),
+        .turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: true),
     ])
 
     // Request 1 — STT: WAV-wrapped multipart POST to /audio/transcriptions.
@@ -629,5 +630,148 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
         .agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk),
         .agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: "On it."),
         .agentSpeechEnded(utteranceID: UtteranceID("typed_1")),
+        .turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true),
     ])
+}
+
+
+// MARK: - turnFinished: exactly one terminal event per turn (issue #34)
+
+/// Every failure mode still ends the turn with exactly one `turnFinished`
+/// (issue #34): STT error, empty STT text, chat error, tool-loop error, and a
+/// truncated reply — so a failed or silent turn can never leave the Floor
+/// stuck in `.thinking`. The success paths (spoke: true) are covered by the
+/// round-trip tests above.
+@Suite struct F2TurnFinishedTests {
+
+    private func makeStartedProvider(
+        transport: MockHTTPTransport,
+        events: EventLog
+    ) async throws -> F2HTTPVoiceProvider {
+        let provider = makeF2Provider(transport: transport, events: events)
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: makeF2Board(["Alpha task"])
+        )
+        return provider
+    }
+
+    @Test func sttHTTPFailureEmitsTurnFinishedSpokeFalseAndThrows() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+        mock.enqueue(HTTPResponse(statusCode: 500, body: Data("gateway down".utf8)))
+
+        await #expect(throws: (any Error).self) {
+            _ = try await provider.sendUserAudio(silentPCM(milliseconds: 500))
+        }
+        #expect(events.all == [
+            .connected(providerID: "f2-http"),
+            .error(message: "stt HTTP 500: gateway down"),
+            .turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: false),
+        ])
+    }
+
+    @Test func emptySTTTextEmitsTurnFinishedSpokeFalseAndThrows() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+        // Every noise-triggered utterance: the model answers an empty
+        // transcript, which the STT parse rejects.
+        mock.enqueue(sttResponse(""))
+
+        await #expect(throws: (any Error).self) {
+            _ = try await provider.sendUserAudio(silentPCM(milliseconds: 500))
+        }
+        #expect(events.all.last == .turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: false))
+        #expect(events.all.filter { if case .turnFinished = $0 { return true }; return false }.count == 1)
+    }
+
+    @Test func chatFailureEmitsTurnFinishedSpokeFalseAndThrows() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+        mock.enqueue(sttResponse("Please build the demo page."))
+        mock.enqueue(HTTPResponse(statusCode: 503, body: Data("overloaded".utf8)))
+
+        await #expect(throws: (any Error).self) {
+            _ = try await provider.sendUserAudio(silentPCM(milliseconds: 500))
+        }
+        #expect(events.all.last == .turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: false))
+    }
+
+    @Test func toolLoopExceededEmitsTurnFinishedSpokeFalseAndThrows() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        var provider: F2HTTPVoiceProvider?
+        let log = events
+        let frameLog = frames
+        provider = F2HTTPVoiceProvider(
+            configuration: f2Configuration(maxToolRounds: 1),
+            transport: mock,
+            onEvent: { log.append($0) },
+            onAudioDelta: { frameLog.append($0) }
+        )
+        try await provider!.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: makeF2Board(["Alpha task"])
+        )
+        mock.enqueue(sttResponse("Keep starting tasks forever."))
+        // Round 1 and round 2 both answer with another tool call: the loop
+        // budget (1) is exhausted before any spoken content.
+        for round in 1...2 {
+            mock.enqueue(f2ChatToolResponse(
+                id: "call_\(round)",
+                name: "start_task",
+                arguments: #"{"instruction":"round \(round)"}"#
+            ))
+        }
+
+        await #expect(throws: (any Error).self) {
+            _ = try await provider!.sendUserAudio(silentPCM(milliseconds: 500))
+        }
+        #expect(events.all.last == .turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: false))
+        #expect(frames.all.isEmpty, "no audio streamed for the failed turn")
+    }
+
+    @Test func truncatedReplyEmitsTurnFinishedSpokeFalse() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let provider = makeF2Provider(transport: mock, events: events, frames: frames)
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: makeF2Board(["Alpha task"])
+        )
+        mock.enqueue(sttResponse("Say something."))
+        mock.enqueue(f2ChatResponse(content: "A reply that will be truncated."))
+        mock.enqueue(ttsPCM(milliseconds: 200))
+        // The Floor owner truncated the utterance before the TTS body
+        // arrived: the synthesize returns silently (no speech triplet).
+        try await provider.truncate(utteranceID: UtteranceID("spoken_1"))
+
+        let utteranceID = try await provider.sendUserAudio(silentPCM(milliseconds: 500))
+        #expect(utteranceID == UtteranceID("spoken_1"))
+        #expect(events.all.last == .turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: false))
+        #expect(frames.all.isEmpty)
+        #expect(events.all.filter { if case .agentSpeechStarted = $0 { return true }; return false }.isEmpty)
+    }
+
+    @Test func speakThrowsNothingTurnFinishedButAnnouncementIsSpeakFailed() async throws {
+        // The announcement path (`speak`) emits NO turnFinished — its terminal
+        // event is the coordinator's `speakFailed` (issue #34).
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+        mock.enqueue(HTTPResponse(statusCode: 500, body: Data("tts down".utf8)))
+
+        await #expect(throws: (any Error).self) {
+            try await provider.speak(utteranceID: UtteranceID("utt-ann"), text: "Done.", kind: .final)
+        }
+        #expect(events.all.filter { if case .turnFinished = $0 { return true }; return false }.isEmpty)
+    }
 }

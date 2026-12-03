@@ -474,35 +474,47 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
     /// answered immediately with `{"status": "dispatched"}` (I9) and echoed into
     /// history, then the model is asked again for its spoken acknowledgement,
     /// bounded by `maxToolRounds`.
+    /// Emits `turnFinished(utteranceID, spoke:)` exactly once on every exit —
+    /// success or throw (issue #34) — so a failed or silent turn can never
+    /// leave the Floor stuck in `.thinking`.
     private func runTurn(utteranceID: UtteranceID, kind: UtteranceKind) async throws {
-        var round = 0
-        while true {
-            let reply = try await exchange(
-                messages: conversation,
-                tools: ChatIntentTools.schemas(),
-                toolChoiceNone: false
-            )
-            conversation.append(reply.assistantMessage)
-            if let content = reply.content, !content.isEmpty {
-                emitSpeech(utteranceID: utteranceID, kind: kind, text: content)
+        var spoke = false
+        do {
+            var round = 0
+            while true {
+                let reply = try await exchange(
+                    messages: conversation,
+                    tools: ChatIntentTools.schemas(),
+                    toolChoiceNone: false
+                )
+                conversation.append(reply.assistantMessage)
+                if let content = reply.content, !content.isEmpty {
+                    if emitSpeech(utteranceID: utteranceID, kind: kind, text: content) {
+                        spoke = true
+                    }
+                }
+                guard !reply.toolCalls.isEmpty else { break }
+                for call in reply.toolCalls {
+                    onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
+                    onEvent(.toolResult(name: call.name, status: "dispatched"))
+                    conversation.append(.object([
+                        "role": .string("tool"),
+                        "tool_call_id": .string(call.id),
+                        "content": .string(#"{"status":"dispatched"}"#),
+                    ]))
+                }
+                round += 1
+                guard round <= configuration.maxToolRounds else {
+                    let error = TextForegroundError.toolLoopExceeded(rounds: configuration.maxToolRounds)
+                    onEvent(.error(message: "\(error)"))
+                    throw error
+                }
             }
-            guard !reply.toolCalls.isEmpty else { return }
-            for call in reply.toolCalls {
-                onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
-                onEvent(.toolResult(name: call.name, status: "dispatched"))
-                conversation.append(.object([
-                    "role": .string("tool"),
-                    "tool_call_id": .string(call.id),
-                    "content": .string(#"{"status":"dispatched"}"#),
-                ]))
-            }
-            round += 1
-            guard round <= configuration.maxToolRounds else {
-                let error = TextForegroundError.toolLoopExceeded(rounds: configuration.maxToolRounds)
-                onEvent(.error(message: "\(error)"))
-                throw error
-            }
+        } catch {
+            onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
+            throw error
         }
+        onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
     }
 
     /// One HTTP exchange. Failures emit an `error` event (so the normalized event
@@ -536,14 +548,17 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
 
     /// Emits the agent-speech triplet for one reply, unless the utterance was
     /// truncated in flight (typed mode: one delta carries the whole text).
-    private func emitSpeech(utteranceID: UtteranceID, kind: UtteranceKind, text: String) {
+    /// Returns true when the triplet was emitted (issue #34 `turnFinished`).
+    @discardableResult
+    private func emitSpeech(utteranceID: UtteranceID, kind: UtteranceKind, text: String) -> Bool {
         if let index = truncatedUtterances.firstIndex(of: utteranceID) {
             truncatedUtterances.remove(at: index)
-            return
+            return false
         }
         onEvent(.agentSpeechStarted(utteranceID: utteranceID, kind: kind))
         onEvent(.agentSpeechDelta(utteranceID: utteranceID, text: text))
         onEvent(.agentSpeechEnded(utteranceID: utteranceID))
+        return true
     }
 
     /// Announcement instruction (same wording as the F1 provider so both engines

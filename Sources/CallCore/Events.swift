@@ -56,6 +56,17 @@ public enum ForegroundEvent: Equatable, Sendable, Codable {
     /// A foreground tool result; every tool returns immediately (I9).
     case toolResult(name: String, status: String)
     case error(message: String)
+    /// One user turn ended without the agent saying anything (issue #34:
+    /// terminal event so a failed or silent turn cannot leave the Floor
+    /// stuck in `.thinking`). `spoke` is true when the agent produced any
+    /// speech for this turn (audio that is playing or draining already).
+    /// Emitted exactly once per `sendUserAudio` / `submitTypedUtterance`,
+    /// on success and on throw.
+    case turnFinished(utteranceID: UtteranceID, spoke: Bool)
+    /// The announcement `speak` call threw (issue #34): the coordinator
+    /// synthesizes this when `speak` fails, so the scheduler can clear the
+    /// grant, re-queue durable items, and reopen the Floor.
+    case speakFailed(utteranceID: UtteranceID)
 }
 
 // MARK: - Worker (daemon) events
@@ -98,6 +109,11 @@ public enum TimerEvent: Equatable, Sendable, Codable {
     case openFloorElapsed
     /// The 60-minute segment rollover is due (A2).
     case rolloverDue(segmentID: SegmentID)
+    /// The Floor was stuck without audio (issue #34): `.thinking` or a
+    /// silent `.agent` for ~20 s. Backstop for lost terminal events; the
+    /// payload is the utterance id the watchdog was armed for (`nil` when
+    /// it was armed before the turn id was known).
+    case floorStuckElapsed(utteranceID: UtteranceID?)
 }
 
 // MARK: - UI events
@@ -144,6 +160,11 @@ public enum TimerKind: String, Equatable, Sendable, Codable, CaseIterable {
     case quietWindow
     case openFloor
     case rollover
+    /// Backstop watchdog for a Floor stuck without audio (issue #34): armed
+    /// when the Floor becomes `.thinking` or a granted announcement enters
+    /// its silent digest/TTS phase; cancelled the moment agent audio starts
+    /// (a long reply is legal, not stuck).
+    case floorStuck
 }
 
 /// A timer request: one-shot (`fireAt`) or recurring (`everyMilliseconds`).

@@ -119,6 +119,9 @@ public struct SpeechQueueScheduler: Equatable, Sendable, Codable {
     public private(set) var consecutiveLivenessBeats = 0
     /// When real content (milestone, final, error) last arrived.
     public private(set) var lastContentAt: Timestamp?
+    /// Speak attempts per announcement id (issue #34); reset when an id
+    /// exhausts its budget (the announcement stays `.notSpoken`).
+    public private(set) var speakAttempts: [UtteranceID: Int] = [:]
 
     public init() {}
 
@@ -342,6 +345,55 @@ public struct SpeechQueueScheduler: Equatable, Sendable, Codable {
         announcement.delivery = .notSpoken
         queue.announcements.remove(at: index)
         return .notSpoken(utteranceID: utteranceID)
+    }
+
+    // MARK: Speak failure (issue #34)
+
+    /// Outcome of a failed announcement `speak` (issue #34).
+    public enum SpeakFailedOutcome: Equatable, Sendable, Codable {
+        /// Durable announcement re-queued as pending for another attempt.
+        case requeued(utteranceID: UtteranceID, attempts: Int)
+        /// Durable announcement exhausted its speak attempts: kept in the
+        /// queue as `.notSpoken` (I5: visible audit record, never silently
+        /// dropped), no longer eligible for grants.
+        case notSpoken(utteranceID: UtteranceID, attempts: Int)
+        /// The utterance was not in the queue (already delivered, expired,
+        /// or interrupted) — nothing to recover.
+        case notInQueue
+    }
+
+    /// Max attempts per durable announcement before `notSpoken` (issue #34:
+    /// 1 initial + 2 retries).
+    public static let maxSpeakAttempts = 3
+
+    /// A granted announcement's `speak` call failed (issue #34): clears the
+    /// in-flight grant. A durable announcement goes back to `.pending`
+    /// (full text, not the interrupted-reminder path) until
+    /// `maxSpeakAttempts` total attempts, then stays as a `.notSpoken`
+    /// audit record in the queue (I5); a non-durable one becomes
+    /// `.notSpoken` at once. A later announcement can still be granted
+    /// (`inFlight` is always cleared here).
+    @discardableResult
+    public mutating func speakFailed(
+        utteranceID: UtteranceID,
+        queue: inout SpeechQueue
+    ) -> SpeakFailedOutcome {
+        if inFlight == utteranceID { inFlight = nil }
+        guard let index = queue.announcements.firstIndex(where: { $0.id == utteranceID }) else {
+            return .notInQueue
+        }
+        var announcement = queue.announcements[index]
+        let attempts = speakAttempts[utteranceID, default: 0] + 1
+        speakAttempts[utteranceID] = attempts
+        defer { if attempts >= Self.maxSpeakAttempts { speakAttempts[utteranceID] = nil } }
+        if announcement.isDurable, attempts < Self.maxSpeakAttempts {
+            announcement.delivery = .pending
+            queue.announcements[index] = announcement
+            return .requeued(utteranceID: utteranceID, attempts: attempts)
+        }
+        announcement.delivery = .notSpoken
+        queue.announcements[index] = announcement
+        return .notSpoken(utteranceID: utteranceID, attempts: attempts)
     }
 
     // MARK: TTL
