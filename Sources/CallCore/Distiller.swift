@@ -210,7 +210,10 @@ public struct WorkerDistiller: Equatable, Sendable, Codable {
             return .unsolicited(trigger: trigger, text: finalText)
 
         case .trackedChild(let childID):
-            guard Self.isTracked(childID: childID, session: session) else {
+            // A child this distiller saw complete is tracked by definition: the reducer
+            // retires it from `SessionCore.trackedChildren` on childCompleted, but its
+            // completion wake is exactly the milestone/final A4 wants spoken (A4).
+            guard Self.isTracked(childID: childID, session: session) || completedChildren.contains(childID) else {
                 return .unsolicited(trigger: "child:" + childID.rawValue, text: finalText)
             }
             guard !text.isEmpty else { return .nothing }
