@@ -1,8 +1,11 @@
 import CallCore
 
-/// Placeholder for the real-time audio pipeline (requirements A6): single
-/// `AVAudioEngine`, lock-free SPSC ring buffer, atomic epoch playback, and
-/// two-stage barge-in. All of that lands with issue #3; this module is the
+/// Real-time audio pipeline primitives (requirements A6). Landed with the
+/// S3 spike (issue #4): `EpochPlayer` (lock-free SPSC ring buffer with atomic
+/// epoch playback), `PCMConverter` (24 kHz mono Int16 capture format), and
+/// `ManualRenderHarness` (hardware-free offline rendering). The production
+/// engine — single `AVAudioEngine`, VoiceProcessingIO, route-change rebuild,
+/// two-stage barge-in — lands with M4 (issue for AudioIO). This module is the
 /// only one that will ever be allowed to import AVFoundation.
 public enum AudioIO {
     /// Flips to true once the pipeline from requirements A6 is implemented.
