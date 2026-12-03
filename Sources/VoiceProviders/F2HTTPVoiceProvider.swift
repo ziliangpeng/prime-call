@@ -430,7 +430,16 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         try requireSession()
         spokenUtteranceCount += 1
         let utteranceID = UtteranceID("spoken_\(spokenUtteranceCount)")
-        let transcript = try await transcribe(pcm24k: pcm24k)
+        let transcript: String
+        do {
+            transcript = try await transcribe(pcm24k: pcm24k)
+        } catch {
+            // STT failure (or empty transcript — every noise-triggered
+            // utterance on some models) ends the turn without speech at once
+            // (issue #34); runTurn emits its own turnFinished.
+            onEvent(.turnFinished(utteranceID: utteranceID, spoke: false))
+            throw error
+        }
         onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: transcript))
         conversation.append(.object([
             "role": .string("user"),
@@ -495,31 +504,45 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// history, then the model is asked again for its spoken acknowledgement,
     /// bounded by `maxToolRounds`. The acknowledgement is synthesized to speech,
     /// never appended to the conversation as audio.
+    ///
+    /// Emits `turnFinished(utteranceID, spoke:)` exactly once on every exit —
+    /// success or throw (issue #34) — so a failed or silent turn can never
+    /// leave the Floor stuck in `.thinking`. `spoke` is true when the agent
+    /// produced any speech for this turn.
     private func runTurn(utteranceID: UtteranceID, kind: UtteranceKind) async throws {
-        var round = 0
-        while true {
-            let reply = try await chatExchange(messages: conversation, tools: ChatIntentTools.schemas())
-            conversation.append(reply.assistantMessage)
-            if let content = reply.content, !content.isEmpty {
-                try await synthesize(utteranceID: utteranceID, kind: kind, text: content)
+        var spoke = false
+        do {
+            var round = 0
+            while true {
+                let reply = try await chatExchange(messages: conversation, tools: ChatIntentTools.schemas())
+                conversation.append(reply.assistantMessage)
+                if let content = reply.content, !content.isEmpty {
+                    if try await synthesize(utteranceID: utteranceID, kind: kind, text: content) {
+                        spoke = true
+                    }
+                }
+                guard !reply.toolCalls.isEmpty else { break }
+                for call in reply.toolCalls {
+                    onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
+                    onEvent(.toolResult(name: call.name, status: "dispatched"))
+                    conversation.append(.object([
+                        "role": .string("tool"),
+                        "tool_call_id": .string(call.id),
+                        "content": .string(#"{"status":"dispatched"}"#),
+                    ]))
+                }
+                round += 1
+                guard round <= configuration.maxToolRounds else {
+                    let error = F2HTTPVoiceError.toolLoopExceeded(rounds: configuration.maxToolRounds)
+                    onEvent(.error(message: "\(error)"))
+                    throw error
+                }
             }
-            guard !reply.toolCalls.isEmpty else { return }
-            for call in reply.toolCalls {
-                onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
-                onEvent(.toolResult(name: call.name, status: "dispatched"))
-                conversation.append(.object([
-                    "role": .string("tool"),
-                    "tool_call_id": .string(call.id),
-                    "content": .string(#"{"status":"dispatched"}"#),
-                ]))
-            }
-            round += 1
-            guard round <= configuration.maxToolRounds else {
-                let error = F2HTTPVoiceError.toolLoopExceeded(rounds: configuration.maxToolRounds)
-                onEvent(.error(message: "\(error)"))
-                throw error
-            }
+        } catch {
+            onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
+            throw error
         }
+        onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
     }
 
     /// One Chat Completions exchange (shared shape with T1). Failures emit an
@@ -562,11 +585,13 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// One TTS exchange: POST `/audio/speech` with the exact text (no LLM, no
     /// tools — I7) and stream the returned PCM16 body as frames. A truncation
     /// that landed before or during the stream suppresses everything not yet
-    /// emitted and stops the stream at the next frame boundary.
-    private func synthesize(utteranceID: UtteranceID, kind: UtteranceKind, text: String) async throws {
+    /// emitted and stops the stream at the next frame boundary. Returns true
+    /// when the agent-speech triplet was emitted (issue #34 `turnFinished`).
+    @discardableResult
+    private func synthesize(utteranceID: UtteranceID, kind: UtteranceKind, text: String) async throws -> Bool {
         if let index = truncatedUtterances.firstIndex(of: utteranceID) {
             truncatedUtterances.remove(at: index)
-            return
+            return false
         }
         let request = F2TextToSpeech.request(
             endpoint: configuration.tts,
@@ -592,7 +617,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         // The truncation may have landed while the request was in flight.
         if let index = truncatedUtterances.firstIndex(of: utteranceID) {
             truncatedUtterances.remove(at: index)
-            return
+            return false
         }
         onEvent(.agentSpeechStarted(utteranceID: utteranceID, kind: kind))
         onEvent(.agentSpeechDelta(utteranceID: utteranceID, text: text))
@@ -612,5 +637,6 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             offset = end
         }
         onEvent(.agentSpeechEnded(utteranceID: utteranceID))
+        return true
     }
 }

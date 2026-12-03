@@ -305,6 +305,11 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
     private var digestBuffers: [String: String] = [:]
     private var spokenUtteranceCount = 0
     private var typedUtteranceCount = 0
+    /// Utterances whose attributed response actually started streaming
+    /// (issue #34: the `spoke` flag of `turnFinished`). Bounded like the
+    /// providers' other per-utterance memories.
+    private var spokenUtteranceIDs: [UtteranceID] = []
+    private static let spokenUtteranceLimit = 64
 
     // MARK: Event observation
 
@@ -542,30 +547,43 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         let utteranceID = UtteranceID("spoken_\(spokenUtteranceCount)")
         onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: ""))
 
-        try await send(.object([
-            "type": .string("input_audio_buffer.append"),
-            "audio": .string(pcm24k.base64EncodedString()),
-        ]))
-
-        // Commit, then wait for the committed ack before creating the response.
-        let commitWaiterID = registerWaiter { $0.kind == .inputAudioBufferCommitted || $0.kind == .error }
         do {
-            try await send(.object(["type": .string("input_audio_buffer.commit")]))
+            try await send(.object([
+                "type": .string("input_audio_buffer.append"),
+                "audio": .string(pcm24k.base64EncodedString()),
+            ]))
+
+            // Commit, then wait for the committed ack before creating the response.
+            let commitWaiterID = registerWaiter { $0.kind == .inputAudioBufferCommitted || $0.kind == .error }
+            do {
+                try await send(.object(["type": .string("input_audio_buffer.commit")]))
+            } catch {
+                removeWaiter(commitWaiterID)
+                throw error
+            }
+            guard let committed = await awaitWaiter(commitWaiterID, timeout: configuration.ackTimeout) else {
+                throw OpenAIRealtimeProviderError.responseTimedOut(utterance: "input_audio_buffer.commit")
+            }
+            if committed.kind == .error {
+                throw OpenAIRealtimeProviderError.sessionUpdateRejected(
+                    committed.errorMessage ?? committed.errorCode ?? "input_audio_buffer.commit rejected"
+                )
+            }
+
+            try await createResponse(utteranceID: utteranceID, kind: .smallTalk, response: .object([:]))
+            try await awaitDone(utteranceID: utteranceID)
         } catch {
-            removeWaiter(commitWaiterID)
+            // Exactly one terminal event per turn, success or throw (issue #34).
+            onEvent(.turnFinished(
+                utteranceID: utteranceID,
+                spoke: spokenUtteranceIDs.contains(utteranceID)
+            ))
             throw error
         }
-        guard let committed = await awaitWaiter(commitWaiterID, timeout: configuration.ackTimeout) else {
-            throw OpenAIRealtimeProviderError.responseTimedOut(utterance: "input_audio_buffer.commit")
-        }
-        if committed.kind == .error {
-            throw OpenAIRealtimeProviderError.sessionUpdateRejected(
-                committed.errorMessage ?? committed.errorCode ?? "input_audio_buffer.commit rejected"
-            )
-        }
-
-        try await createResponse(utteranceID: utteranceID, kind: .smallTalk, response: .object([:]))
-        try await awaitDone(utteranceID: utteranceID)
+        onEvent(.turnFinished(
+            utteranceID: utteranceID,
+            spoke: spokenUtteranceIDs.contains(utteranceID)
+        ))
         return utteranceID
     }
 
@@ -578,7 +596,23 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         typedUtteranceCount += 1
         let utteranceID = UtteranceID("typed_\(typedUtteranceCount)")
         onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: text))
-        try await sendUserSpeech(utteranceID: utteranceID, transcript: text)
+        do {
+            try await sendUserSpeech(utteranceID: utteranceID, transcript: text)
+            // The typed turn is complete only when the attributed response
+            // finished; its terminal event follows the same contract as the
+            // spoken path (issue #34).
+            try await awaitDone(utteranceID: utteranceID)
+        } catch {
+            onEvent(.turnFinished(
+                utteranceID: utteranceID,
+                spoke: spokenUtteranceIDs.contains(utteranceID)
+            ))
+            throw error
+        }
+        onEvent(.turnFinished(
+            utteranceID: utteranceID,
+            spoke: spokenUtteranceIDs.contains(utteranceID)
+        ))
         return utteranceID
     }
 
@@ -828,6 +862,7 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         itemIDByUtterance = [:]
         digestBuffers = [:]
         answeredCallKeys = []
+        spokenUtteranceIDs = []
     }
 
     // MARK: Event handling
@@ -857,6 +892,12 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
             if let pending = pendingUtterance {
                 utteranceByResponseID[responseID] = (pending.utteranceID, pending.kind)
                 pendingUtterance = nil
+                if !spokenUtteranceIDs.contains(pending.utteranceID) {
+                    spokenUtteranceIDs.append(pending.utteranceID)
+                    if spokenUtteranceIDs.count > Self.spokenUtteranceLimit {
+                        spokenUtteranceIDs.removeFirst(spokenUtteranceIDs.count - Self.spokenUtteranceLimit)
+                    }
+                }
                 onEvent(.agentSpeechStarted(utteranceID: pending.utteranceID, kind: pending.kind))
             } else {
                 // Unattributed: an out-of-band digest response.

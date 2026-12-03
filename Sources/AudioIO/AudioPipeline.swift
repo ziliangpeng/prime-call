@@ -280,6 +280,12 @@ public final class AudioPipeline: AudioEngineProtocol, @unchecked Sendable {
         state.withLock { $0.activeUtterance == utteranceID }
     }
 
+    /// The utterance currently owning the playback epoch, if any (segment
+    /// teardown, issue #34).
+    public var activePlaybackUtterance: UtteranceID? {
+        state.withLock { $0.activeUtterance }
+    }
+
     /// Producer end-of-stream for `utteranceID`. The pipeline reports
     /// `.playbackDrained(utteranceID:)` only after the last queued sample has
     /// actually been rendered (I4).

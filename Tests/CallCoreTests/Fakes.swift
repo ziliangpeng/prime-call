@@ -52,6 +52,14 @@ struct VirtualTimerQueue: Equatable {
         pending.contains { $0.request.kind == kind }
     }
 
+    /// The earliest fire time at or before `now` among armed one-shot timers,
+    /// or `nil` when none is due. Lets a driver honor virtual-time order: a
+    /// reactive event scheduled earlier than the earliest due timer is
+    /// delivered first (its step may cancel or re-arm the timer).
+    func earliestDue(at now: Timestamp) -> Timestamp? {
+        pending.compactMap { $0.request.fireAt }.filter { $0 <= now }.min()
+    }
+
     /// All timers due at or before `now`, in `(fireAt, scheduling order)` order.
     mutating func dueTimers(at now: Timestamp) -> [TimestampedEvent] {
         var ready: [Pending] = []
@@ -89,6 +97,7 @@ struct VirtualTimerQueue: Equatable {
         case .quietWindow: .quietWindowElapsed
         case .openFloor: .openFloorElapsed
         case .rollover: .rolloverDue(segmentID: request.segmentID ?? SegmentID("unknown"))
+        case .floorStuck: .floorStuckElapsed(utteranceID: request.utteranceID)
         }
     }
 }

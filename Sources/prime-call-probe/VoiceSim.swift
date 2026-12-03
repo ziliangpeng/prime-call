@@ -313,6 +313,7 @@ private struct ScriptedTimerQueue {
         case .quietWindow: .quietWindowElapsed
         case .openFloor: .openFloorElapsed
         case .rollover: .rolloverDue(segmentID: request.segmentID ?? SegmentID("unknown"))
+        case .floorStuck: .floorStuckElapsed(utteranceID: request.utteranceID)
         }
     }
 }
@@ -879,6 +880,7 @@ private final class LiveVoiceSim: @unchecked Sendable {
         case .quietWindow: .quietWindowElapsed
         case .openFloor: .openFloorElapsed
         case .rollover: .rolloverDue(segmentID: request.segmentID ?? SegmentID("unknown"))
+        case .floorStuck: .floorStuckElapsed(utteranceID: request.utteranceID)
         }
     }
 
@@ -892,6 +894,8 @@ private final class LiveVoiceSim: @unchecked Sendable {
         case .agentSpeechStarted(_, let kind): return "speech started [\(kind.rawValue)]"
         case .agentSpeechDelta(_, let text): return "speaking: \"\(String(text.prefix(160)))\""
         case .agentSpeechEnded: return "speech ended"
+        case .turnFinished(_, let spoke): return "turn finished (spoke: \(spoke))"
+        case .speakFailed(let utteranceID): return "speak failed \(utteranceID.rawValue)"
         case .toolCall(let name, let argumentsJSON): return "toolCall \(name) \(String(argumentsJSON.prefix(200)))"
         case .toolResult(let name, let status): return "toolResult \(name) -> \(status)"
         case .error(let message): return "error: \(message)"
@@ -923,6 +927,7 @@ private final class LiveVoiceSim: @unchecked Sendable {
         case .quietWindowElapsed: return "quietWindowElapsed"
         case .openFloorElapsed: return "openFloorElapsed"
         case .rolloverDue(let segmentID): return "rolloverDue \(segmentID.rawValue)"
+        case .floorStuckElapsed(let utteranceID): return "floorStuckElapsed \(utteranceID?.rawValue ?? "-")"
         }
     }
 

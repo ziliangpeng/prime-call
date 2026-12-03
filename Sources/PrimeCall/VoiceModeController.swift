@@ -701,6 +701,9 @@ public final class VoiceModeController {
                     )
                 }
                 try? await foreground?.truncate(utteranceID: utteranceID)
+                // The wiring drops the id's FIFO and ignores its late frames
+                // until it is freshly granted again (issue #34, I3).
+                await audio?.dropPlayback(utteranceID: utteranceID)
                 if activeAgentUtteranceID == utteranceID {
                     activeAgentUtteranceID = nil
                 }
@@ -717,15 +720,24 @@ public final class VoiceModeController {
                         audio.micBuffer.setCaptureGate(inputMode == .handsFree)
                         try await audio.startCapture()
                     } catch {
+                        // A dead microphone (denied permission, busy device)
+                        // exits to Text Mode with a visible error instead of
+                        // leaving a silent, stuck Voice segment (issue #34).
                         lastError = "Microphone unavailable: \(Self.describe(error))"
+                        deferredEvents.append(.foreground(.error(
+                            message: "Microphone unavailable: \(Self.describe(error))"
+                        )))
+                        deferredEvents.append(.ui(.textModeRequested))
                     }
                 }
 
             case .stopCapture:
                 // Leaving Voice Mode (or a failed entry) stops capture at once,
                 // so the system mic indicator turns off immediately (I11); no
-                // mic audio is retained past the segment.
+                // mic audio is retained past the segment, and no playback FIFO
+                // outlives it (issue #34).
                 await audio?.stopCapture()
+                await audio?.resetPlayback()
                 audio?.micBuffer.setCaptureGate(false)
                 audio?.micBuffer.reset()
 
@@ -801,7 +813,12 @@ public final class VoiceModeController {
         do {
             try await foreground.speak(utteranceID: utteranceID, text: spokenText, kind: kind)
         } catch {
+            // A failed announcement speak must not strand the grant or mute
+            // every later announcement (issue #34): the reducer clears
+            // `inFlight`, re-queues the durable item (bounded retries), and
+            // reopens the Floor.
             lastError = Self.describe(error)
+            deferredEvents.append(.foreground(.speakFailed(utteranceID: utteranceID)))
         }
     }
 
@@ -850,6 +867,7 @@ public final class VoiceModeController {
         case .quietWindow: .quietWindowElapsed
         case .openFloor: .openFloorElapsed
         case .rollover: .rolloverDue(segmentID: request.segmentID ?? SegmentID("unknown"))
+        case .floorStuck: .floorStuckElapsed(utteranceID: request.utteranceID)
         }
     }
 

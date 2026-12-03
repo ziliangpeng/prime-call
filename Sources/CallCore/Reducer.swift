@@ -11,6 +11,14 @@ public struct CallReducer: Equatable, Sendable, Codable {
     /// provider session cap referenced by A2's "60-minute rollover", so the
     /// seamless rollover always wins the race against a hard provider cutoff.
     public static let rolloverIntervalMilliseconds: Int64 = 55 * 60 * 1_000
+    /// Floor-stuck watchdog (issue #34): how long the Floor may sit in
+    /// `.thinking` or a silent `.agent` without audio before the backstop
+    /// recovers it. Also the fuzz invariant bound: the Floor never stays
+    /// non-open for more than this many virtual milliseconds without audio.
+    public static let floorStuckMilliseconds: Int64 = 20_000
+    /// Cap on remembered truncated utterance ids (issue #34), mirroring the
+    /// providers' truncation memory bound.
+    private static let truncatedUtteranceLimit = 64
 
     public var sessionID: SessionID
     public var distiller: WorkerDistiller
@@ -28,6 +36,21 @@ public struct CallReducer: Equatable, Sendable, Codable {
     public var lastPlayedUtteranceID: UtteranceID?
     public var seenTranscriptSeqs: Set<Int64>
     public var pendingAbortFromVoice: Bool
+    /// The user turn whose foreground exchange is in flight (issue #34):
+    /// `userSpeechFinal` arms it, `turnFinished` for the same id clears it.
+    /// A late `turnFinished` from an older turn must never act.
+    public var activeTurnUtteranceID: UtteranceID?
+    /// The utterance whose agent audio has actually started (issue #34):
+    /// set only by an ACCEPTED `agentSpeechStarted`, cleared on drain or
+    /// interrupt. Distinguishes a silent `.agent` (watchdog-armed) from a
+    /// legally long playing one.
+    public var audioStartedUtteranceID: UtteranceID?
+    /// Utterances rejected or interrupted by the Floor owner (issue #34):
+    /// `agentSpeechStarted` for them is rejected in EVERY Floor state — a
+    /// stale reply must never play over the user. Cleared for an id the
+    /// moment it is freshly granted again (a reminder re-offer or a
+    /// re-queued announcement is a new, intentional attempt).
+    public var truncatedUtteranceIDs: [UtteranceID]
 
     public init(sessionID: SessionID) {
         self.sessionID = sessionID
@@ -46,6 +69,9 @@ public struct CallReducer: Equatable, Sendable, Codable {
         self.lastPlayedUtteranceID = nil
         self.seenTranscriptSeqs = []
         self.pendingAbortFromVoice = false
+        self.activeTurnUtteranceID = nil
+        self.audioStartedUtteranceID = nil
+        self.truncatedUtteranceIDs = []
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -54,6 +80,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
         case pendingComposerDraft, pendingStartReason, pendingSegmentID
         case hasHadVoiceSegment, activePlaybackUtteranceID, lastPlayedUtteranceID
         case seenTranscriptSeqs, pendingAbortFromVoice
+        case activeTurnUtteranceID, audioStartedUtteranceID, truncatedUtteranceIDs
         case unprocessedUtteranceID, unprocessedTranscript
     }
 
@@ -74,6 +101,9 @@ public struct CallReducer: Equatable, Sendable, Codable {
         lastPlayedUtteranceID = try c.decodeIfPresent(UtteranceID.self, forKey: .lastPlayedUtteranceID)
         seenTranscriptSeqs = try c.decode(Set<Int64>.self, forKey: .seenTranscriptSeqs)
         pendingAbortFromVoice = try c.decode(Bool.self, forKey: .pendingAbortFromVoice)
+        activeTurnUtteranceID = try c.decodeIfPresent(UtteranceID.self, forKey: .activeTurnUtteranceID)
+        audioStartedUtteranceID = try c.decodeIfPresent(UtteranceID.self, forKey: .audioStartedUtteranceID)
+        truncatedUtteranceIDs = try c.decodeIfPresent([UtteranceID].self, forKey: .truncatedUtteranceIDs) ?? []
         if let uid = try c.decodeIfPresent(UtteranceID.self, forKey: .unprocessedUtteranceID),
            let txt = try c.decodeIfPresent(String.self, forKey: .unprocessedTranscript) {
             unprocessedUserUtterance = (uid, txt)
@@ -99,6 +129,9 @@ public struct CallReducer: Equatable, Sendable, Codable {
         try c.encodeIfPresent(lastPlayedUtteranceID, forKey: .lastPlayedUtteranceID)
         try c.encode(seenTranscriptSeqs, forKey: .seenTranscriptSeqs)
         try c.encode(pendingAbortFromVoice, forKey: .pendingAbortFromVoice)
+        try c.encodeIfPresent(activeTurnUtteranceID, forKey: .activeTurnUtteranceID)
+        try c.encodeIfPresent(audioStartedUtteranceID, forKey: .audioStartedUtteranceID)
+        try c.encode(truncatedUtteranceIDs, forKey: .truncatedUtteranceIDs)
         try c.encodeIfPresent(unprocessedUserUtterance?.utteranceID, forKey: .unprocessedUtteranceID)
         try c.encodeIfPresent(unprocessedUserUtterance?.transcript, forKey: .unprocessedTranscript)
     }
@@ -120,7 +153,10 @@ public struct CallReducer: Equatable, Sendable, Codable {
         lhs.activePlaybackUtteranceID == rhs.activePlaybackUtteranceID &&
         lhs.lastPlayedUtteranceID == rhs.lastPlayedUtteranceID &&
         lhs.seenTranscriptSeqs == rhs.seenTranscriptSeqs &&
-        lhs.pendingAbortFromVoice == rhs.pendingAbortFromVoice
+        lhs.pendingAbortFromVoice == rhs.pendingAbortFromVoice &&
+        lhs.activeTurnUtteranceID == rhs.activeTurnUtteranceID &&
+        lhs.audioStartedUtteranceID == rhs.audioStartedUtteranceID &&
+        lhs.truncatedUtteranceIDs == rhs.truncatedUtteranceIDs
     }
 
     /// Pure functional wrapper over `reduce(state:event:)`.
@@ -320,6 +356,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
         effects.append(.cancelTimer(.quietWindow))
         effects.append(.cancelTimer(.livenessBeat))
         effects.append(.cancelTimer(.rollover))
+        effects.append(.cancelTimer(.floorStuck))
 
         effects.append(.stopCapture)
         effects.append(.foregroundStop)
@@ -334,6 +371,9 @@ public struct CallReducer: Equatable, Sendable, Codable {
         state.session.mode = .text
         pendingSegmentID = nil
         pendingStartReason = nil
+        activeTurnUtteranceID = nil
+        audioStartedUtteranceID = nil
+        truncatedUtteranceIDs.removeAll()
     }
 
     /// Seamless in-call segment restart (A2 unified start path): closes the current
@@ -357,10 +397,14 @@ public struct CallReducer: Equatable, Sendable, Codable {
             effects.append(.flushPlayback(utteranceID: utteranceID))
         }
         activePlaybackUtteranceID = nil
+        activeTurnUtteranceID = nil
+        audioStartedUtteranceID = nil
+        truncatedUtteranceIDs.removeAll()
         effects.append(.cancelTimer(.openFloor))
         effects.append(.cancelTimer(.quietWindow))
         effects.append(.cancelTimer(.livenessBeat))
         effects.append(.cancelTimer(.rollover))
+        effects.append(.cancelTimer(.floorStuck))
         effects.append(.foregroundStop)
         effects.append(.sidecarAppend(.segmentEnd(.init(
             segmentID: segmentID,
@@ -394,6 +438,10 @@ public struct CallReducer: Equatable, Sendable, Codable {
             scheduler.floorChanged(to: .open, at: now)
             pendingSegmentID = nil
             pendingStartReason = nil
+            // Per-segment utterance tracking starts clean (issue #34).
+            activeTurnUtteranceID = nil
+            audioStartedUtteranceID = nil
+            truncatedUtteranceIDs.removeAll()
 
             effects.append(.sidecarAppend(.segmentStart(.init(
                 segmentID: segID,
@@ -437,17 +485,61 @@ public struct CallReducer: Equatable, Sendable, Codable {
         case .userSpeechFinal(let uttID, let transcript):
             guard case .voice = state.session.mode else { return }
             unprocessedUserUtterance = (uttID, transcript)
+            activeTurnUtteranceID = uttID
             setFloor(.thinking, state: &state, now: now)
+            armFloorStuck(utteranceID: uttID, now: now, effects: &effects)
 
         case .agentSpeechStarted(let uttID, let kind):
             guard case .voice(let segID) = state.session.mode else { return }
+            // A stale reply must never take the Floor or open an epoch
+            // (issue #34, I1/I3): accept only while the Floor is idle for it
+            // (`.thinking` / `.open`) or already the agent's for the SAME id
+            // (a second sentence of the same reply). Anything else — the
+            // user holds the Floor, another utterance plays, the id was
+            // truncated or rejected — is truncated and ignored.
+            if !Self.agentSpeechMayStart(
+                floor: state.voice?.floor,
+                utteranceID: uttID,
+                truncatedUtteranceIDs: truncatedUtteranceIDs
+            ) {
+                effects.append(.truncate(utteranceID: uttID))
+                effects.append(.flushPlayback(utteranceID: uttID))
+                rememberTruncated(uttID)
+                return
+            }
             // If user had an unprocessed utterance and foreground answered directly without a tool call, link it (I15).
             if kind == .smallTalk || kind == .orientation {
                 linkUnprocessed(disposition: .foregroundAnswered, segmentID: segID, state: &state, now: now, effects: &effects)
             }
+            audioStartedUtteranceID = uttID
             activePlaybackUtteranceID = uttID
             setFloor(.agent(utteranceID: uttID, kind: kind), state: &state, now: now)
             effects.append(.setPlaybackEpoch(utteranceID: uttID))
+            // Agent audio started: a long reply is legal, not stuck.
+            effects.append(.cancelTimer(.floorStuck))
+
+        case .turnFinished(let uttID, _):
+            guard case .voice = state.session.mode else { return }
+            // Matched by utterance id (issue #34): a late turnFinished from
+            // an older turn must not reopen the Floor for a newer one.
+            guard activeTurnUtteranceID == uttID else { return }
+            activeTurnUtteranceID = nil
+            effects.append(.cancelTimer(.floorStuck))
+            // A turn that ended without any agent speech leaves `.thinking`
+            // at once (STT error, empty STT, chat error, tool-loop error, a
+            // truncated reply) — the Floor never waits for the watchdog.
+            // With speech the Floor is already `.agent`/`.draining` and
+            // playbackDrained owns the exit; a `.thinking` Floor at this
+            // point means the speech events were lost or rejected, so it
+            // reopens too.
+            if state.voice?.floor == .thinking {
+                setFloor(.open, state: &state, now: now)
+                scheduleOpenFloorIfNeeded(state: state, now: now, effects: &effects)
+            }
+
+        case .speakFailed(let uttID):
+            guard case .voice = state.session.mode else { return }
+            recoverFailedAnnouncement(utteranceID: uttID, state: &state, now: now, effects: &effects)
 
         case .agentSpeechDelta:
             break
@@ -687,6 +779,10 @@ public struct CallReducer: Equatable, Sendable, Codable {
                     state.voice?.speechQueue = q
                 }
                 activePlaybackUtteranceID = nil
+                audioStartedUtteranceID = nil
+                // The interrupted reply is dead: a stale agentSpeechStarted
+                // for it is rejected even once the Floor reopens (issue #34).
+                rememberTruncated(uttID)
             } else if case .draining = state.voice?.floor, let uttID = activePlaybackUtteranceID {
                 effects.append(.flushPlayback(utteranceID: uttID))
                 effects.append(.truncate(utteranceID: uttID))
@@ -695,13 +791,20 @@ public struct CallReducer: Equatable, Sendable, Codable {
                     state.voice?.speechQueue = q
                 }
                 activePlaybackUtteranceID = nil
+                audioStartedUtteranceID = nil
+                rememberTruncated(uttID)
             }
             setFloor(.user, state: &state, now: now)
             effects.append(.cancelTimer(.openFloor))
+            effects.append(.cancelTimer(.floorStuck))
 
         case .speechEnded:
             if state.voice?.floor == .user {
                 setFloor(.thinking, state: &state, now: now)
+                // Hands-free: the provider turn for this speech is about to
+                // start; arm the backstop for the pre-transcript window too
+                // (issue #34).
+                armFloorStuck(utteranceID: nil, now: now, effects: &effects)
             }
 
         case .playbackDrained(let uttID):
@@ -721,6 +824,9 @@ public struct CallReducer: Equatable, Sendable, Codable {
             }
             if activePlaybackUtteranceID == uttID {
                 activePlaybackUtteranceID = nil
+            }
+            if audioStartedUtteranceID == uttID {
+                audioStartedUtteranceID = nil
             }
             lastPlayedUtteranceID = uttID
             if state.voice?.floor == .draining || state.voice?.floor == .agent(utteranceID: uttID, kind: .milestone) || state.voice?.floor == .agent(utteranceID: uttID, kind: .final) || state.voice?.floor == .agent(utteranceID: uttID, kind: .error) || state.voice?.floor == .agent(utteranceID: uttID, kind: .liveness) || state.voice?.floor == .agent(utteranceID: uttID, kind: .orientation) || state.voice?.floor == .agent(utteranceID: uttID, kind: .smallTalk) {
@@ -932,6 +1038,36 @@ public struct CallReducer: Equatable, Sendable, Codable {
                 now: now,
                 effects: &effects
             )
+
+        case .floorStuckElapsed(let uttID):
+            // Backstop (issue #34): the Floor sat in `.thinking` or a silent
+            // `.agent` past the watchdog window. A stale fire (audio since
+            // started, the Floor moved on, or a newer turn took over) is a
+            // no-op; a real one truncates the stuck utterance, recovers the
+            // announcement grant if any, and reopens the Floor.
+            let stuck: Bool
+            switch state.voice?.floor {
+            case .thinking:
+                stuck = uttID == nil || activeTurnUtteranceID == uttID
+            case .agent(let floorID, _):
+                // Silent agent phase only: once audio started, a long reply
+                // is legal and the timer should have been cancelled.
+                stuck = uttID == floorID && audioStartedUtteranceID != floorID
+            default:
+                stuck = false
+            }
+            guard stuck else { return }
+            // The stuck turn is dead from here on, whether or not its id is
+            // known (a nil payload was armed before the turn id existed).
+            activeTurnUtteranceID = nil
+            if let uttID {
+                effects.append(.truncate(utteranceID: uttID))
+                effects.append(.flushPlayback(utteranceID: uttID))
+                rememberTruncated(uttID)
+                recoverFailedAnnouncement(utteranceID: uttID, state: &state, now: now, effects: &effects)
+            }
+            setFloor(.open, state: &state, now: now)
+            scheduleOpenFloorIfNeeded(state: state, now: now, effects: &effects)
         }
     }
 
@@ -940,6 +1076,74 @@ public struct CallReducer: Equatable, Sendable, Codable {
     private mutating func setFloor(_ floor: Floor, state: inout CallState, now: Timestamp) {
         state.voice?.floor = floor
         scheduler.floorChanged(to: floor, at: now)
+    }
+
+    /// Arms (or re-arms) the floor-stuck watchdog (issue #34). Always
+    /// cancel-then-schedule so at most one is pending per segment.
+    private mutating func armFloorStuck(utteranceID: UtteranceID?, now: Timestamp, effects: inout [CallEffect]) {
+        effects.append(.cancelTimer(.floorStuck))
+        effects.append(.scheduleTimer(TimerRequest(
+            kind: .floorStuck,
+            fireAt: now.adding(Self.floorStuckMilliseconds),
+            utteranceID: utteranceID
+        )))
+    }
+
+    /// Remembers an interrupted or rejected utterance id (issue #34):
+    /// `agentSpeechStarted` for it is rejected in every Floor state until it
+    /// is freshly granted again.
+    private mutating func rememberTruncated(_ utteranceID: UtteranceID) {
+        guard !truncatedUtteranceIDs.contains(utteranceID) else { return }
+        truncatedUtteranceIDs.append(utteranceID)
+        if truncatedUtteranceIDs.count > Self.truncatedUtteranceLimit {
+            truncatedUtteranceIDs.removeFirst(truncatedUtteranceIDs.count - Self.truncatedUtteranceLimit)
+        }
+    }
+
+    /// Whether `agentSpeechStarted` for `utteranceID` may take the Floor
+    /// (issue #34): never for a remembered truncated id; otherwise only from
+    /// `.thinking` / `.open`, or `.agent` for the very same id.
+    static func agentSpeechMayStart(
+        floor: Floor?,
+        utteranceID: UtteranceID,
+        truncatedUtteranceIDs: [UtteranceID]
+    ) -> Bool {
+        if truncatedUtteranceIDs.contains(utteranceID) { return false }
+        switch floor {
+        case .thinking, .open, nil:
+            return true
+        case .agent(let activeID, _) where activeID == utteranceID:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Recovers a failed or watchdog-expired announcement grant (issue #34):
+    /// clears `inFlight`, re-queues the durable item (bounded retries, then
+    /// `notSpoken` — I5 audit record, never silently dropped), and reopens
+    /// the Floor if the failed grant held it. The next grant comes through
+    /// the normal open-floor pacing.
+    private mutating func recoverFailedAnnouncement(
+        utteranceID: UtteranceID,
+        state: inout CallState,
+        now: Timestamp,
+        effects: inout [CallEffect]
+    ) {
+        if var q = state.voice?.speechQueue {
+            _ = scheduler.speakFailed(utteranceID: utteranceID, queue: &q)
+            state.voice?.speechQueue = q
+        }
+        if activePlaybackUtteranceID == utteranceID {
+            activePlaybackUtteranceID = nil
+        }
+        if audioStartedUtteranceID == utteranceID {
+            audioStartedUtteranceID = nil
+        }
+        if case .agent(utteranceID, _) = state.voice?.floor {
+            setFloor(.open, state: &state, now: now)
+        }
+        scheduleOpenFloorIfNeeded(state: state, now: now, effects: &effects)
     }
 
     private mutating func scheduleOpenFloorIfNeeded(
@@ -965,11 +1169,18 @@ public struct CallReducer: Equatable, Sendable, Codable {
         _ = scheduler.sweepExpired(queue: &voice.speechQueue, now: now)
         if let grant = scheduler.nextGrant(queue: &voice.speechQueue, now: now) {
             state.voice = voice
+            // A fresh grant is a fresh, intentional attempt (a reminder
+            // re-offer or a re-queued announcement may reuse an id that was
+            // interrupted): its truncation memory is cleared (issue #34).
+            truncatedUtteranceIDs.removeAll { $0 == grant.utteranceID }
             activePlaybackUtteranceID = grant.utteranceID
             setFloor(.agent(utteranceID: grant.utteranceID, kind: grant.kind), state: &state, now: now)
             effects.append(.setPlaybackEpoch(utteranceID: grant.utteranceID))
             // I11: Announcements always use .speak (tools: none path).
             effects.append(.speak(utteranceID: grant.utteranceID, text: grant.text, kind: grant.kind))
+            // The silent digest/TTS phase before the first audio frame is
+            // watchdog-armed; agent audio cancels it (issue #34).
+            armFloorStuck(utteranceID: grant.utteranceID, now: now, effects: &effects)
         } else {
             state.voice = voice
             scheduleOpenFloorIfNeeded(state: state, now: now, effects: &effects)
