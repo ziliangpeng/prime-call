@@ -25,6 +25,11 @@ struct SingleSessionView: View {
         .sheet(isPresented: $showingSwitcher) {
             SessionSwitcherView(model: model)
         }
+        .task {
+            // Launch: connect to the daemon, list sessions, and attach (idempotent,
+            // so a re-created view never connects twice).
+            await model.start()
+        }
     }
 
     private var header: some View {

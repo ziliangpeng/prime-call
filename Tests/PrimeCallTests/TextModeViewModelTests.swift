@@ -50,6 +50,25 @@ private func startedModel(
     #expect(model.transcript.first?.text == "Hello from a fake session.")
 }
 
+@Test @MainActor func startIsIdempotent() async throws {
+    let sessions = [
+        DaemonClient.SessionSummary(activeSessionId: "session-alpha", sessionName: "alpha"),
+        DaemonClient.SessionSummary(activeSessionId: "session-beta", sessionName: "beta"),
+    ]
+    let fake = FakeTextDaemon()
+    await fake.setSessions(sessions)
+    let model = makeModel(fake)
+
+    // The window's .task can re-run; only the first start() may connect.
+    await model.start()
+    await model.start()
+    await model.start(preferredSessionID: "session-beta")
+
+    #expect(await fake.connectCount == 1)
+    #expect(await fake.attachCalls == ["session-alpha"])
+    #expect(model.currentSessionID == "session-alpha")
+}
+
 @Test @MainActor func startWithPreferredSessionAttachesIt() async throws {
     let sessions = [
         DaemonClient.SessionSummary(activeSessionId: "session-alpha", sessionName: "alpha"),

@@ -93,6 +93,9 @@ public final class TextModeViewModel {
     // MARK: - Wiring
 
     private let service: any TextDaemonService
+    /// Set by the first `start()` call; guards idempotence.
+    @ObservationIgnored private var started = false
+
     /// `@ObservationIgnored` + `nonisolated(unsafe)`: created and cancelled from
     /// main-actor methods and the deinit; `Task` is Sendable, so cancelling it from
     /// the deinit is safe.
@@ -109,8 +112,11 @@ public final class TextModeViewModel {
     // MARK: - Lifecycle
 
     /// Connects, loads the session list, and attaches (preferred session, else the
-    /// first listed session).
+    /// first listed session). Idempotent: the window's `.task` may re-run (for
+    /// example when the view re-appears), and only the first call connects.
     public func start(preferredSessionID: String? = nil) async {
+        guard !started else { return }
+        started = true
         do {
             // Subscribe before connecting so the sink exists before any call that
             // can emit events (the attach snapshot).
