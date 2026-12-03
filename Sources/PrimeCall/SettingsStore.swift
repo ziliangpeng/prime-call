@@ -80,6 +80,8 @@ struct VoiceConfigFile: Codable, Equatable, Sendable {
     var provider: String?
     var baseURL: String?
     var model: String?
+    var sttModel: String?
+    var ttsModel: String?
     var voice: String?
     var apiKey: String?
     var softGateMode: String?
@@ -186,6 +188,16 @@ public final class SettingsStore {
         didSet { persist() }
     }
 
+    /// Optional F2 speech-to-text model override; falls back to `model` when empty.
+    public var sttModel: String {
+        didSet { persist() }
+    }
+
+    /// Optional F2 text-to-speech model override; falls back to `model` when empty.
+    public var ttsModel: String {
+        didSet { persist() }
+    }
+
     /// TTS voice name for the F1/F2 providers; empty when unset.
     public var voiceName: String {
         didSet { persist() }
@@ -229,6 +241,8 @@ public final class SettingsStore {
             ?? defaults.string(forKey: Key.model)
             ?? environment[VoiceModeEnvironment.llmModelVariable]
             ?? ""
+        sttModel = configFile.sttModel ?? ""
+        ttsModel = configFile.ttsModel ?? ""
         voiceName = configFile.voice
             ?? defaults.string(forKey: Key.voice)
             ?? ""
@@ -312,6 +326,8 @@ public final class SettingsStore {
         configFile.provider = provider.rawValue
         configFile.baseURL = baseURLText.isEmpty ? nil : baseURLText
         configFile.model = model.isEmpty ? nil : model
+        configFile.sttModel = sttModel.isEmpty ? nil : sttModel
+        configFile.ttsModel = ttsModel.isEmpty ? nil : ttsModel
         configFile.voice = voiceName.isEmpty ? nil : voiceName
         configFile.softGateMode = softGateMode.rawValue
         VoiceConfigFile.save(configFile, to: configFileURL)

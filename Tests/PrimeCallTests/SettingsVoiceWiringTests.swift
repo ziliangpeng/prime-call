@@ -502,4 +502,40 @@ struct SettingsVoiceWiringTests {
         )
         #expect(voice.invariantViolations.isEmpty)
     }
+
+    @Test("F2 per-stage sttModel and ttsModel load from config.json and fall back to model when omitted")
+    func f2PerStageModelOverridesAndFallback() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prime-call-f2-models-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cfgURL = dir.appendingPathComponent("config.json")
+        let json = """
+        {
+          "provider": "f2-http",
+          "baseURL": "https://api.example.com/v1",
+          "model": "chat-fast",
+          "sttModel": "stt-transcribe",
+          "ttsModel": "tts-flash",
+          "voice": "alloy"
+        }
+        """
+        try json.data(using: .utf8)!.write(to: cfgURL)
+
+        let defaults = UserDefaults(suiteName: "prime-call-test-\(UUID().uuidString)")!
+        let store = SettingsStore(defaults: defaults, configFileURL: cfgURL, environment: { [:] })
+        let resolved = try #require(VoiceRuntime.resolve(settings: store))
+        #expect(resolved.provider == .f2HTTP)
+        #expect(resolved.model == "chat-fast")
+        #expect(resolved.sttModel == "stt-transcribe")
+        #expect(resolved.ttsModel == "tts-flash")
+
+        // Clearing overrides falls back cleanly to `model`.
+        store.sttModel = ""
+        store.ttsModel = ""
+        let fallback = try #require(VoiceRuntime.resolve(settings: store))
+        #expect(fallback.sttModel == "chat-fast")
+        #expect(fallback.ttsModel == "chat-fast")
+    }
 }
