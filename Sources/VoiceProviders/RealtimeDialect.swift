@@ -50,9 +50,36 @@ public struct RealtimeEvent: Sendable, Equatable {
     public let responseStatus: String?
     /// Item types present in a finished response's `output` array.
     public let outputItemTypes: [String]
+    /// `item.type` of item-carrying events (`conversation.item.*`,
+    /// `response.output_item.done`), for example `"message"` or `"function_call"`.
+    public let itemType: String?
+    /// `item.name` / `item.arguments` of a finished `function_call` output item.
+    public let itemName: String?
+    public let itemArguments: String?
+    /// `item.call_id` of a function call (also read at the event top level).
+    public let itemCallID: String?
+    /// Function calls carried by `response.output_item.done` items and by a
+    /// finished response's `output` array, deduplicated by `callID`/`itemID`.
+    public let functionCalls: [RealtimeFunctionCall]
     public let errorType: String?
     public let errorCode: String?
     public let errorMessage: String?
+}
+
+/// One finished function-call output item (the foreground intent tools, A3).
+public struct RealtimeFunctionCall: Sendable, Equatable {
+    public let name: String
+    /// Raw JSON text of the call arguments, exactly as received.
+    public let arguments: String
+    public let callID: String?
+    public let itemID: String?
+
+    public init(name: String, arguments: String, callID: String? = nil, itemID: String? = nil) {
+        self.name = name
+        self.arguments = arguments
+        self.callID = callID
+        self.itemID = itemID
+    }
 }
 
 /// Severity classification of `error` events under client arbitration (A3):
@@ -90,6 +117,16 @@ public enum RealtimeDialect {
 
     // MARK: Parsing
 
+    private static func functionCall(item: [String: Any], fallbackItemID: String?) -> RealtimeFunctionCall? {
+        guard let name = item["name"] as? String else { return nil }
+        return RealtimeFunctionCall(
+            name: name,
+            arguments: (item["arguments"] as? String) ?? "",
+            callID: item["call_id"] as? String,
+            itemID: (item["id"] as? String) ?? fallbackItemID
+        )
+    }
+
     public static func parseEvent(_ text: String) -> RealtimeEvent? {
         guard let data = text.data(using: .utf8) else { return nil }
         return parseEvent(data)
@@ -103,8 +140,29 @@ public enum RealtimeDialect {
         let response = object["response"] as? [String: Any]
         let item = object["item"] as? [String: Any]
         let error = object["error"] as? [String: Any]
-        let outputTypes: [String] = ((response?["output"] as? [[String: Any]]) ?? [])
-            .compactMap { $0["type"] as? String }
+        let outputItems = (response?["output"] as? [[String: Any]]) ?? []
+        let outputTypes: [String] = outputItems.compactMap { $0["type"] as? String }
+
+        // Function calls arrive either as a finished `response.output_item.done`
+        // item or inside a finished response's `output` array; collect both and
+        // deduplicate by call/item id.
+        var functionCalls: [RealtimeFunctionCall] = []
+        if let item, item["type"] as? String == "function_call" {
+            if let call = RealtimeDialect.functionCall(item: item, fallbackItemID: object["item_id"] as? String) {
+                functionCalls.append(call)
+            }
+        }
+        for outputItem in outputItems where outputItem["type"] as? String == "function_call" {
+            if let call = RealtimeDialect.functionCall(item: outputItem, fallbackItemID: nil) {
+                functionCalls.append(call)
+            }
+        }
+
+        func callKey(_ call: RealtimeFunctionCall) -> String {
+            call.callID ?? call.itemID ?? call.name + call.arguments
+        }
+        var seenCallKeys = Set<String>()
+        functionCalls = functionCalls.filter { seenCallKeys.insert(callKey($0)).inserted }
 
         var dialect: RealtimeEvent.Dialect?
         let kind: RealtimeEvent.Kind
@@ -149,6 +207,11 @@ public enum RealtimeDialect {
             transcriptDelta: kind == .responseAudioTranscriptDelta ? object["delta"] as? String : nil,
             responseStatus: response?["status"] as? String,
             outputItemTypes: outputTypes,
+            itemType: item?["type"] as? String,
+            itemName: item?["name"] as? String,
+            itemArguments: item?["arguments"] as? String,
+            itemCallID: (item?["call_id"] as? String) ?? (object["call_id"] as? String),
+            functionCalls: functionCalls,
             errorType: error?["type"] as? String,
             errorCode: error?["code"] as? String,
             errorMessage: error?["message"] as? String

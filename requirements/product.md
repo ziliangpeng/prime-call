@@ -47,7 +47,7 @@ Prime Call is a native macOS app for talking and typing with a Prime Agent sessi
 ## P4. Text Mode Scope & Session Selection — CONFIRMED
 
 - Minimal, high-quality single-session Text Mode client: quick session switcher, transcript, Markdown,
-  composer, steer/follow-up, and Stop (pending S1). No bots sidebar, pinning, subagent tree panel, or
+  composer, steer/follow-up, and Stop (per P6, resolved by S1). No bots sidebar, pinning, subagent tree panel, or
   slash-command popover in M1–M7.
 - **Eligible sessions**: any root session (`rlmDepth == 0`) may enter Voice Mode. For any session NOT
   created by Prime Call, entering Voice Mode for the first time shows a one-time confirmation prompt so
@@ -71,8 +71,12 @@ Prime Call is a native macOS app for talking and typing with a Prime Agent sessi
   keys stored in macOS Keychain, verbosity (`silent` / `milestones` / `chatty`), route profile override,
   half-duplex speaker fallback, and an interactive **Audio Check** self-test screen.
 
-## P6. Daemon Abort & Side-Question Controls — OPEN (gated by Spike S1)
+## P6. Daemon Abort & Side-Question Controls — CONFIRMED (resolved by Spike S1, `docs/spike-s1-daemon.md`)
 
-- Exact behavior of the **Stop Worker** button (`abort` / `abort_and_clear_queue`, whether running bash
-  processes and subagents stop) and parallel quick-question execution (`start_side_question`) are gated by
-  M0 Spike S1.
+- **Stop Worker** sends `abort_and_clear_queue`: running tool executions are killed (SIGTERM to their
+  processes) and pending queue items are dropped.
+- After ANY abort variant, the daemon suspends queued session input; Prime Call sends `resume_queue`
+  (a `success: false` reply still restores admission) so the next composer message is admitted.
+- `cancel_task` maps to no-op (Idle) or `abort_and_clear_queue` + `resume_queue` (Running).
+- `ask_about_result` maps to `start_side_question` (one per client+session at a time); the answer streams
+  back as `side_question_event` frames and never disturbs the running main turn.

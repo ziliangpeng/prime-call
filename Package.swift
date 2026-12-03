@@ -24,7 +24,7 @@ let package = Package(
             dependencies: ["CallCore"],
             resources: [.copy("Fixtures/Scenarios")]
         ),
-        .testTarget(name: "DaemonKitTests", dependencies: ["DaemonKit"]),
+        .testTarget(name: "DaemonKitTests", dependencies: ["DaemonKit", "CallCore"]),
         .testTarget(name: "VoiceProvidersTests", dependencies: ["VoiceProviders"]),
         .testTarget(name: "AudioIOTests", dependencies: ["AudioIO"]),
     ]

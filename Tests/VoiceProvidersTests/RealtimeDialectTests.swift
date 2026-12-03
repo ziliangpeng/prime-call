@@ -206,3 +206,50 @@ private func data(_ string: String) -> Data {
     #expect(classification.severity == .benign)
     #expect(classification.cause == .responseAlreadyActive)
 }
+
+// MARK: Function calls (F1 provider, issue #15)
+
+@Test func functionCallFromOutputItemDoneParses() {
+    let event = RealtimeDialect.parseEvent(data(
+        #"{"type":"response.output_item.done","response_id":"resp_1","output_index":0,"item":{"id":"item_fc","type":"function_call","call_id":"call_1","name":"start_task","arguments":"{\"instruction\":\"deploy\"}"}}"#
+    ))!
+    #expect(event.kind == .responseOutputItemDone)
+    #expect(event.itemType == "function_call")
+    #expect(event.itemName == "start_task")
+    #expect(event.itemArguments == "{\"instruction\":\"deploy\"}")
+    #expect(event.itemCallID == "call_1")
+    #expect(event.functionCalls.count == 1)
+    #expect(event.functionCalls.first == RealtimeFunctionCall(
+        name: "start_task",
+        arguments: "{\"instruction\":\"deploy\"}",
+        callID: "call_1",
+        itemID: "item_fc"
+    ))
+}
+
+@Test func functionCallsFromResponseDoneOutputParse() {
+    let event = RealtimeDialect.parseEvent(data(
+        #"{"type":"response.done","response":{"id":"resp_2","status":"completed","output":[{"type":"message"},{"type":"function_call","call_id":"call_2","name":"get_status","arguments":"{}"}]}}"#
+    ))!
+    #expect(event.kind == .responseDone)
+    #expect(event.outputItemTypes == ["message", "function_call"])
+    #expect(event.functionCalls.count == 1)
+    #expect(event.functionCalls.first?.name == "get_status")
+    #expect(event.functionCalls.first?.callID == "call_2")
+}
+
+@Test func duplicateFunctionCallsAreDeduplicated() {
+    let event = RealtimeDialect.parseEvent(data(
+        #"{"type":"response.done","response":{"id":"resp_3","status":"completed","output":[{"type":"function_call","id":"item_x","call_id":"call_3","name":"cancel_task","arguments":"{}"}]}}"#
+    ))!
+    #expect(event.functionCalls.count == 1)
+}
+
+@Test func nonFunctionItemsCarryNoFunctionCalls() {
+    let event = RealtimeDialect.parseEvent(data(
+        #"{"type":"response.output_item.done","item":{"id":"item_m","type":"message","role":"assistant"}}"#
+    ))!
+    #expect(event.itemType == "message")
+    #expect(event.itemName == nil)
+    #expect(event.functionCalls.isEmpty)
+}

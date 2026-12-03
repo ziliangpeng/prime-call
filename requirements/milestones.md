@@ -6,7 +6,7 @@
 |---|---|---|
 | **M0** | Repo scaffold, Swift 6 package, hygiene/CI, **Spikes S1–S3**, freeze `requirements/` | Spike docs merged to `docs/`; CI + hygiene green |
 | **M1** | `CallCore` (`SessionCore` + `VoiceCore`), Fakes, JSONL mode-switch scenarios, seeded Fuzz | Invariants **I1–I15** green; zero audio/network deps |
-| **M2** | **Shippable Text Mode app**: quick session switcher, transcript, Markdown, composer, steer/follow-up, Stop (if S1 allows) | Usable daily text client; I12 verified; coexists with terminal client |
+| **M2** | **Shippable Text Mode app**: quick session switcher, transcript, Markdown, composer, steer/follow-up, Stop (per P6, resolved by S1) | Usable daily text client; I12 verified; coexists with terminal client |
 | **M3** | **Voice Mode without audio**: typed-as-speech via text-LLM foreground on real sessions + prompt verification | Enter mid-run, exit mid-flight, re-enter 3×, PR3 delegation + zero-bleed checks green |
 | **M4** | `AudioIO`: single `AVAudioEngine`, VoiceProcessingIO AEC, atomic epoch player, route changes, two-stage barge-in, Audio Check | Manual-render playback tests green; real hardware Audio Check baseline recorded |
 | **M5** | **F1 Realtime engine** (OpenAI-Realtime client-arbitrated; fallback to F2 if S2 fails), truncate, 60-min rollover, contract tests | Dialect contract tests green; first live-call checklist passed |
