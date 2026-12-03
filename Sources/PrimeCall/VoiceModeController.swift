@@ -86,7 +86,7 @@ public enum VoiceModeError: Error, Equatable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .missingConfiguration:
-            return "Voice Mode needs \(VoiceModeEnvironment.llmURLVariable) and \(VoiceModeEnvironment.llmModelVariable) set (API key via \(VoiceModeEnvironment.apiKeyVariable))."
+            return "Voice Mode is not configured. Open Settings (⌘,) to set the provider, base URL, and model."
         }
     }
 }
@@ -130,9 +130,12 @@ public enum FloorBadge: Equatable, Sendable {
 /// - Exit emits zero `.abort` (I13), flushes a held dispatch (I14), and converts an
 ///   unprocessed utterance into a composer draft (I15).
 ///
-/// M3 has no audio hardware: captions replace playback, so `playbackDrained` — the
-/// only source of `delivered` (I4) — is simulated when the provider finishes
-/// streaming an utterance. Mic-capture effects are no-ops (AudioIO lands in M4).
+/// With a live `VoiceAudioWiring` (the `.live` factory for the F1/F2 providers),
+/// mic PCM flows capture → `sendUserAudio`, provider frames flow back through the
+/// epoch-gated player, and `playbackDrained` — the only source of `delivered`
+/// (I4) — comes from the pipeline once the last queued sample has rendered.
+/// Without audio wiring (typed runs, tests) the caption finishing IS playback
+/// draining, simulated when the provider finishes streaming an utterance.
 @MainActor @Observable
 public final class VoiceModeController {
     // MARK: Observable projections (the UI reads only these)
@@ -163,6 +166,16 @@ public final class VoiceModeController {
     /// like a muted microphone would refuse capture; the real mic gate lands with
     /// the AudioIO wiring.
     public private(set) var isMicMuted = false
+    /// True when neither settings (config file / UserDefaults) nor the
+    /// `PRIME_CALL_*` environment provide a usable provider URL + model. The
+    /// UI reacts by opening Settings instead of entering Voice Mode.
+    public var needsConfiguration: Bool {
+        guard let settings else { return false }
+        return VoiceRuntime.resolve(settings: settings) == nil
+    }
+    /// Set when Voice Mode was requested while unconfigured; the UI opens the
+    /// Settings sheet with a configuration banner in response.
+    public private(set) var pendingConfigurationNotice = false
     /// The utterance the agent is currently streaming or draining, for the
     /// Interrupt button's armed state (barge-in, I3). It stays armed after
     /// `agentSpeechEnded` — the tail is still playing — and is disarmed only by
@@ -190,7 +203,12 @@ public final class VoiceModeController {
     private let service: any TextDaemonService
     private let clock: any ClockProtocol
     private let digester: (any DigesterProtocol)?
-    private let makeForeground: (_ instructions: String, _ channel: ForegroundEventChannel) throws -> any TypedSpeechForegroundVoice
+    /// User settings the coordinator resolves Voice configuration and the
+    /// soft gate from (nil in tests that inject their own foreground factory).
+    private let settings: SettingsStore?
+    /// The live audio loop (mic capture + playback); nil in typed-only setups.
+    private let audio: VoiceAudioWiring?
+    private let makeForeground: @MainActor (_ instructions: String, _ channel: ForegroundEventChannel) throws -> any TypedSpeechForegroundVoice
 
     private var state = CallState()
     private var reducer: CallReducer
@@ -210,6 +228,7 @@ public final class VoiceModeController {
     @ObservationIgnored private var started = false
     @ObservationIgnored nonisolated(unsafe) private var foregroundTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var workerTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var audioTask: Task<Void, Never>?
     @ObservationIgnored private var timerTasks: [TimerKind: [Task<Void, Never>]] = [:]
 
     public init(
@@ -217,19 +236,30 @@ public final class VoiceModeController {
         service: any TextDaemonService,
         clock: any ClockProtocol = SystemClock(),
         digester: (any DigesterProtocol)? = nil,
-        makeForeground: @escaping (_ instructions: String, _ channel: ForegroundEventChannel) throws -> any TypedSpeechForegroundVoice
+        settings: SettingsStore? = nil,
+        audio: VoiceAudioWiring? = nil,
+        makeForeground: @escaping @MainActor (_ instructions: String, _ channel: ForegroundEventChannel) throws -> any TypedSpeechForegroundVoice
     ) {
         self.sessionID = sessionID
         self.service = service
         self.clock = clock
         self.digester = digester
+        self.settings = settings
+        self.audio = audio
         self.makeForeground = makeForeground
         self.reducer = CallReducer(sessionID: sessionID)
+        // The soft gate follows the settings on startup (P5): "Full" disables
+        // the ask-before-write hint; ask-before-write and read-only both keep
+        // it on (the strictest prompt-level gate available).
+        if let settings {
+            askBeforeWrite = settings.softGateMode != .full
+        }
     }
 
     deinit {
         foregroundTask?.cancel()
         workerTask?.cancel()
+        audioTask?.cancel()
         for tasks in timerTasks.values {
             for task in tasks { task.cancel() }
         }
@@ -258,13 +288,25 @@ public final class VoiceModeController {
                 await self.process(.worker(event))
             }
         }
+        if let audio {
+            audioTask = Task { [weak self] in
+                for await event in audio.pipeline.events {
+                    guard let self else { break }
+                    await self.process(.audio(event))
+                }
+            }
+        }
     }
 
     public func shutdown() async {
         foregroundTask?.cancel()
         workerTask?.cancel()
+        audioTask?.cancel()
         foregroundTask = nil
         workerTask = nil
+        audioTask = nil
+        // The mic indicator turns off immediately, even at app teardown.
+        await audio?.stopCapture()
         channel.close()
         cancelAllTimers()
         let provider = foreground
@@ -305,12 +347,27 @@ public final class VoiceModeController {
     /// unrelated standing session.
     public func requestVoiceMode(externalSession: Bool) async {
         guard case .text = state.session.mode else { return }
+        if needsConfiguration {
+            // Unconfigured: the UI opens Settings (⌘,). The user never sees raw
+            // environment-variable names.
+            pendingConfigurationNotice = true
+            return
+        }
         if externalSession, !confirmedExternalSessions.contains(sessionID) {
             pendingEntryConfirmation = true
             return
         }
         pendingEntryConfirmation = false
+        // The soft gate follows the settings each time a segment starts.
+        if let settings {
+            askBeforeWrite = settings.softGateMode != .full
+        }
         await process(.ui(.voiceModeRequested))
+    }
+
+    /// Clears the unconfigured notice once the UI has opened Settings.
+    public func clearConfigurationNotice() {
+        pendingConfigurationNotice = false
     }
 
     /// The user confirmed entry on an external session.
@@ -340,6 +397,22 @@ public final class VoiceModeController {
         lastUserCaption = text
         do {
             try await foreground.submitTypedUtterance(text)
+        } catch {
+            lastError = Self.describe(error)
+        }
+    }
+
+    /// One captured spoken utterance (VAD onset → end): the buffered mic PCM goes
+    /// to the provider through the exact `sendUserAudio` seam (F1 realtime /
+    /// F2 HTTP STT), which emits `userSpeechFinal` like any finalized ASR would.
+    private func submitCapturedSpeech() async {
+        guard let provider = foreground as? any AudioForegroundVoice else { return }
+        // Collect always, so buffered mic audio never accumulates; muted speech
+        // is refused, not queued (the same rule the typed path follows).
+        let pcm = audio?.micBuffer.collect() ?? Data()
+        guard !pcm.isEmpty, !isMicMuted else { return }
+        do {
+            try await provider.sendUserAudio(pcm)
         } catch {
             lastError = Self.describe(error)
         }
@@ -417,6 +490,13 @@ public final class VoiceModeController {
             ))
         }
 
+        // VAD speech end submits the buffered mic PCM to the provider as one
+        // finalized utterance. (The buffer resets on capture start/stop, not
+        // on onset — see `MicCaptureBuffer`.)
+        if case .audio(.speechEnded) = timestamped.event, isVoiceActive {
+            await submitCapturedSpeech()
+        }
+
         // Typed-mode captions track both sides of the conversation (P3).
         if case .foreground(let foregroundEvent) = timestamped.event {
             switch foregroundEvent {
@@ -433,10 +513,15 @@ public final class VoiceModeController {
             default:
                 break
             }
-            // M3 has no audio: the caption finishing IS playback draining — I4's
-            // only `delivered` source, simulated for the typed run.
+            // With a live audio loop the pipeline reports `.playbackDrained`
+            // once the last queued sample has actually rendered (I4). Without
+            // one (typed run) the caption finishing IS playback draining.
             if case .agentSpeechEnded(let utteranceID) = foregroundEvent {
-                deferredEvents.append(.audio(.playbackDrained(utteranceID: utteranceID)))
+                if let audio {
+                    audio.endUtterance(utteranceID: utteranceID)
+                } else {
+                    deferredEvents.append(.audio(.playbackDrained(utteranceID: utteranceID)))
+                }
             }
         }
         // The utterance stays armed (interrupt-able) while it streams or drains;
@@ -516,19 +601,46 @@ public final class VoiceModeController {
                 await speakAnnouncement(utteranceID: utteranceID, text: text, kind: kind)
 
             case .truncate(let utteranceID):
+                // Exact played position for F1's audio-item truncation (I3).
+                if let audio, let realtime = foreground as? OpenAIRealtimeProvider {
+                    await realtime.updatePlayedMilliseconds(
+                        utteranceID: utteranceID,
+                        playedMilliseconds: Int(audio.playedMilliseconds(utteranceID: utteranceID))
+                    )
+                }
                 try? await foreground?.truncate(utteranceID: utteranceID)
                 if activeAgentUtteranceID == utteranceID {
                     activeAgentUtteranceID = nil
                 }
 
-            case .startCapture, .stopCapture, .duckPlayback, .flushPlayback:
-                // Typed mode has no audio hardware; the AudioIO engine lands in M4.
-                break
+            case .startCapture:
+                // T1 is typed-only: no microphone permission is ever requested
+                // for it. F1/F2 start the live capture loop (the reducer emits
+                // this once per segment, I11 keeps Text Mode quiet).
+                if let audio, settings?.provider != .t1TextForeground {
+                    do {
+                        audio.micBuffer.reset()
+                        try await audio.startCapture()
+                    } catch {
+                        lastError = "Microphone unavailable: \(Self.describe(error))"
+                    }
+                }
 
-            case .setPlaybackEpoch:
-                // Captions replace playback in M3 and the drain is simulated on
-                // `agentSpeechEnded`, so no epoch bookkeeping is needed here.
-                break
+            case .stopCapture:
+                // Leaving Voice Mode (or a failed entry) stops capture at once,
+                // so the system mic indicator turns off immediately (I11); no
+                // mic audio is retained past the segment.
+                await audio?.stopCapture()
+                audio?.micBuffer.reset()
+
+            case .duckPlayback(let decibels):
+                await audio?.duckPlayback(decibels: decibels)
+
+            case .flushPlayback(let utteranceID):
+                await audio?.flushPlayback(utteranceID: utteranceID)
+
+            case .setPlaybackEpoch(let utteranceID):
+                await audio?.setPlaybackEpoch(utteranceID: utteranceID)
 
             case .sidecarAppend(let record):
                 sidecarRecordCount += 1
@@ -572,7 +684,13 @@ public final class VoiceModeController {
     private func speakAnnouncement(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async {
         guard let foreground else { return }
         var spokenText = text
-        if let digester,
+        // Digester priority: the live F1 provider digests out-of-band over its
+        // own realtime session, then an injected digester (tests), then the
+        // HTTP digester resolved from settings (T1/F2).
+        let activeDigester = (foreground as? any DigesterProtocol)
+            ?? digester
+            ?? settings.flatMap { VoiceRuntime.httpDigester(settings: $0) }
+        if let activeDigester,
            let voice = state.voice,
            let announcement = voice.speechQueue.announcements.first(where: { $0.id == utteranceID }) {
             let message = TranscriptMessage(
@@ -582,7 +700,7 @@ public final class VoiceModeController {
                 text: text,
                 at: announcement.createdAt
             )
-            spokenText = await digester.speechText(for: message, board: voice.taskBoard)
+            spokenText = await activeDigester.speechText(for: message, board: voice.taskBoard)
         }
         do {
             try await foreground.speak(utteranceID: utteranceID, text: spokenText, kind: kind)
@@ -650,25 +768,33 @@ public final class VoiceModeController {
 // MARK: - Production wiring
 
 extension VoiceModeController {
-    /// The production coordinator: the text-LLM foreground provider plus the
-    /// out-of-band HTTP digester, configured strictly from the environment (zero
-    /// hardcoded endpoints, P5). Entry fails with a clear error until the variables
-    /// are set.
-    public static func live(sessionID: SessionID, service: any TextDaemonService) -> VoiceModeController {
-        VoiceModeController(
+    /// The production coordinator: all three foreground providers (T1 typed,
+    /// F1 realtime, F2 HTTP) resolved from `SettingsStore` (config file →
+    /// legacy defaults → `PRIME_CALL_*` environment, in that order; zero
+    /// hardcoded endpoints, P5). F1/F2 run the live `AudioPipeline` mic +
+    /// playback loop; T1 is typed-only, so it never requests the microphone.
+    /// An unconfigured store reports `needsConfiguration`, and the UI opens
+    /// Settings instead of entering Voice Mode.
+    public static func live(
+        sessionID: SessionID,
+        service: any TextDaemonService,
+        settings: SettingsStore = SettingsStore()
+    ) -> VoiceModeController {
+        let audio = VoiceAudioWiring.makeLive()
+        return VoiceModeController(
             sessionID: sessionID,
             service: service,
-            digester: VoiceModeEnvironment.chatEndpoint().map { HTTPForegroundDigester(endpoint: $0) },
+            settings: settings,
+            audio: audio,
             makeForeground: { instructions, channel in
-                guard let endpoint = VoiceModeEnvironment.chatEndpoint() else {
+                guard let configuration = VoiceRuntime.resolve(settings: settings) else {
                     throw VoiceModeError.missingConfiguration
                 }
-                return TextForegroundProvider(
-                    configuration: TextForegroundProvider.Configuration(
-                        endpoint: endpoint,
-                        instructions: instructions
-                    ),
-                    onEvent: { channel.send($0) }
+                return try VoiceRuntime.makeForegroundProvider(
+                    configuration: configuration,
+                    instructions: instructions,
+                    channel: channel,
+                    audio: audio
                 )
             }
         )

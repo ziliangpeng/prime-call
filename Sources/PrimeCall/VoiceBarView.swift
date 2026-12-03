@@ -11,6 +11,8 @@ struct VoiceBarView: View {
     @Bindable var voice: VoiceModeController
     /// Live delegated subagents on the attached session, shown as a pill.
     let childCount: Int
+    /// Opens the Settings sheet (⌘,) from a configuration error notice.
+    var onOpenSettings: (() -> Void)?
     @State private var speechDraft = ""
     @State private var showTranscriptDrawer = false
     @FocusState private var speechFocused: Bool
@@ -25,10 +27,18 @@ struct VoiceBarView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             if let error = voice.lastError {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .lineLimit(2)
+                HStack(alignment: .firstTextBaseline) {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                    Button("Open Settings") {
+                        onOpenSettings?()
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .help("Open Settings (⌘,) to review the provider configuration")
+                }
             }
         }
         .padding(10)

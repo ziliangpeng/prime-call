@@ -67,6 +67,11 @@ private final class EventEmitter: @unchecked Sendable {
 ///   CI (macos-15 without audio hardware). Tests drive render cycles via
 ///   `renderCycle()` and captured frames via `ingestCapturedFrame(_:)`.
 ///
+/// An optional `onCapturedFrame` sink receives every converted capture frame
+/// (24 kHz mono PCM16) so a voice provider can buffer microphone PCM between
+/// VAD onset and end; the sink runs on the capture thread and must stay
+/// bounded (the default wiring appends into a small lock-guarded buffer).
+///
 /// Real-time discipline: the render callback is strictly lock-free and
 /// allocation-free (atomics + the SPSC ring only). The capture tap runs the
 /// bounded, deterministic analysis chain and delivers events through the
@@ -158,7 +163,17 @@ public final class AudioPipeline: AudioEngineProtocol, @unchecked Sendable {
 
     // MARK: Init
 
-    public init(config: Config = .init()) throws {
+    /// Captured-frame sink (24 kHz mono PCM16): every converted capture frame is
+    /// handed to this closure in addition to the analysis chain, so a voice
+    /// provider can buffer microphone PCM between VAD onset and end. Called on
+    /// the capture thread (live) or the ingest caller's thread (offline).
+    private let onCapturedFrame: (@Sendable ([Int16]) -> Void)?
+
+    public init(
+        config: Config = .init(),
+        onCapturedFrame onCapturedFrameSink: (@Sendable ([Int16]) -> Void)? = nil
+    ) throws {
+        onCapturedFrame = onCapturedFrameSink
         mode = config.mode
         cycleFrames = config.cycleFrames
         player = EpochPlayer(capacitySamples: config.ringCapacitySamples)
@@ -256,6 +271,13 @@ public final class AudioPipeline: AudioEngineProtocol, @unchecked Sendable {
         }
         guard let epoch else { return 0 }
         return player.push(uttId: epoch, pcm)
+    }
+
+    /// True when `utteranceID` is the active playback epoch (the I1 gate a
+    /// producer can query before buffering frames for an utterance whose
+    /// Floor epoch has not been set yet).
+    public func isActiveUtterance(_ utteranceID: UtteranceID) -> Bool {
+        state.withLock { $0.activeUtterance == utteranceID }
     }
 
     /// Producer end-of-stream for `utteranceID`. The pipeline reports
@@ -390,6 +412,7 @@ public final class AudioPipeline: AudioEngineProtocol, @unchecked Sendable {
         guard mode == .offline else { return }
         guard state.withLock({ $0.captureRunning }) else { return }
         captureChain.process(samples)
+        onCapturedFrame?(samples)
     }
 
     /// Posts a real `AVAudioEngineConfigurationChange` for this engine — the
@@ -442,9 +465,11 @@ public final class AudioPipeline: AudioEngineProtocol, @unchecked Sendable {
             throw PipelineError.unsupportedTapFormat(String(describing: tapFormat))
         }
         let chain = captureChain
+        let onCapturedFrame = self.onCapturedFrame
         input.installTap(onBus: 0, bufferSize: 4096, format: tapFormat) { buffer, _ in
             guard let samples = try? converter.convert(buffer), !samples.isEmpty else { return }
             chain.process(samples)
+            onCapturedFrame?(samples)
         }
         state.withLock { $0.tapInstalled = true }
     }

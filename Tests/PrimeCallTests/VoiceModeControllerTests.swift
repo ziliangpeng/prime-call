@@ -513,23 +513,34 @@ struct VoiceModeControllerTests {
 
     // MARK: Missing configuration (P5: zero hardcoded endpoints)
 
-    @Test func liveEntryFailsCleanlyWithoutConfiguration() async throws {
-        // No-op when the developer machine exports PRIME_CALL_* (the entry would then
-        // build a real provider instead of failing).
+    @Test func unconfiguredLiveControllerAsksForConfigurationInsteadOfErroring() async throws {
+        // No-op when the developer machine exports PRIME_CALL_* (the controller
+        // would then be configured through the environment fallback).
         guard VoiceModeEnvironment.chatEndpoint() == nil else { return }
         let service = DaemonClient(
             clientId: "prime-call-test",
             configuration: DaemonClient.Configuration(socket: .path("/nonexistent-prime-call-test.sock"))
         )
-        let voice = VoiceModeController.live(sessionID: SessionID("session-alpha"), service: service)
+        // A hermetic settings store: fresh defaults, no config file, no env.
+        let settings = SettingsStore(
+            defaults: UserDefaults(suiteName: "voice-wiring-\(UUID().uuidString)")!,
+            configFileURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("absent-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("config.json"),
+            environment: { [:] }
+        )
+        let voice = VoiceModeController.live(sessionID: SessionID("session-alpha"), service: service, settings: settings)
+
+        #expect(voice.needsConfiguration)
         await voice.requestVoiceMode(externalSession: false)
 
-        let settled = await waitUntil(timeout: 3) {
-            if case .text = voice.mode { return voice.lastError != nil }
-            return false
-        }
-        #expect(settled)
-        #expect(voice.lastError?.contains("PRIME_CALL_LLM_URL") == true)
+        // The UI opens Settings in response to the notice; the user never sees
+        // raw environment-variable names, and no error is surfaced.
         #expect(!voice.isVoiceActive)
+        #expect(voice.pendingConfigurationNotice)
+        #expect(voice.lastError == nil)
+
+        voice.clearConfigurationNotice()
+        #expect(!voice.pendingConfigurationNotice)
     }
 }

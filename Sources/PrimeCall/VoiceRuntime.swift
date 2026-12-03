@@ -1,0 +1,427 @@
+import Foundation
+import Synchronization
+
+import AudioIO
+import CallCore
+import VoiceProviders
+
+// MARK: - Typed-speech / spoken-audio provider seams
+
+/// A foreground voice that also accepts captured microphone audio as a
+/// finalized spoken utterance (the F1 realtime and F2 HTTP providers conform).
+public protocol AudioForegroundVoice: ForegroundVoiceProtocol {
+    /// One captured spoken utterance (24 kHz mono PCM16).
+    @discardableResult
+    func sendUserAudio(_ pcm24k: Data) async throws -> UtteranceID
+}
+
+extension OpenAIRealtimeProvider: AudioForegroundVoice {}
+extension F2HTTPVoiceProvider: AudioForegroundVoice {}
+
+extension OpenAIRealtimeProvider: TypedSpeechForegroundVoice {}
+extension F2HTTPVoiceProvider: TypedSpeechForegroundVoice {}
+
+// MARK: - Base-URL normalization (OpenAI-compatible endpoints)
+
+/// Normalizes the user-entered base URL for OpenAI-compatible HTTP endpoints.
+/// Users may enter either an API base (`https://api.example.com/v1`) or a full
+/// endpoint URL (`https://api.example.com/v1/chat/completions`); both must work.
+public enum VoiceEndpointNormalization {
+    static let chatCompletionsPath = "/chat/completions"
+    static let transcriptionsPath = "/audio/transcriptions"
+    static let speechPath = "/audio/speech"
+
+    /// Trims whitespace and trailing slashes from the entered text.
+    static func trimmedBase(_ text: String) -> String {
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+
+    /// The normalized API base URL: trailing slashes trimmed and a trailing
+    /// `/chat/completions` removed (so a full chat URL collapses back to the
+    /// base the audio endpoints derive from). `nil` when the text is not a
+    /// valid http(s)/ws(s) URL with a host.
+    public static func apiBaseURL(from text: String) -> URL? {
+        guard case .valid(let url) = SettingsStore.validateBaseURL(text) else { return nil }
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var path = components.path
+        while path.hasSuffix("/") { path.removeLast() }
+        if path.lowercased().hasSuffix(chatCompletionsPath) {
+            path.removeLast(chatCompletionsPath.count)
+        }
+        while path.hasSuffix("/") { path.removeLast() }
+        components.path = path
+        return components.url
+    }
+
+    /// The Chat Completions URL for the entered text: a full
+    /// `/chat/completions` URL passes through unchanged; anything else gets
+    /// `/chat/completions` appended to the normalized API base.
+    public static func chatCompletionsURL(from text: String) -> URL? {
+        url(from: text, appending: chatCompletionsPath)
+    }
+
+    /// The `/audio/transcriptions` (STT) URL derived from the entered text.
+    public static func transcriptionsURL(from text: String) -> URL? {
+        url(from: text, appending: transcriptionsPath)
+    }
+
+    /// The `/audio/speech` (TTS) URL derived from the entered text.
+    public static func speechURL(from text: String) -> URL? {
+        url(from: text, appending: speechPath)
+    }
+
+    private static func url(from text: String, appending path: String) -> URL? {
+        guard let base = apiBaseURL(from: text) else { return nil }
+        return url(base, appending: path)
+    }
+
+    static func url(_ base: URL, appending path: String) -> URL {
+        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return base
+        }
+        var basePath = components.path
+        while basePath.hasSuffix("/") { basePath.removeLast() }
+        components.path = basePath + path
+        return components.url ?? base
+    }
+}
+
+// MARK: - Resolved configuration
+
+/// The effective voice configuration, resolved from `SettingsStore` (config
+/// file → legacy defaults → environment, in that order). Carries no default
+/// endpoint, model, or key: every value is user-supplied.
+public struct ResolvedVoiceConfiguration: Sendable, Equatable {
+    public let provider: SettingsProvider
+    /// Normalized API base URL (trailing slashes and any `/chat/completions`
+    /// suffix removed) that the HTTP endpoints derive from.
+    public let apiBase: URL
+    /// The F1 realtime endpoint: `https` maps to `wss` (and `http` to `ws`).
+    public let realtimeEndpoint: URL
+    public let model: String
+    /// API key from the config file / Keychain / environment; empty when none.
+    public let apiKey: String
+    /// TTS voice name for F1/F2; empty when unset.
+    public let voice: String
+
+    /// The Chat Completions endpoint in the shared T1/F2 shape.
+    public var chatEndpoint: HTTPChatEndpoint {
+        HTTPChatEndpoint(baseURL: apiBase, apiKey: apiKey, model: model)
+    }
+
+    /// Derived OpenAI-compatible endpoint URLs (F2).
+    public var chatURL: URL { VoiceEndpointNormalization.url(apiBase, appending: VoiceEndpointNormalization.chatCompletionsPath) }
+    public var transcriptionsURL: URL { VoiceEndpointNormalization.url(apiBase, appending: VoiceEndpointNormalization.transcriptionsPath) }
+    public var speechURL: URL { VoiceEndpointNormalization.url(apiBase, appending: VoiceEndpointNormalization.speechPath) }
+}
+
+// MARK: - Resolution + provider factory
+
+/// Resolves the effective voice configuration from settings and builds the
+/// matching foreground provider (T1 typed, F1 realtime, F2 HTTP) plus the live
+/// audio wiring — all values user-supplied, zero hardcoded endpoints (P5).
+public enum VoiceRuntime {
+    /// Resolves the configuration a Voice segment would run with, or `nil`
+    /// when no usable base URL + model is configured anywhere (the UI then
+    /// opens Settings instead of entering Voice Mode).
+    @MainActor
+    public static func resolve(settings: SettingsStore) -> ResolvedVoiceConfiguration? {
+        // SettingsStore already merges config file → legacy defaults → env.
+        let urlText = settings.baseURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !urlText.isEmpty, !model.isEmpty else { return nil }
+        guard case .valid = SettingsStore.validateBaseURL(urlText) else { return nil }
+        guard let apiBase = VoiceEndpointNormalization.apiBaseURL(from: urlText) else { return nil }
+        guard let realtimeEndpoint = Self.realtimeEndpoint(from: urlText) else { return nil }
+        return ResolvedVoiceConfiguration(
+            provider: settings.provider,
+            apiBase: apiBase,
+            realtimeEndpoint: realtimeEndpoint,
+            model: model,
+            apiKey: settings.apiKey() ?? "",
+            voice: settings.voiceName
+        )
+    }
+
+    /// Maps an http(s) base URL onto the websocket scheme realtime endpoints
+    /// need (`https` → `wss`, `http` → `ws`); ws(s) URLs pass through.
+    static func realtimeEndpoint(from text: String) -> URL? {
+        guard let base = VoiceEndpointNormalization.apiBaseURL(from: text) else { return nil }
+        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        switch components.scheme?.lowercased() {
+        case "https": components.scheme = "wss"
+        case "http": components.scheme = "ws"
+        default: break
+        }
+        return components.url
+    }
+
+    /// The out-of-band HTTP digester for T1/F2 (A3). `nil` when unconfigured;
+    /// callers then fall back to the raw distilled text (I5: never drop).
+    @MainActor
+    public static func httpDigester(settings: SettingsStore) -> HTTPForegroundDigester? {
+        guard let configuration = resolve(settings: settings) else { return nil }
+        return HTTPForegroundDigester(endpoint: configuration.chatEndpoint)
+    }
+
+    /// Builds the foreground provider for one resolved configuration. No
+    /// network is touched here: transports open only on `start`/first request.
+    public static func makeForegroundProvider(
+        configuration: ResolvedVoiceConfiguration,
+        instructions: String,
+        channel: ForegroundEventChannel,
+        audio: VoiceAudioWiring?
+    ) throws -> any TypedSpeechForegroundVoice {
+        switch configuration.provider {
+        case .t1TextForeground:
+            return TextForegroundProvider(
+                configuration: TextForegroundProvider.Configuration(
+                    endpoint: configuration.chatEndpoint,
+                    instructions: instructions
+                ),
+                onEvent: { channel.send($0) }
+            )
+
+        case .f1Realtime:
+            var onAudioFrame: (@Sendable (RealtimeAudioFrame) -> Void)?
+            if let audio {
+                onAudioFrame = { frame in
+                    audio.enqueue(
+                        utteranceID: frame.utteranceID,
+                        pcm: Self.pcm16Samples(frame.pcm16)
+                    )
+                }
+            }
+            return OpenAIRealtimeProvider(
+                configuration: OpenAIRealtimeConfiguration(
+                    endpoint: configuration.realtimeEndpoint,
+                    apiKey: configuration.apiKey,
+                    voice: configuration.voice,
+                    model: configuration.model,
+                    instructions: instructions
+                ),
+                onEvent: { channel.send($0) },
+                onAudioFrame: onAudioFrame
+            )
+
+        case .f2HTTP:
+            var onAudioDelta: (@Sendable (F2AudioDelta) -> Void)?
+            if let audio {
+                onAudioDelta = { delta in
+                    audio.enqueue(
+                        utteranceID: delta.utteranceID,
+                        pcm: Self.pcm16Samples(delta.pcm16)
+                    )
+                }
+            }
+            return F2HTTPVoiceProvider(
+                configuration: F2HTTPConfiguration(
+                    apiKey: configuration.apiKey,
+                    stt: F2ServiceEndpoint(
+                        baseURL: configuration.apiBase,
+                        model: configuration.model,
+                        path: VoiceEndpointNormalization.transcriptionsPath
+                    ),
+                    chat: F2ServiceEndpoint(
+                        baseURL: configuration.apiBase,
+                        model: configuration.model,
+                        path: VoiceEndpointNormalization.chatCompletionsPath
+                    ),
+                    tts: F2ServiceEndpoint(
+                        baseURL: configuration.apiBase,
+                        model: configuration.model,
+                        path: VoiceEndpointNormalization.speechPath
+                    ),
+                    ttsVoice: configuration.voice,
+                    instructions: instructions
+                ),
+                onEvent: { channel.send($0) },
+                onAudioDelta: onAudioDelta
+            )
+        }
+    }
+
+    /// Decodes raw little-endian PCM16 bytes into samples for playback.
+    static func pcm16Samples(_ data: Data) -> [Int16] {
+        let sampleCount = data.count / 2
+        guard sampleCount > 0 else { return [] }
+        var samples = [Int16](repeating: 0, count: sampleCount)
+        samples.withUnsafeMutableBytes { destination in
+            data.copyBytes(
+                to: destination.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                count: sampleCount * 2
+            )
+        }
+        return samples
+    }
+}
+
+// MARK: - Mic capture buffer
+
+/// Bounded, lock-guarded buffer for captured microphone PCM. Filled on the
+/// capture thread from the moment capture starts, collected on the main actor
+/// when VAD reports `speechEnded`. The buffer is reset when a segment's capture
+/// starts (and when it stops), NOT on speech onset: the onset event is
+/// processed asynchronously and would clear already-captured audio — including
+/// the pre-onset lead-in an STT front end wants.
+final class MicCaptureBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [Int16] = []
+    /// Upper bound (~5.5 s at 24 kHz): an unbounded mic must never grow memory
+    /// without limit; the overflow tail is dropped.
+    private static let sampleLimit = 131_072
+
+    /// Clears the buffer (capture start/stop: a fresh segment begins, or the
+    /// segment ended and no mic audio is retained).
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        samples.removeAll(keepingCapacity: true)
+    }
+
+    /// Appends one captured frame (capture thread).
+    func append(_ frame: [Int16]) {
+        lock.lock()
+        defer { lock.unlock() }
+        samples.append(contentsOf: frame)
+        if samples.count > Self.sampleLimit {
+            samples.removeFirst(samples.count - Self.sampleLimit)
+        }
+    }
+
+    /// Takes the buffered PCM as raw little-endian bytes and clears the buffer.
+    func collect() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+        samples.removeAll(keepingCapacity: true)
+        return data
+    }
+
+    var sampleCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return samples.count
+    }
+}
+
+// MARK: - Audio wiring
+
+/// The live audio loop handed to `VoiceModeController`: one `AudioPipeline`
+/// (mic capture + epoch-gated playback) plus the mic buffer the capture sink
+/// fills. Playback frames produced by a provider for an utterance whose Floor
+/// epoch is not set yet (the provider streams slightly ahead of the reducer's
+/// `setPlaybackEpoch`) are buffered here and flushed the moment the epoch
+/// opens — the pipeline itself stays the strict I1 gate.
+public final class VoiceAudioWiring: @unchecked Sendable {
+    public let pipeline: AudioPipeline
+    let micBuffer: MicCaptureBuffer
+
+    /// Frames buffered for an utterance whose epoch is not open yet.
+    private struct PendingFrames {
+        var utteranceID: UtteranceID
+        var samples: [Int16]
+    }
+
+    private let pending = Mutex<PendingFrames?>(nil)
+
+    init(pipeline: AudioPipeline, micBuffer: MicCaptureBuffer) {
+        self.pipeline = pipeline
+        self.micBuffer = micBuffer
+    }
+
+    /// The live wiring: hardware `AVAudioEngine` pipeline; `nil` only if the
+    /// engine cannot be created at all.
+    public static func makeLive() -> VoiceAudioWiring? {
+        let micBuffer = MicCaptureBuffer()
+        guard let pipeline = try? AudioPipeline(onCapturedFrame: { micBuffer.append($0) }) else {
+            return nil
+        }
+        return VoiceAudioWiring(pipeline: pipeline, micBuffer: micBuffer)
+    }
+
+    /// The offline wiring for deterministic tests (manual rendering, no
+    /// hardware, no microphone permission).
+    public static func makeOffline() throws -> VoiceAudioWiring {
+        let micBuffer = MicCaptureBuffer()
+        let pipeline = try AudioPipeline(
+            config: AudioPipeline.Config(mode: .offline),
+            onCapturedFrame: { micBuffer.append($0) }
+        )
+        return VoiceAudioWiring(pipeline: pipeline, micBuffer: micBuffer)
+    }
+
+    // MARK: Playback producer side (called from the provider)
+
+    /// Appends playback PCM16 for `utteranceID`. When the Floor epoch is not
+    /// open for it yet, the samples are buffered (bounded) and flushed on
+    /// `setPlaybackEpoch`; returns the number of samples handed to the player.
+    @discardableResult
+    public func enqueue(utteranceID: UtteranceID, pcm: [Int16]) -> Int {
+        if pipeline.isActiveUtterance(utteranceID) {
+            return pipeline.enqueue(utteranceID: utteranceID, pcm: pcm)
+        }
+        pending.withLock { pendingFrames in
+            if let current = pendingFrames, current.utteranceID == utteranceID {
+                pendingFrames?.samples.append(contentsOf: pcm)
+            } else {
+                pendingFrames = PendingFrames(utteranceID: utteranceID, samples: pcm)
+            }
+        }
+        return 0
+    }
+
+    // MARK: Control plane (called from the coordinator)
+
+    /// Opens the Floor epoch for `utteranceID` and flushes any frames buffered
+    /// for it; frames buffered for any other utterance are stale and dropped.
+    public func setPlaybackEpoch(utteranceID: UtteranceID) async {
+        await pipeline.setPlaybackEpoch(utteranceID: utteranceID)
+        let buffered = pending.withLock { pendingFrames -> [Int16]? in
+            guard let current = pendingFrames else { return nil }
+            pendingFrames = nil
+            return current.utteranceID == utteranceID ? current.samples : nil
+        }
+        if let buffered, !buffered.isEmpty {
+            _ = pipeline.enqueue(utteranceID: utteranceID, pcm: buffered)
+        }
+    }
+
+    /// Drops buffered frames for `utteranceID` and flushes the player (I3).
+    public func flushPlayback(utteranceID: UtteranceID) async {
+        pending.withLock { pendingFrames in
+            if pendingFrames?.utteranceID == utteranceID {
+                pendingFrames = nil
+            }
+        }
+        await pipeline.flushPlayback(utteranceID: utteranceID)
+    }
+
+    public func endUtterance(utteranceID: UtteranceID) {
+        pipeline.endUtterance(utteranceID: utteranceID)
+    }
+
+    public func startCapture() async throws {
+        try await pipeline.startCapture()
+    }
+
+    public func stopCapture() async {
+        await pipeline.stopCapture()
+    }
+
+    public func duckPlayback(decibels: Double) async {
+        await pipeline.duckPlayback(decibels: decibels)
+    }
+
+    public func playedMilliseconds(utteranceID: UtteranceID) -> Double {
+        pipeline.playedMilliseconds(utteranceID: utteranceID)
+    }
+}

@@ -332,6 +332,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// stream stops cleanly at the next frame boundary.
     private var truncatedUtterances: [UtteranceID] = []
     private var spokenUtteranceCount = 0
+    private var typedUtteranceCount = 0
 
     private static let truncatedUtteranceLimit = 64
 
@@ -436,6 +437,19 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             "content": .string(transcript),
         ]))
         try await runTurn(utteranceID: utteranceID, kind: .smallTalk)
+        return utteranceID
+    }
+
+    /// Typed-as-speech input (the same seam the T1 provider implements): the
+    /// typed text is treated exactly like a finalized transcript and drives
+    /// the same STT-less model turn, so the Voice Bar simulator works on F2.
+    @discardableResult
+    public func submitTypedUtterance(_ text: String) async throws -> UtteranceID {
+        try requireSession()
+        typedUtteranceCount += 1
+        let utteranceID = UtteranceID("typed_\(typedUtteranceCount)")
+        onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: text))
+        try await sendUserSpeech(utteranceID: utteranceID, transcript: text)
         return utteranceID
     }
 

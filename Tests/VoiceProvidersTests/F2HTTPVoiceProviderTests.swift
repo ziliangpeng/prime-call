@@ -593,3 +593,41 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
         return false
     }.count == 1)
 }
+
+
+// MARK: - Typed-as-speech input (the shared T1 seam, M7)
+
+@Test func f2TypedUtteranceRunsTheModelTurnWithoutSTT() async throws {
+    let mock = MockHTTPTransport()
+    let events = EventLog()
+    let provider = makeF2Provider(transport: mock, events: events)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeF2Board(["Alpha task"])
+    )
+    mock.enqueue(f2ChatToolResponse(
+        id: "call_1",
+        name: "start_task",
+        arguments: #"{"instruction":"Build the demo page."}"#
+    ))
+    mock.enqueue(f2ChatResponse(content: "On it."))
+    mock.enqueue(ttsPCM(milliseconds: 100))
+
+    let utteranceID = try await provider.submitTypedUtterance("Please build the demo page.")
+
+    #expect(utteranceID == UtteranceID("typed_1"))
+    // Typed input skips STT entirely: the first request is chat, not a
+    // multipart transcription POST.
+    let first = try #require(mock.requests.first)
+    #expect(first.url.absoluteString.hasSuffix("/chat/completions"))
+    #expect(events.all == [
+        .connected(providerID: "f2-http"),
+        .userSpeechFinal(utteranceID: UtteranceID("typed_1"), transcript: "Please build the demo page."),
+        .toolCall(name: "start_task", argumentsJSON: #"{"instruction":"Build the demo page."}"#),
+        .toolResult(name: "start_task", status: "dispatched"),
+        .agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk),
+        .agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: "On it."),
+        .agentSpeechEnded(utteranceID: UtteranceID("typed_1")),
+    ])
+}
