@@ -26,6 +26,7 @@ actor FakeTextDaemon: TextDaemonService {
     var failConnect = false
     var failPrompt = false
     var failStop = false
+    var failCreate = false
 
     // MARK: - Recorded calls
 
@@ -71,6 +72,7 @@ actor FakeTextDaemon: TextDaemonService {
     func setFailConnect(_ value: Bool) { failConnect = value }
     func setFailPrompt(_ value: Bool) { failPrompt = value }
     func setFailStop(_ value: Bool) { failStop = value }
+    func setFailCreate(_ value: Bool) { failCreate = value }
 
     /// Emits an event to every subscriber.
     func emit(_ event: WorkerEvent) {
@@ -128,6 +130,9 @@ actor FakeTextDaemon: TextDaemonService {
 
     func createSession(cwd: String?, provider: String?, model: String?) async throws -> DaemonClient.CreatedSession {
         createCalls.append(CreateCall(cwd: cwd, provider: provider, model: model))
+        if failCreate {
+            throw FakeServiceError(what: "create")
+        }
         createdCount += 1
         let id = "session-created-\(createdCount)"
         sessions.insert(
