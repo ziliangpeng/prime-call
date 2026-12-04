@@ -7,6 +7,10 @@ import AppKit
 ///
 /// The tone is a fixed ~45 ms sine sweep with a fast decay, synthesized once
 /// into an in-memory WAV (44.1 kHz mono PCM16) at first use.
+///
+/// `@MainActor`: the cached `NSSound` is mutable UI-adjacent state that is
+/// only ever touched from the coordinator's main-actor tick path.
+@MainActor
 enum AckTickSound {
     /// The synthesized WAV body of the tick (exposed for tests).
     static let wavData: Data = synthesized()
