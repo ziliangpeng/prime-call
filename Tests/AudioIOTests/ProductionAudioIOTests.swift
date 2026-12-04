@@ -388,6 +388,39 @@ final class EventBox: @unchecked Sendable {
                 "drained fires only after the last rendered sample (I4)")
     }
 
+    // Issue #35 latency stamps: the first-render stamp records the render
+    // call that first PLAYED samples of the live epoch — nil before any
+    // render, set after the first cycle, unchanged by later cycles, and reset
+    // for the next epoch.
+    @Test func firstRenderedStampTracksTheLiveEpoch() async throws {
+        let pipeline = try makePipeline()
+        let u1 = UtteranceID("utt-first")
+
+        await pipeline.setPlaybackEpoch(utteranceID: u1)
+        #expect(pipeline.enqueue(utteranceID: u1, pcm: pcm(2400, amplitude: 8000)) == 2400)
+        pipeline.endUtterance(utteranceID: u1)
+        // Samples queued but nothing rendered yet: no stamp.
+        #expect(pipeline.firstRenderedMilliseconds(utteranceID: u1) == nil)
+
+        _ = try pipeline.renderCycles(1)
+        let first = try #require(pipeline.firstRenderedMilliseconds(utteranceID: u1))
+        #expect(first > 0)
+        // Later cycles do not move the stamp.
+        _ = try pipeline.renderCycles(2)
+        #expect(pipeline.firstRenderedMilliseconds(utteranceID: u1) == first)
+
+        // A new epoch resets the stamp: the old utterance has none, the new
+        // one gets its own on its first rendered cycle.
+        let u2 = UtteranceID("utt-second")
+        await pipeline.setPlaybackEpoch(utteranceID: u2)
+        #expect(pipeline.firstRenderedMilliseconds(utteranceID: u2) == nil)
+        #expect(pipeline.firstRenderedMilliseconds(utteranceID: u1) == nil, "the old epoch's stamp was reset")
+        #expect(pipeline.enqueue(utteranceID: u2, pcm: pcm(512, amplitude: 8000)) == 512)
+        pipeline.endUtterance(utteranceID: u2)
+        _ = try pipeline.renderCycles(2)
+        #expect(pipeline.firstRenderedMilliseconds(utteranceID: u2) != nil)
+    }
+
     // I3: an interrupted (flushed) utterance never reports drained.
     @Test func flushedUtteranceNeverReportsDrained() async throws {
         let pipeline = try makePipeline()

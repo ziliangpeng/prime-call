@@ -159,14 +159,10 @@ private func makeTextBoard(_ titles: [String]) -> TaskBoard {
 
 private func makeTextProvider(
     transport: HTTPTransport,
-    events: EventLog,
-    maxToolRounds: Int = 3
+    events: EventLog
 ) -> TextForegroundProvider {
     TextForegroundProvider(
-        configuration: TextForegroundProvider.Configuration(
-            endpoint: textEndpoint(),
-            maxToolRounds: maxToolRounds
-        ),
+        configuration: TextForegroundProvider.Configuration(endpoint: textEndpoint()),
         transport: transport,
         onEvent: { events.append($0) }
     )
@@ -301,42 +297,91 @@ private func waitUntil(
 
 // MARK: - Typed-as-speech turns with tool calls
 
-@Test func typedTurnRunsToolCallThenSpokenAcknowledgement() async throws {
+@Test func typedTurnRunsOneChatRoundAndSpeaksTheCannedAcknowledgement() async throws {
     let mock = MockHTTPTransport()
     let events = EventLog()
     let provider = makeTextProvider(transport: mock, events: events)
 
     try await provider.start(sessionID: SessionID("sess_alpha"), segmentID: SegmentID("seg_1"), board: makeTextBoard(["Alpha task"]))
+    // Round 1 carries the tool call and NO content: the spoken acknowledgement
+    // is the local canned line (issue #35), and there is no round 2.
     mock.enqueue(chatToolResponse(id: "call_1", name: "start_task", arguments: #"{"instruction":"Build the demo page.","title":"Demo"}"#))
-    mock.enqueue(chatResponse(content: "On it."))
 
     try await provider.submitTypedUtterance("Please build the demo page.")
 
     #expect(events.all == [
         .connected(providerID: "t1-text-foreground"),
         .userSpeechFinal(utteranceID: UtteranceID("typed_1"), transcript: "Please build the demo page."),
+        .chatCompleted(utteranceID: UtteranceID("typed_1")),
+        .agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk),
+        .agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: LocalSpokenText.english),
+        .agentSpeechEnded(utteranceID: UtteranceID("typed_1")),
         .toolCall(name: "start_task", argumentsJSON: #"{"instruction":"Build the demo page.","title":"Demo"}"#),
         .toolResult(name: "start_task", status: "dispatched"),
-        .agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk),
-        .agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: "On it."),
-        .agentSpeechEnded(utteranceID: UtteranceID("typed_1")),
         .turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true),
     ])
 
-    // The follow-up round carries the assistant tool call and the immediate
-    // dispatched tool output (I9) in conversation history.
+    // No chat round 2 (issue #35): the whole turn was ONE chat request.
+    #expect(mock.requestCount == 1)
+
+    // The assistant tool call and its immediate dispatched output (I9) are in
+    // the conversation history the NEXT turn sends.
+    mock.enqueue(chatResponse(content: "Done."))
+    try await provider.submitTypedUtterance("And the tests?")
     #expect(mock.requestCount == 2)
-    let followUp = try #require(mock.requests.count == 2 ? mock.requests[1] : nil)
-    let body = try #require(followUp.bodyJSONObject)
+    let second = try #require(mock.requests.count == 2 ? mock.requests[1] : nil)
+    let body = try #require(second.bodyJSONObject)
     let sentMessages = messages(of: body)
-    #expect(sentMessages.count == 4)
+    #expect(sentMessages.count == 5)
     #expect(sentMessages[2]["role"] as? String == "assistant")
     let toolCalls = try #require(sentMessages[2]["tool_calls"] as? [[String: Any]])
     #expect(toolCalls.first?["id"] as? String == "call_1")
-    let toolMessage = try #require(sentMessages.last)
+    let toolMessage = try #require(sentMessages[3])
     #expect(toolMessage["role"] as? String == "tool")
     #expect(toolMessage["tool_call_id"] as? String == "call_1")
     #expect(toolMessage["content"] as? String == #"{"status":"dispatched"}"#)
+    #expect(sentMessages[4]["role"] as? String == "user")
+    #expect(sentMessages[4]["content"] as? String == "And the tests?")
+}
+
+@Test func toolCallWithContentSpeaksTheReplyContentOnce() async throws {
+    let mock = MockHTTPTransport()
+    let events = EventLog()
+    let provider = makeTextProvider(transport: mock, events: events)
+
+    try await provider.start(sessionID: SessionID("sess_alpha"), segmentID: SegmentID("seg_1"), board: TaskBoard())
+    // The PR1 prompt asks the model to include one short spoken sentence in a
+    // tool message (issue #35); when it does, that content IS the
+    // acknowledgement — spoken once, no second round.
+    mock.enqueue(chatToolResponse(
+        id: "call_2",
+        name: "update_task",
+        arguments: #"{"instruction":"Also add tests."}"#,
+        content: "I will add the tests now."
+    ))
+
+    try await provider.submitTypedUtterance("Please add tests.")
+
+    #expect(events.all.contains(.agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: "I will add the tests now.")))
+    #expect(events.all.contains(.toolResult(name: "update_task", status: "dispatched")))
+    #expect(events.all.contains(.turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true)))
+    #expect(mock.requestCount == 1)
+}
+
+@Test func cannedAcknowledgementFollowsTheTranscriptLanguage() async throws {
+    let mock = MockHTTPTransport()
+    let events = EventLog()
+    let provider = makeTextProvider(transport: mock, events: events)
+
+    try await provider.start(sessionID: SessionID("sess_alpha"), segmentID: SegmentID("seg_1"), board: TaskBoard())
+    mock.enqueue(chatToolResponse(id: "call_zh", name: "start_task", arguments: #"{"instruction":"重构这个模块"}"#))
+
+    try await provider.submitTypedUtterance("帮我重构这个模块")
+
+    #expect(events.all.contains(.agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: LocalSpokenText.chinese)))
+    // The English canned line was not used for a Chinese transcript.
+    #expect(!events.all.contains(.agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: LocalSpokenText.english)))
+    #expect(mock.requestCount == 1)
 }
 
 @Test func allFiveIntentToolsEmitToolCallEvents() async throws {
@@ -353,37 +398,17 @@ private func waitUntil(
         let provider = makeTextProvider(transport: mock, events: events)
         try await provider.start(sessionID: SessionID("sess_alpha"), segmentID: SegmentID("seg_1"), board: TaskBoard())
         mock.enqueue(chatToolResponse(id: "call_x", name: testCase.name, arguments: testCase.arguments))
-        mock.enqueue(chatResponse(content: "Done."))
 
         try await provider.submitTypedUtterance("Go.")
 
         #expect(events.all.contains(.toolCall(name: testCase.name, argumentsJSON: testCase.arguments)))
         #expect(events.all.contains(.toolResult(name: testCase.name, status: "dispatched")))
-        #expect(events.all.contains(.agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: "Done.")))
+        // No content in the reply: the canned acknowledgement (issue #35).
+        #expect(events.all.contains(.agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: LocalSpokenText.english)))
+        #expect(mock.requestCount == 1)
     }
 }
 
-@Test func toolLoopIsBounded() async throws {
-    let mock = MockHTTPTransport()
-    let events = EventLog()
-    let provider = makeTextProvider(transport: mock, events: events, maxToolRounds: 2)
-
-    try await provider.start(sessionID: SessionID("sess_alpha"), segmentID: SegmentID("seg_1"), board: TaskBoard())
-    for index in 1...3 {
-        mock.enqueue(chatToolResponse(id: "call_\(index)", name: "get_status", arguments: #"{}"#))
-    }
-
-    do {
-        try await provider.submitTypedUtterance("Status?")
-        Issue.record("expected toolLoopExceeded")
-    } catch let error as TextForegroundError {
-        #expect(error == .toolLoopExceeded(rounds: 2))
-        #expect(events.all.contains { event in
-            if case .error(let message) = event { return message.contains("tool loop exceeded") }
-            return false
-        })
-    }
-}
 
 // MARK: - speak: tools disabled, out-of-band (I7)
 

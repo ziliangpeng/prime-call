@@ -22,6 +22,16 @@ private final class DuckGain: @unchecked Sendable {
     }
 }
 
+/// First-render stamp (issue #35 latency): when the render callback first
+/// PLAYED samples of the live epoch, it records the wall-clock time and the
+/// epoch id here — once per epoch, atomically, from the real-time thread.
+/// `Atomic` is not copyable, so the atomics live behind a stable reference the
+/// render closure can capture. Zero means "nothing rendered yet".
+private final class FirstRenderStamp: @unchecked Sendable {
+    let milliseconds = Atomic<Int64>(0)
+    let epoch = Atomic<Int32>(0)
+}
+
 /// Single funnel for `AudioEvent` emission: yields into the stream and keeps
 /// a total count. One object so the capture chain, the drain detection, and
 /// the route-change rebuild all report through the same path.
@@ -131,6 +141,9 @@ public final class AudioPipeline: AudioEngineProtocol, @unchecked Sendable {
     private let sourceFormat: AVAudioFormat
     private let offlineBuffer: AVAudioPCMBuffer?
     private let duck = DuckGain()
+    /// First-render stamp (issue #35 latency), reset by the control plane on
+    /// every `setPlaybackEpoch`.
+    private let firstRender = FirstRenderStamp()
     /// Whether agent playback is live (epoch set, not flushed/drained); arms
     /// the barge-in detector. Held by the capture chain; read on the frame
     /// thread, written from the control plane.
@@ -186,13 +199,25 @@ public final class AudioPipeline: AudioEngineProtocol, @unchecked Sendable {
 
         let duck = self.duck
         let player = self.player
+        let firstRender = self.firstRender
         sourceNode = AVAudioSourceNode(format: sourceFormat) { _, _, frameCount, ioData in
             let buffers = UnsafeMutableAudioBufferListPointer(ioData)
             guard buffers.count == 1, let data = buffers[0].mData else {
                 return kAudioUnitErr_InvalidParameter
             }
             let out = data.assumingMemoryBound(to: Float32.self)
-            _ = player.render(into: out, count: Int(frameCount))
+            let played = player.render(into: out, count: Int(frameCount))
+            // First-render stamp (issue #35): the render call that first
+            // PLAYED samples of the live epoch records the wall-clock time and
+            // the epoch id — once per epoch, two atomic stores, no locks, no
+            // allocation (a `Date` is a Double wrapper).
+            if played > 0, firstRender.milliseconds.load(ordering: .relaxed) == 0 {
+                firstRender.epoch.store(player.currentEpoch, ordering: .relaxed)
+                firstRender.milliseconds.store(
+                    Int64(Date.now.timeIntervalSince1970 * 1000),
+                    ordering: .releasing
+                )
+            }
             // Tentative barge-in duck (A6): a plain gain multiply keeps this
             // path allocation- and lock-free.
             let gain = duck.load()
@@ -377,11 +402,29 @@ public final class AudioPipeline: AudioEngineProtocol, @unchecked Sendable {
             s.drainWatch = nil
             return epoch
         }
+        // New epoch: the next played sample is this utterance's first frame
+        // (issue #35 latency stamp).
+        firstRender.epoch.store(0, ordering: .relaxed)
+        firstRender.milliseconds.store(0, ordering: .relaxed)
         player.beginUtterance(epoch)
         captureChain.agentSpeaking.store(true, ordering: .releasing)
         // Defense in depth: a fresh utterance always plays at unity gain,
         // never at a duck left over from a previous barge-in cycle.
         duck.restore()
+    }
+
+    /// When the first sample of `utteranceID` actually rendered, in wall-clock
+    /// milliseconds (issue #35 latency stamps) — `nil` while nothing of it has
+    /// rendered, or once a newer epoch took over. Read after
+    /// `playbackDrained` for the `ttsFirstByte -> firstFrame` stage.
+    public func firstRenderedMilliseconds(utteranceID: UtteranceID) -> Int64? {
+        let stamp = firstRender.milliseconds.load(ordering: .acquiring)
+        let epoch = firstRender.epoch.load(ordering: .relaxed)
+        guard stamp > 0, epoch != 0 else { return nil }
+        return state.withLock { s in
+            guard s.epochByUtterance[utteranceID.rawValue] == epoch else { return nil }
+            return stamp
+        }
     }
 
     // MARK: Offline test surface

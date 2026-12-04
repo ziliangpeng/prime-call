@@ -109,6 +109,8 @@ final class MockTypedForeground: TypedSpeechForegroundVoice, @unchecked Sendable
         channel.send(.userSpeechFinal(utteranceID: utteranceID, transcript: text))
         switch style {
         case .toolAndAck(let tool):
+            // The chat stage completed before the speech (issue #35 stamps).
+            channel.send(.chatCompleted(utteranceID: utteranceID))
             channel.send(.agentSpeechStarted(utteranceID: utteranceID, kind: .smallTalk))
             channel.send(.agentSpeechDelta(utteranceID: utteranceID, text: "On it."))
             if !holdOpen {
@@ -247,6 +249,9 @@ struct VoiceModeControllerTests {
         let daemon = FakeTextDaemon()
         let factory = MockForegroundFactory()
         let voice = makeController(daemon: daemon, factory: factory)
+        // Hands-free keeps the 1.2 s settle window (issue #35); push-to-talk
+        // runs it at zero and is covered in PushToTalkTests.
+        voice.inputMode = .handsFree
         await voice.start()
 
         // A worker turn is already running when Voice Mode is requested.
@@ -489,10 +494,12 @@ struct VoiceModeControllerTests {
         await waitUntilAsync { await daemon.promptCalls.count == 1 }
 
         // The dispatched turn ends; the distilled final is spoken (after the post-ack
-        // quiet window) through the out-of-band digester.
+        // quiet window) through the out-of-band digester. The final text is
+        // verbose (a code fence) on purpose: short plain prose skips the
+        // digester entirely (issue #35).
         await daemon.emit(.turnStarted(turnID: TurnID("wturn-9"), wokenBy: .userTurn(turnID: TurnID("turn-9"))))
         await daemon.emitMessage(role: .assistant, text: "Reading the deploy notes.")
-        await daemon.emit(.turnEnded(turnID: TurnID("wturn-9"), finalText: "Summary: two fixes shipped today."))
+        await daemon.emit(.turnEnded(turnID: TurnID("wturn-9"), finalText: "Summary: two fixes shipped today.\n```\nlet fixed = try parse(input)\n```\nTrace: FatalError at worker.swift:42"))
 
         let spoken = await waitUntilAsync(timeout: 8) {
             factory.lastMock?.speakCount == 1
@@ -501,13 +508,103 @@ struct VoiceModeControllerTests {
         let records = factory.lastMock?.speakRecords ?? []
         #expect(records.count == 1)
         #expect(records[0].kind == .final)
-        #expect(records[0].text == "Digested: Summary: two fixes shipped today.")
+        #expect(records[0].text.hasPrefix("Digested: Summary: two fixes shipped today."))
 
         // After the typed-mode caption drains, the floor reopens (I4 delivered).
         let reopened = await waitUntil(timeout: 8) { voice.floorBadge == .open }
         #expect(reopened)
         let aborts = await daemon.stopCount
         #expect(aborts == 0)
+        #expect(voice.invariantViolations.isEmpty)
+    }
+
+    // MARK: Settle window 0 in push-to-talk (issue #35)
+
+    @Test func pushToTalkDispatchesImmediatelyWithoutSettleWindow() async {
+        let daemon = FakeTextDaemon()
+        let factory = MockForegroundFactory()
+        let voice = makeController(daemon: daemon, factory: factory)
+        // The controller's default input mode is push-to-talk: releasing the
+        // key ended the turn explicitly, so the held start_task leaves at
+        // once — no 1.2 s settle window (hands-free keeps it; the hands-free
+        // behavior is covered by enterMidRunDispatchesFollowUpAfterSettleWindow).
+        // The 1.0 s deadline proves the zero window: the hands-free path
+        // needs >= 1.2 s before any dispatch can leave.
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+
+        await voice.submitSimulatedSpeech("Summarize the deploy notes")
+        let dispatched = await waitUntilAsync(timeout: 1.0) { await daemon.promptCalls.count == 1 }
+        #expect(dispatched, "the dispatch left within the zero settle window")
+
+        let calls = await daemon.promptCalls
+        #expect(calls.map(\.text) == ["Summarize the deploy notes"])
+        #expect(calls.map(\.asFollowUp) == [false])
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    // MARK: Latency stamps per turn (issue #35)
+
+    @Test func turnLatencyStampsLandInTheSidecar() async {
+        let daemon = FakeTextDaemon()
+        let factory = MockForegroundFactory()
+        let voice = makeController(daemon: daemon, factory: factory)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+
+        await voice.submitSimulatedSpeech("Summarize the deploy notes")
+        // The turn ran and drained (typed run: the caption finishing IS the
+        // playback drain).
+        let drained = await waitUntil(timeout: 6) { voice.floorBadge != .thinking }
+        #expect(drained)
+
+        let stamps = voice.recordedSidecarRecords.compactMap { record -> VoiceSidecarRecord.LatencyStamp? in
+            if case .latencyStamp(let stamp) = record { return stamp }
+            return nil
+        }
+        let turnStamps = stamps.filter { $0.utteranceID == UtteranceID("typed_1") }
+        let kinds = Set(turnStamps.map(\.kind))
+        #expect(kinds.contains(.speechEndToSTTDone), "speech end -> STT stamp recorded")
+        #expect(kinds.contains(.sttDoneToChatDone), "STT -> chat stamp recorded")
+        #expect(kinds.contains(.chatDoneToTTSFirstByte), "chat -> TTS stamp recorded")
+        for stamp in turnStamps {
+            #expect(stamp.segmentID == SegmentID("seg-1"))
+            #expect(stamp.milliseconds >= 0)
+        }
+        #expect(voice.invariantViolations.isEmpty)
+    }
+
+    // MARK: Digester skip for short plain prose (issue #35)
+
+    @Test func shortPlainFinalIsSpokenVerbatimWithoutTheDigester() async {
+        let daemon = FakeTextDaemon()
+        let factory = MockForegroundFactory()
+        let voice = makeController(daemon: daemon, factory: factory, digester: MockDigester())
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+
+        // Typed-as-speech -> start_task -> dispatch.
+        await voice.submitSimulatedSpeech("Summarize the deploy notes")
+        let dispatched = await waitUntilAsync { await daemon.promptCalls.count == 1 }
+        #expect(dispatched)
+
+        // The final is ONE plain sentence: the digester is skipped and the
+        // text is spoken verbatim (issue #35) — no LLM call, no latency.
+        await daemon.emit(.turnStarted(turnID: TurnID("wturn-9"), wokenBy: .userTurn(turnID: TurnID("turn-9"))))
+        await daemon.emitMessage(role: .assistant, text: "Reading the deploy notes.")
+        await daemon.emit(.turnEnded(turnID: TurnID("wturn-9"), finalText: "Summary: two fixes shipped today."))
+
+        let spoken = await waitUntilAsync(timeout: 8) { factory.lastMock?.speakCount == 1 }
+        #expect(spoken)
+        let records = factory.lastMock?.speakRecords ?? []
+        #expect(records.count == 1)
+        #expect(records[0].kind == .final)
+        #expect(records[0].text == "Summary: two fixes shipped today.", "short plain prose skips the digester")
         #expect(voice.invariantViolations.isEmpty)
     }
 
@@ -542,5 +639,119 @@ struct VoiceModeControllerTests {
 
         voice.clearConfigurationNotice()
         #expect(!voice.pendingConfigurationNotice)
+    }
+}
+
+// MARK: - Connection warm-up on Voice entry (issue #35)
+
+/// One cheap request to the API base warms the connection when an HTTP
+/// provider's segment starts (issue #35): the warmer is injected (tests
+/// record instead of hitting the network), F1 realtime segments warm nothing,
+/// and unconfigured entries warm nothing.
+@MainActor
+struct ConnectionWarmupTests {
+
+    private final class WarmupLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var urls: [URL] = []
+
+        func record(_ url: URL) {
+            lock.lock()
+            urls.append(url)
+            lock.unlock()
+        }
+
+        var all: [URL] {
+            lock.lock()
+            defer { lock.unlock() }
+            return urls
+        }
+    }
+
+    private func makeConfiguredStore(provider: String) throws -> SettingsStore {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("warmup-\(UUID().uuidString)", isDirectory: true)
+        let url = directory.appendingPathComponent("config.json")
+        let json = """
+            {
+              "provider": "\(provider)",
+              "baseURL": "https://api.example.com/v1",
+              "model": "example-model",
+              "voice": "example-voice"
+            }
+            """
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data(json.utf8).write(to: url)
+        return SettingsStore(
+            defaults: UserDefaults(suiteName: "warmup-\(UUID().uuidString)")!,
+            configFileURL: url,
+            environment: { [:] }
+        )
+    }
+
+    @Test func httpProviderEntryWarmsTheApiBase() async throws {
+        let daemon = FakeTextDaemon()
+        let factory = MockForegroundFactory()
+        let warmups = WarmupLog()
+        let settings = try makeConfiguredStore(provider: "f2-http")
+        let voice = VoiceModeController(
+            sessionID: SessionID("session-alpha"),
+            service: daemon,
+            settings: settings,
+            connectionWarmer: { warmups.record($0) },
+            makeForeground: { instructions, channel in
+                try factory.make(instructions, channel)
+            }
+        )
+        await voice.start()
+        await daemon.emit(.connected)
+        await voice.requestVoiceMode(externalSession: false)
+        let active = await waitUntil { voice.isVoiceActive }
+        #expect(active)
+
+        let warmed = await waitUntilAsync { !warmups.all.isEmpty }
+        #expect(warmed, "the connection warm-up request was issued")
+        #expect(warmups.all == [URL(string: "https://api.example.com/v1")!])
+
+        // Segment end cancels the warm-up task; a second entry warms again.
+        await voice.endVoiceMode()
+        let exited = await waitUntil {
+            if case .text = voice.mode { return true }
+            return false
+        }
+        #expect(exited)
+        await voice.requestVoiceMode(externalSession: false)
+        let reentered = await waitUntil { voice.isVoiceActive }
+        #expect(reentered)
+        let rewarmed = await waitUntilAsync { warmups.all.count == 2 }
+        #expect(rewarmed)
+        await voice.endVoiceMode()
+    }
+
+    @Test func realtimeProviderEntryWarmsNothing() async throws {
+        let daemon = FakeTextDaemon()
+        let factory = MockForegroundFactory()
+        let warmups = WarmupLog()
+        let settings = try makeConfiguredStore(provider: "f1-realtime")
+        let voice = VoiceModeController(
+            sessionID: SessionID("session-alpha"),
+            service: daemon,
+            settings: settings,
+            connectionWarmer: { warmups.record($0) },
+            makeForeground: { instructions, channel in
+                try factory.make(instructions, channel)
+            }
+        )
+        await voice.start()
+        await daemon.emit(.connected)
+        await voice.requestVoiceMode(externalSession: false)
+        let active = await waitUntil { voice.isVoiceActive }
+        #expect(active)
+
+        // F1 realtime keeps a WebSocket session: an HTTP GET on the base URL
+        // would warm nothing it reuses, so no request is issued.
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(warmups.all.isEmpty)
+        await voice.endVoiceMode()
     }
 }

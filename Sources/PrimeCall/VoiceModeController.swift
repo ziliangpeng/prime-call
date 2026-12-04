@@ -1,7 +1,9 @@
 import AppKit
 import Foundation
 import Observation
+import os
 
+import AudioIO
 import CallCore
 import DaemonKit
 import VoiceProviders
@@ -176,6 +178,9 @@ public final class VoiceModeController {
     /// Voice-sidecar records kept this app run (the on-disk JSONL lands with the
     /// flight recorder in M6).
     public private(set) var sidecarRecordCount = 0
+    /// The voice-sidecar records kept this app run, in order (read access for
+    /// tests and tooling; includes the issue #35 latency stamps).
+    public var recordedSidecarRecords: [VoiceSidecarRecord] { sidecarRecords }
     /// Invariant violations observed after reducer steps (A5; empty in a healthy run).
     public private(set) var invariantViolations: [String] = []
     /// Soft mic mute (issue #17): while muted, typed-as-speech is refused exactly
@@ -190,7 +195,9 @@ public final class VoiceModeController {
     /// the capture gate stays closed except while the key is held, and the
     /// pipeline's automatic VAD / barge-in verdicts are ignored, so speaker
     /// audio and ambient alerts can never interrupt the agent.
-    public var inputMode: VoiceInputMode = .pushToTalk
+    public var inputMode: VoiceInputMode = .pushToTalk {
+        didSet { syncSettleWindowToInputMode() }
+    }
     /// True when neither settings (config file / UserDefaults) nor the
     /// `PRIME_CALL_*` environment provide a usable provider URL + model. The
     /// UI reacts by opening Settings instead of entering Voice Mode.
@@ -282,6 +289,58 @@ public final class VoiceModeController {
     /// delivered elsewhere must not strand an open gate, issue #34).
     @ObservationIgnored nonisolated(unsafe) private var resignActiveObserver: NSObjectProtocol?
 
+    // MARK: Latency stamps & immediate feedback (issue #35)
+
+    /// The "got it" tick on push-to-talk release / speech end (issue #35): a
+    /// short local tone that never goes through `EpochPlayer` or the Floor.
+    /// Injectable so tests record it instead of playing audio; `nil` (typed
+    /// runs, tests) plays nothing.
+    @ObservationIgnored private let ackTick: (() -> Void)?
+    /// Warms the API connection on Voice entry (issue #35): one cheap request
+    /// to the API base so the first real turn does not pay TLS setup.
+    /// Injectable; `nil` (typed runs, tests) warms nothing.
+    @ObservationIgnored private let connectionWarmer: (@Sendable (URL) async -> Void)?
+    @ObservationIgnored nonisolated(unsafe) private var connectionWarmupTask: Task<Void, Never>?
+    /// Debug log for the per-turn latency summary line (issue #35).
+    @ObservationIgnored private let latencyLog = Logger(subsystem: "prime-call", category: "voice-latency")
+
+    /// True from submitting captured speech until its transcript lands
+    /// (`userSpeechFinal`) or the turn ends: the badge shows "Thinking" for
+    /// that window instead of "Open", so feedback is immediate (issue #35).
+    @ObservationIgnored private var isAwaitingTranscription = false
+    /// When the current submission's speech ended (push-to-talk release or
+    /// VAD end, issue #35): the anchor of the per-stage latency stamps. Held
+    /// until the next `userSpeechFinal` / `turnFinished` claims or drops it.
+    @ObservationIgnored private var pendingSpeechEndAt: Timestamp?
+    /// Per-stage latency measurements of the current (and, until finalized,
+    /// recently finished) user turns, keyed by utterance id (issue #35).
+    @ObservationIgnored private var turnLatencies: [UtteranceID: TurnLatencyMeasurements] = [:]
+    /// Creation order of `turnLatencies` entries (issue #35), so the capacity
+    /// backstop drops the oldest.
+    @ObservationIgnored private var turnLatencyOrder: [UtteranceID] = []
+    /// Bound on retained latency entries (issue #35): one per user turn,
+    /// finalized on drain/turn end; the cap is a backstop for turns whose
+    /// terminal events were lost.
+    private static let turnLatencyCapacity = 8
+
+    /// The per-stage timestamps of one user turn (issue #35).
+    private struct TurnLatencyMeasurements {
+        var speechEndAt: Timestamp?
+        var sttDoneAt: Timestamp?
+        var chatDoneAt: Timestamp?
+        var ttsFirstByteAt: Timestamp?
+        var firstFrameRenderedAt: Timestamp?
+    }
+
+    /// Push-to-talk ends the turn explicitly at key release, so its held
+    /// dispatches leave at once; hands-free keeps the 1.2 s settle window
+    /// (A4, issue #35).
+    private func syncSettleWindowToInputMode() {
+        reducer.settleWindowMilliseconds = inputMode == .pushToTalk
+            ? 0
+            : CallReducer.defaultSettleWindowMilliseconds
+    }
+
     public init(
         sessionID: SessionID,
         service: any TextDaemonService,
@@ -289,6 +348,8 @@ public final class VoiceModeController {
         digester: (any DigesterProtocol)? = nil,
         settings: SettingsStore? = nil,
         audio: VoiceAudioWiring? = nil,
+        ackTick: (() -> Void)? = nil,
+        connectionWarmer: (@Sendable (URL) async -> Void)? = nil,
         makeForeground: @escaping @MainActor (_ instructions: String, _ channel: ForegroundEventChannel) throws -> any TypedSpeechForegroundVoice
     ) {
         self.sessionID = sessionID
@@ -297,6 +358,8 @@ public final class VoiceModeController {
         self.digester = digester
         self.settings = settings
         self.audio = audio
+        self.ackTick = ackTick
+        self.connectionWarmer = connectionWarmer
         self.makeForeground = makeForeground
         self.reducer = CallReducer(sessionID: sessionID)
         // The soft gate follows the settings on startup (P5): "Full" disables
@@ -306,12 +369,16 @@ public final class VoiceModeController {
             askBeforeWrite = settings.softGateMode != .full
             inputMode = settings.inputMode
         }
+        // Property observers do not fire during init (issue #35): sync the
+        // settle window to the input mode explicitly.
+        syncSettleWindowToInputMode()
     }
 
     deinit {
         foregroundTask?.cancel()
         workerTask?.cancel()
         audioTask?.cancel()
+        connectionWarmupTask?.cancel()
         for tasks in timerTasks.values {
             for task in tasks { task.cancel() }
         }
@@ -400,9 +467,11 @@ public final class VoiceModeController {
         foregroundTask?.cancel()
         workerTask?.cancel()
         audioTask?.cancel()
+        connectionWarmupTask?.cancel()
         foregroundTask = nil
         workerTask = nil
         audioTask = nil
+        connectionWarmupTask = nil
         if let observer = resignActiveObserver {
             NotificationCenter.default.removeObserver(observer)
             resignActiveObserver = nil
@@ -425,6 +494,7 @@ public final class VoiceModeController {
         sessionID = SessionID(newSessionID)
         state = CallState()
         reducer = CallReducer(sessionID: sessionID)
+        syncSettleWindowToInputMode()
         deferredEvents.removeAll()
         cancelAllTimers()
         foreground = nil
@@ -440,6 +510,10 @@ public final class VoiceModeController {
         taskBoardEntries = []
         speechMarks = []
         sidecarRecords = []
+        turnLatencies = [:]
+        turnLatencyOrder = []
+        pendingSpeechEndAt = nil
+        isAwaitingTranscription = false
         updateProjections()
     }
 
@@ -503,9 +577,13 @@ public final class VoiceModeController {
     public func submitSimulatedSpeech(_ text: String) async {
         guard !text.isEmpty, isVoiceActive, !isMicMuted, let foreground else { return }
         lastUserCaption = text
+        // The typed equivalent of speech end (issue #35): the latency anchor
+        // of the turn this submission starts.
+        pendingSpeechEndAt = clock.now()
         do {
             try await foreground.submitTypedUtterance(text)
         } catch {
+            pendingSpeechEndAt = nil
             lastError = Self.describe(error)
         }
     }
@@ -514,14 +592,27 @@ public final class VoiceModeController {
     /// to the provider through the exact `sendUserAudio` seam (F1 realtime /
     /// F2 HTTP STT), which emits `userSpeechFinal` like any finalized ASR would.
     private func submitCapturedSpeech() async {
-        guard let provider = foreground as? any AudioForegroundVoice else { return }
+        guard let provider = foreground as? any AudioForegroundVoice else {
+            pendingSpeechEndAt = nil
+            return
+        }
         // Collect always, so buffered mic audio never accumulates; muted speech
         // is refused, not queued (the same rule the typed path follows).
         let pcm = audio?.micBuffer.collect() ?? Data()
-        guard !pcm.isEmpty, !isMicMuted else { return }
+        guard !pcm.isEmpty, !isMicMuted else {
+            pendingSpeechEndAt = nil
+            return
+        }
+        // Speech ended and will reach the provider: immediate tick and
+        // "Thinking" (issue #35) — the badge override holds until the
+        // transcript lands.
+        ackTick?()
+        isAwaitingTranscription = true
         do {
             try await provider.sendUserAudio(pcm)
         } catch {
+            pendingSpeechEndAt = nil
+            isAwaitingTranscription = false
             lastError = Self.describe(error)
         }
     }
@@ -661,6 +752,10 @@ public final class VoiceModeController {
             await process(.ui(.pushToTalkReleased))
             return
         }
+        // The key is up and the hold was real: this instant is the turn's
+        // speech end — the latency anchor (issue #35) — even though the short
+        // capture tail and the submit checks still follow.
+        pendingSpeechEndAt = clock.now()
         if tail, pushToTalkTailMilliseconds > 0 {
             await pushToTalkTailWaiter(pushToTalkTailMilliseconds)
         }
@@ -694,18 +789,32 @@ public final class VoiceModeController {
     /// silent holds; a missing audio-capable provider is surfaced, not
     /// silently swallowed.
     private func submitHoldAudio(_ pcm: Data) async {
-        guard !isMicMuted else { return }
-        guard pcm.count >= Self.pushToTalkMinimumPCMBytes, Self.hasSpeechEnergy(pcm) else { return }
+        guard !isMicMuted else {
+            pendingSpeechEndAt = nil
+            return
+        }
+        guard pcm.count >= Self.pushToTalkMinimumPCMBytes, Self.hasSpeechEnergy(pcm) else {
+            pendingSpeechEndAt = nil
+            return
+        }
         guard let provider = foreground as? any AudioForegroundVoice else {
             // The user spoke but there is no audio-capable provider to send
             // to (segment ending, typed-only provider): surface it instead of
             // silently dropping the hold.
+            pendingSpeechEndAt = nil
             lastError = "Voice provider is not accepting audio right now."
             return
         }
+        // The hold will reach the provider: the local "got it" tick and the
+        // "Thinking" badge land NOW, not after the STT round trip (issue #35).
+        ackTick?()
+        isAwaitingTranscription = true
+        floorBadge = .thinking
         do {
             try await provider.sendUserAudio(pcm)
         } catch {
+            pendingSpeechEndAt = nil
+            isAwaitingTranscription = false
             lastError = Self.describe(error)
         }
     }
@@ -770,21 +879,46 @@ public final class VoiceModeController {
         // finalized utterance. (The buffer resets on capture start/stop, not
         // on onset — see `MicCaptureBuffer`.)
         if case .audio(.speechEnded) = timestamped.event, isVoiceActive {
+            pendingSpeechEndAt = clock.now()
             await submitCapturedSpeech()
         }
 
         // Typed-mode captions track both sides of the conversation (P3).
         if case .foreground(let foregroundEvent) = timestamped.event {
             switch foregroundEvent {
-            case .userSpeechFinal(_, let transcript):
+            case .userSpeechFinal(let utteranceID, let transcript):
                 lastUserCaption = transcript
+                // The transcript landed: the "Thinking" projection is the
+                // reducer's own from here on, and the latency entry this
+                // turn's speech end was waiting for starts (issue #35).
+                isAwaitingTranscription = false
+                noteTurnStage(utteranceID: utteranceID) { entry in
+                    entry.speechEndAt = pendingSpeechEndAt
+                    entry.sttDoneAt = timestamped.at
+                }
+                pendingSpeechEndAt = nil
             case .agentSpeechDelta(_, let text):
                 lastAgentCaption = text
+            case .chatCompleted(let utteranceID):
+                // Latency only (issue #35): the chat reply is complete.
+                noteTurnStage(utteranceID: utteranceID) { $0.chatDoneAt = timestamped.at }
             case .agentSpeechStarted(let utteranceID, _):
                 // A late-arriving start (for example racing the exit transition)
                 // must not re-arm an utterance in Text Mode.
                 if case .voice = state.session.mode {
                     activeAgentUtteranceID = utteranceID
+                }
+                // Latency only (issue #35): until streaming lands this is the
+                // full TTS body's arrival — the ttsFirstByte placeholder.
+                noteTurnStage(utteranceID: utteranceID) { $0.ttsFirstByteAt = timestamped.at }
+            case .turnFinished(let utteranceID, let spoke):
+                // No transcript or speech will follow for this turn: drop any
+                // unclaimed speech-end stamp and finish the latency entry when
+                // no audio drain can still land (issue #35).
+                pendingSpeechEndAt = nil
+                isAwaitingTranscription = false
+                if !spoke {
+                    finalizeTurnLatency(utteranceID: utteranceID, firstFrameRenderedAt: nil)
                 }
             default:
                 break
@@ -802,9 +936,16 @@ public final class VoiceModeController {
         }
         // The utterance stays armed (interrupt-able) while it streams or drains;
         // only the drained audio event (I4) disarms it here.
-        if case .audio(.playbackDrained(let utteranceID)) = timestamped.event,
-           activeAgentUtteranceID == utteranceID {
-            activeAgentUtteranceID = nil
+        if case .audio(.playbackDrained(let utteranceID)) = timestamped.event {
+            if activeAgentUtteranceID == utteranceID {
+                activeAgentUtteranceID = nil
+            }
+            // The turn's last stage (issue #35): when the first sample of
+            // this utterance actually rendered, stamped by the pipeline's
+            // render callback.
+            let firstFrame = audio?.pipeline.firstRenderedMilliseconds(utteranceID: utteranceID)
+                .map { Timestamp(millisecondsSinceEpoch: $0) }
+            finalizeTurnLatency(utteranceID: utteranceID, firstFrameRenderedAt: firstFrame)
         }
 
         updateProjections()
@@ -841,6 +982,71 @@ public final class VoiceModeController {
         case .thinking: floorBadge = .thinking
         case .agent, .draining: floorBadge = .speaking
         }
+        // Captured speech was submitted and its transcript has not landed
+        // yet: the STT round trip is the wait, so the badge says "Thinking"
+        // immediately (issue #35), not "Open".
+        if isAwaitingTranscription, floorBadge == .open {
+            floorBadge = .thinking
+        }
+    }
+
+    // MARK: Latency stamps (issue #35)
+
+    /// Records one stage timestamp into the turn's latency entry, creating it
+    /// on first sight (bounded: the oldest entry drops past the capacity — a
+    /// backstop for turns whose terminal events were lost).
+    private func noteTurnStage(utteranceID: UtteranceID, _ update: (inout TurnLatencyMeasurements) -> Void) {
+        var entry = turnLatencies[utteranceID] ?? TurnLatencyMeasurements()
+        update(&entry)
+        if turnLatencies[utteranceID] == nil {
+            turnLatencyOrder.append(utteranceID)
+            while turnLatencyOrder.count > Self.turnLatencyCapacity {
+                turnLatencies.removeValue(forKey: turnLatencyOrder.removeFirst())
+            }
+        }
+        turnLatencies[utteranceID] = entry
+    }
+
+    /// Finishes one turn's latency measurements (issue #35): appends the
+    /// per-stage stamps to the voice sidecar and writes one compact summary
+    /// line to the debug log. Stages without a timestamp (a turn interrupted
+    /// before them, or a provider that never reports the stage) are simply
+    /// absent; a no-op for utterances that were never user turns.
+    private func finalizeTurnLatency(utteranceID: UtteranceID, firstFrameRenderedAt: Timestamp?) {
+        guard var entry = turnLatencies.removeValue(forKey: utteranceID) else { return }
+        turnLatencyOrder.removeAll { $0 == utteranceID }
+        entry.firstFrameRenderedAt = firstFrameRenderedAt ?? entry.firstFrameRenderedAt
+        guard let speechEnd = entry.speechEndAt else { return }
+        guard let segmentID = state.voice?.segmentID else { return }
+
+        func stage(_ from: Timestamp?, _ to: Timestamp?, _ kind: VoiceSidecarRecord.LatencyStamp.Kind) {
+            guard let from, let to else { return }
+            appendSidecarRecord(.latencyStamp(VoiceSidecarRecord.LatencyStamp(
+                segmentID: segmentID,
+                utteranceID: utteranceID,
+                kind: kind,
+                milliseconds: from.milliseconds(until: to),
+                at: to
+            )))
+        }
+        stage(speechEnd, entry.sttDoneAt, .speechEndToSTTDone)
+        stage(entry.sttDoneAt, entry.chatDoneAt, .sttDoneToChatDone)
+        stage(entry.chatDoneAt, entry.ttsFirstByteAt, .chatDoneToTTSFirstByte)
+        stage(entry.ttsFirstByteAt, entry.firstFrameRenderedAt, .ttsFirstByteToFirstFrame)
+        stage(speechEnd, entry.firstFrameRenderedAt, .speechEndToFirstFrame)
+
+        func milliseconds(_ from: Timestamp?, _ to: Timestamp?) -> String {
+            guard let from, let to else { return "-" }
+            return "\(from.milliseconds(until: to))ms"
+        }
+        latencyLog.info("""
+        turn \(utteranceID.rawValue, privacy: .public): \
+        speechEnd→stt \(milliseconds(speechEnd, entry.sttDoneAt), privacy: .public) · \
+        stt→chat \(milliseconds(entry.sttDoneAt, entry.chatDoneAt), privacy: .public) · \
+        chat→tts \(milliseconds(entry.chatDoneAt, entry.ttsFirstByteAt), privacy: .public) · \
+        tts→frame \(milliseconds(entry.ttsFirstByteAt, entry.firstFrameRenderedAt), privacy: .public) · \
+        total \(milliseconds(speechEnd, entry.firstFrameRenderedAt), privacy: .public)
+        """)
     }
 
     // MARK: Effect execution
@@ -857,6 +1063,7 @@ public final class VoiceModeController {
                     foreground = provider
                     providerID = provider.providerID
                     try await provider.start(sessionID: sessionID, segmentID: segmentID, board: board)
+                    warmConnection()
                 } catch {
                     let description = Self.describe(error)
                     lastError = description
@@ -872,6 +1079,16 @@ public final class VoiceModeController {
                 // live hold ends with the segment, its audio discarded
                 // (issue #34).
                 endHoldDiscardingAudio()
+                cancelConnectionWarmup()
+                // No transcript can still land for a submission whose
+                // segment just ended (issue #35).
+                pendingSpeechEndAt = nil
+                isAwaitingTranscription = false
+                // Latency entries never outlive their segment (issue #35):
+                // anything not yet finalized is written out as-is.
+                for utteranceID in Array(turnLatencyOrder) {
+                    finalizeTurnLatency(utteranceID: utteranceID, firstFrameRenderedAt: nil)
+                }
                 let provider = foreground
                 foreground = nil
                 providerID = nil
@@ -947,9 +1164,7 @@ public final class VoiceModeController {
                 await audio?.setPlaybackEpoch(utteranceID: utteranceID)
 
             case .sidecarAppend(let record):
-                sidecarRecordCount += 1
-                sidecarRecords.append(record)
-                speechMarks = SpeechMarkProjection.project(sidecarRecords)
+                appendSidecarRecord(record)
 
             case .scheduleTimer(let request):
                 armTimer(request)
@@ -958,6 +1173,34 @@ public final class VoiceModeController {
                 cancelTimers(kind: kind)
             }
         }
+    }
+
+    /// Warms the API connection on Voice entry (issue #35): one cheap request
+    /// to the configured API base (HTTP providers only), so the first real
+    /// turn does not pay TLS setup. Fire-and-forget — a failed or slow warmup
+    /// changes nothing; the task is cancelled when the segment ends.
+    private func warmConnection() {
+        guard let warmer = connectionWarmer, let settings,
+              let configuration = VoiceRuntime.resolve(settings: settings),
+              configuration.provider != .f1Realtime else { return }
+        connectionWarmupTask?.cancel()
+        connectionWarmupTask = Task {
+            await warmer(configuration.apiBase)
+        }
+    }
+
+    private func cancelConnectionWarmup() {
+        connectionWarmupTask?.cancel()
+        connectionWarmupTask = nil
+    }
+
+    /// Records one voice-sidecar line (flight recorder + speech marks). Used
+    /// by the reducer's `.sidecarAppend` effects and the coordinator's own
+    /// latency stamps (issue #35).
+    private func appendSidecarRecord(_ record: VoiceSidecarRecord) {
+        sidecarRecordCount += 1
+        sidecarRecords.append(record)
+        speechMarks = SpeechMarkProjection.project(sidecarRecords)
     }
 
     /// Maps a reducer daemon command onto the typed daemon surface (A3: the
@@ -994,9 +1237,20 @@ public final class VoiceModeController {
         let activeDigester = (foreground as? any DigesterProtocol)
             ?? digester
             ?? settings.flatMap { VoiceRuntime.httpDigester(settings: $0) }
-        if let activeDigester,
+        // Digester skip (issue #35): locally generated text (liveness beats,
+        // the connection-loss line) and finals that are already short plain
+        // prose (≤ 2 sentences, no code fence, no path/URL) are spoken
+        // verbatim — an LLM digest call would be pure latency.
+        let announcement = state.voice?.speechQueue.announcements.first { $0.id == utteranceID }
+        let needsDigest = if let announcement {
+            !announcement.isCannedText
+                && !(announcement.kind == .final && LocalSpokenText.isShortPlainProse(announcement.text))
+        } else {
+            true
+        }
+        if let activeDigester, needsDigest,
            let voice = state.voice,
-           let announcement = voice.speechQueue.announcements.first(where: { $0.id == utteranceID }) {
+           let announcement {
             let message = TranscriptMessage(
                 id: MessageID(utteranceID.rawValue),
                 seq: announcement.asOfSeq,
@@ -1096,6 +1350,16 @@ extension VoiceModeController {
             service: service,
             settings: settings,
             audio: audio,
+            ackTick: { AckTickSound.play() },
+            connectionWarmer: { apiBase in
+                // One cheap request to the API base (issue #35): the response
+                // is irrelevant — this only establishes (and keeps) the TLS
+                // connection the first real turn will reuse.
+                var request = URLRequest(url: apiBase)
+                request.httpMethod = "GET"
+                request.timeoutInterval = 5
+                _ = try? await URLSession.shared.data(for: request)
+            },
             makeForeground: { instructions, channel in
                 guard let configuration = VoiceRuntime.resolve(settings: settings) else {
                     throw VoiceModeError.missingConfiguration

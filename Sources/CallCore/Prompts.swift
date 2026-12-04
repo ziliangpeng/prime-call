@@ -8,7 +8,7 @@
 
 public enum CallPrompts {
     /// Version of the Foreground Voice system prompt (PR1). Bump on any text change.
-    public static let foregroundVoicePromptVersion = 1
+    public static let foregroundVoicePromptVersion = 2
 
     /// The Foreground Voice system prompt (PR1). The foreground voice is the real-time
     /// voice interface of the attached session — not a separate brain.
@@ -18,6 +18,7 @@ public enum CallPrompts {
         Stay responsive and grounded:
         - Answer directly only for call control, brief small talk, or facts explicitly present on the TaskBoard.
         - For anything requiring search, code inspection, file edits, bash, or deep reasoning, call `start_task` or `update_task` immediately and give a concise spoken acknowledgement.
+        - When you call a tool, include one short spoken sentence in the same message.
         - Never fabricate task outcomes while the Background Agent is still running.
 
         Parallelism:

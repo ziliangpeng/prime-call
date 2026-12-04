@@ -15,9 +15,11 @@ import Foundation
 /// - `sendUserAudio` WAV-wraps captured PCM16 (24 kHz mono) into a multipart
 ///   `/audio/transcriptions` POST (STT), emits `userSpeechFinal`, then runs the
 ///   model turn with the five user-intent tools (A3) and speaks the reply.
-/// - A model turn is a Chat Completions loop identical to T1: tool calls are
-///   answered immediately with `{"status": "dispatched"}` (I9), bounded by
-///   `maxToolRounds`, and the spoken acknowledgement is synthesized.
+/// - A model turn is ONE Chat Completions request identical to T1 (issue #35:
+///   no chat round 2): tool calls are answered immediately with
+///   `{"status": "dispatched"}` (I9) and appended synchronously, and the spoken
+///   acknowledgement is the reply's own content — or a local canned line in
+///   the transcript's language when the model called tools without speaking.
 /// - Speech is a `/audio/speech` POST (`response_format: "pcm"`, 24 kHz) whose
 ///   returned PCM16 body is streamed to the audio sink in fixed-size frames
 ///   alongside the `agentSpeechStarted` / `agentSpeechDelta` / `agentSpeechEnded`
@@ -86,9 +88,6 @@ public struct F2HTTPConfiguration: Sendable, Equatable {
     public var ttsVoice: String
     /// Session instructions. Defaults to the pinned PR1 system prompt.
     public var instructions: String
-    /// How many follow-up rounds the model may spend on tool calls inside one
-    /// user turn before the turn fails.
-    public var maxToolRounds: Int
 
     public init(
         apiKey: String,
@@ -96,8 +95,7 @@ public struct F2HTTPConfiguration: Sendable, Equatable {
         chat: F2ServiceEndpoint,
         tts: F2ServiceEndpoint,
         ttsVoice: String,
-        instructions: String = CallPrompts.foregroundVoiceSystemPrompt,
-        maxToolRounds: Int = 3
+        instructions: String = CallPrompts.foregroundVoiceSystemPrompt
     ) {
         self.apiKey = apiKey
         self.stt = stt
@@ -105,7 +103,6 @@ public struct F2HTTPConfiguration: Sendable, Equatable {
         self.tts = tts
         self.ttsVoice = ttsVoice
         self.instructions = instructions
-        self.maxToolRounds = maxToolRounds
     }
 
     /// The chat endpoint in the shared `HTTPChatEndpoint` shape, so F2's model
@@ -133,8 +130,6 @@ public enum F2HTTPVoiceError: Error, Equatable, CustomStringConvertible {
     case malformedResponse(stage: String, why: String)
     /// The transport itself failed (connection error, timeout).
     case transportFailed(stage: String, why: String)
-    /// The model kept calling tools for more rounds than configured.
-    case toolLoopExceeded(rounds: Int)
 
     public var description: String {
         switch self {
@@ -146,8 +141,6 @@ public enum F2HTTPVoiceError: Error, Equatable, CustomStringConvertible {
             return "malformed \(stage) response: \(why)"
         case .transportFailed(let stage, let why):
             return "\(stage) http transport failed: \(why)"
-        case .toolLoopExceeded(let rounds):
-            return "tool loop exceeded \(rounds) rounds without spoken content"
         }
     }
 }
@@ -589,7 +582,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             "role": .string("user"),
             "content": .string(transcript),
         ]))
-        try await runTurn(utteranceID: utteranceID, kind: .smallTalk, generation: generation)
+        try await runTurn(utteranceID: utteranceID, kind: .smallTalk, transcript: transcript, generation: generation)
     }
 
     // MARK: Internals
@@ -628,12 +621,15 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         }
     }
 
-    /// Drives one user turn: request with the five intent tools (the exact T1
-    /// request/parse path, so the two engines cannot drift); tool calls are
-    /// answered immediately with `{"status": "dispatched"}` (I9) and echoed into
-    /// history, then the model is asked again for its spoken acknowledgement,
-    /// bounded by `maxToolRounds`. The acknowledgement is synthesized to speech,
-    /// never appended to the conversation as audio.
+    /// Drives one user turn (issue #35: no chat round 2): ONE request with the
+    /// five intent tools (the exact T1 request/parse path, so the two engines
+    /// cannot drift). Tool calls are answered immediately with
+    /// `{"status": "dispatched"}` (I9) and appended to the history
+    /// synchronously, then the turn stops. The spoken acknowledgement is the
+    /// round-1 reply's own `content`, synthesized to speech — or a local
+    /// canned line in the transcript's language when the model called tools
+    /// without speaking (zero LLM calls). The acknowledgement is never
+    /// appended to the conversation as audio.
     ///
     /// Emits `turnFinished(utteranceID, spoke:)` exactly once on every exit —
     /// success, throw, or cancellation (issue #34) — so a failed, silent, or
@@ -641,51 +637,50 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// cancel the emission belongs to `cancelCurrentTurn` (immediate); this
     /// body stays silent for a superseded generation. `spoke` is true when the
     /// agent produced any speech for this turn.
-    private func runTurn(utteranceID: UtteranceID, kind: UtteranceKind, generation: Int) async throws {
+    private func runTurn(utteranceID: UtteranceID, kind: UtteranceKind, transcript: String, generation: Int) async throws {
         var spoke = false
         do {
-            var round = 0
-            while true {
-                let reply = try await chatExchange(messages: conversation, tools: ChatIntentTools.schemas())
-                guard turnGeneration == generation else { return }
-                conversation.append(reply.assistantMessage)
-                // The results for these calls are appended only after the
-                // content synthesis below — the one await-spanning window of
-                // the round. A cancel or throw inside it is closed with
-                // `{"status":"cancelled"}` results (issue #34).
-                unansweredToolCalls = reply.toolCalls
-                if let content = reply.content, !content.isEmpty {
-                    if try await synthesize(utteranceID: utteranceID, kind: kind, text: content, generation: generation) {
-                        spoke = true
-                        currentTurnSpoke = true
-                    }
-                }
-                guard turnGeneration == generation else { return }
-                guard !reply.toolCalls.isEmpty else { break }
-                for call in reply.toolCalls {
-                    onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
-                    onEvent(.toolResult(name: call.name, status: "dispatched"))
-                    // The results are appended synchronously with the
-                    // assistant message: this whole loop iteration has no
-                    // await between append and append, so an
-                    // `assistant(tool_calls) -> user -> tool` history can
-                    // never form, even mid-cancel (issue #34). The window
-                    // bookkeeping exists for the cancel that lands between
-                    // rounds.
-                    conversation.append(.object([
-                        "role": .string("tool"),
-                        "tool_call_id": .string(call.id),
-                        "content": .string(#"{"status":"dispatched"}"#),
-                    ]))
-                }
-                unansweredToolCalls = []
-                round += 1
-                guard round <= configuration.maxToolRounds else {
-                    let error = F2HTTPVoiceError.toolLoopExceeded(rounds: configuration.maxToolRounds)
-                    onEvent(.error(message: "\(error)"))
-                    throw error
+            let reply = try await chatExchange(messages: conversation, tools: ChatIntentTools.schemas())
+            guard turnGeneration == generation else { return }
+            onEvent(.chatCompleted(utteranceID: utteranceID))
+            conversation.append(reply.assistantMessage)
+            // The results for these calls are appended only after the
+            // content synthesis below — the one await-spanning window of
+            // the turn. A cancel or throw inside it is closed with
+            // `{"status":"cancelled"}` results (issue #34).
+            unansweredToolCalls = reply.toolCalls
+            // The spoken text: the reply's own content, or the local canned
+            // acknowledgement for a silent tool dispatch (issue #35, zero LLM).
+            let spokenText: String?
+            if let content = reply.content, !content.isEmpty {
+                spokenText = content
+            } else if !reply.toolCalls.isEmpty {
+                spokenText = LocalSpokenText.acknowledgement(forTranscript: transcript)
+            } else {
+                spokenText = nil
+            }
+            if let text = spokenText {
+                if try await synthesize(utteranceID: utteranceID, kind: kind, text: text, generation: generation) {
+                    spoke = true
+                    currentTurnSpoke = true
                 }
             }
+            guard turnGeneration == generation else { return }
+            for call in reply.toolCalls {
+                onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
+                onEvent(.toolResult(name: call.name, status: "dispatched"))
+                // The results are appended synchronously with the
+                // assistant message: this whole loop iteration has no
+                // await between append and append, so an
+                // `assistant(tool_calls) -> user -> tool` history can
+                // never form, even mid-cancel (issue #34).
+                conversation.append(.object([
+                    "role": .string("tool"),
+                    "tool_call_id": .string(call.id),
+                    "content": .string(#"{"status":"dispatched"}"#),
+                ]))
+            }
+            unansweredToolCalls = []
         } catch is CancellationError {
             // A cancelled task: the cancel already emitted the terminal
             // event and closed the history (the generation check keeps this

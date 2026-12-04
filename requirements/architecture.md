@@ -78,8 +78,10 @@
   - Liveness: 25 s → 60 s → 120 s backoff while running, max 2 consecutive without new content.
   - Durable (`final` / `error`): never expire; interrupted finals mark `partial` and re-offer in ≤ 1 sentence.
 - **Grant protocol**: `delivered` is set ONLY on `playback_drained` (never on `utt_generated`).
-- **Dispatch settle window**: hold `start_task` / `update_task` for 1.2 s after tool call; if user resumes
-  speaking within 1.2 s, void the dispatch (`superseded`). `cancel_task` is never held.
+- **Dispatch settle window**: hold `start_task` / `update_task` for 1.2 s after tool call in hands-free
+  input; if user resumes speaking within 1.2 s, void the dispatch (`superseded`). In push-to-talk the window
+  is 0 — releasing the key is the explicit end of the turn, so the dispatch leaves at once (issue #35).
+  `cancel_task` is never held.
 
 ## A5. System Invariants (I1–I15) — CONFIRMED
 

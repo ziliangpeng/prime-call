@@ -41,6 +41,7 @@ private func roundTrip<T: Codable & Equatable>(_ value: T) throws -> T {
         .agentSpeechStarted(utteranceID: utteranceID("utt-2"), kind: .milestone),
         .agentSpeechDelta(utteranceID: utteranceID("utt-2"), text: "Still working"),
         .agentSpeechEnded(utteranceID: utteranceID("utt-2")),
+        .chatCompleted(utteranceID: utteranceID("utt-2")),
         .toolCall(name: "start_task", argumentsJSON: #"{"instruction": "run tests"}"#),
         .toolResult(name: "start_task", status: "dispatched"),
         .error(message: "provider timed out"),

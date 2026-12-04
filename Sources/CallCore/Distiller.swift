@@ -110,6 +110,11 @@ public struct WorkerDistiller: Equatable, Sendable, Codable {
     /// Highest transcript sequence number seen.
     public private(set) var latestSeq: Int64 = 0
 
+    /// The fixed connection-loss announcement prefix (issue #35): also the
+    /// marker `Announcement.isCannedText` keys on, so the locally generated
+    /// line never goes through the digester.
+    public static let connectionLossText = "Lost connection to the worker"
+
     public init() {}
 
     /// The `needsUser` heuristic (A2): the final line of the worker's output ends with
@@ -183,7 +188,7 @@ public struct WorkerDistiller: Equatable, Sendable, Codable {
             ))
 
         case .disconnected(let reason):
-            var text = "Lost connection to the worker"
+            var text = Self.connectionLossText
             if let reason {
                 text += ": " + reason
             }

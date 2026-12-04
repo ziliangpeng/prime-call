@@ -6,7 +6,14 @@ import Foundation
 /// - Zero `Date()`, zero `Task.sleep`, zero AVFoundation, zero networking.
 /// - All wall-clock timestamps arrive on `TimestampedEvent.at`; all timers are emitted as `CallEffect`.
 public struct CallReducer: Equatable, Sendable, Codable {
-    public static let settleWindowMilliseconds: Int64 = 1_200
+    /// Default settle window length (A4): 1.2 s. Push-to-talk runs it at zero
+    /// (issue #35: releasing the key is the explicit end of the turn, so the
+    /// dispatch leaves at once); the coordinator sets the instance property
+    /// from the input mode.
+    public static let defaultSettleWindowMilliseconds: Int64 = 1_200
+    /// The settle window this reducer currently runs with (issue #35): 0 in
+    /// push-to-talk, `defaultSettleWindowMilliseconds` in hands-free.
+    public var settleWindowMilliseconds: Int64 = defaultSettleWindowMilliseconds
     /// Segment rollover interval: 55 minutes, deliberately ahead of the 60-minute
     /// provider session cap referenced by A2's "60-minute rollover", so the
     /// seamless rollover always wins the race against a hard provider cutoff.
@@ -614,6 +621,11 @@ public struct CallReducer: Equatable, Sendable, Codable {
         case .agentSpeechDelta:
             break
 
+        case .chatCompleted:
+            // Observational latency signal (issue #35): the chat stage of the
+            // turn is done; no state change.
+            break
+
         case .agentSpeechEnded(let uttID):
             guard case .voice = state.session.mode else { return }
             if case .agent(let activeID, _) = state.voice?.floor, activeID == uttID {
@@ -658,14 +670,15 @@ public struct CallReducer: Equatable, Sendable, Codable {
             let held = HeldDispatch(
                 request: .startTask(instruction: instruction, title: title),
                 turnID: turnID,
-                heldAt: now
+                heldAt: now,
+                settleWindowMilliseconds: settleWindowMilliseconds
             )
             state.voice?.heldDispatch = held
             linkUnprocessed(disposition: .dispatched(turnID: turnID), segmentID: segmentID, state: &state, now: now, effects: &effects)
             scheduler.markDispatchAcknowledged(at: now)
             effects.append(.scheduleTimer(TimerRequest(
                 kind: .settleWindow,
-                fireAt: now.adding(Self.settleWindowMilliseconds)
+                fireAt: now.adding(settleWindowMilliseconds)
             )))
 
         case "update_task":
@@ -678,14 +691,15 @@ public struct CallReducer: Equatable, Sendable, Codable {
             let held = HeldDispatch(
                 request: .updateTask(taskID: targetTaskID, instruction: instruction),
                 turnID: turnID,
-                heldAt: now
+                heldAt: now,
+                settleWindowMilliseconds: settleWindowMilliseconds
             )
             state.voice?.heldDispatch = held
             linkUnprocessed(disposition: .dispatched(turnID: turnID), segmentID: segmentID, state: &state, now: now, effects: &effects)
             scheduler.markDispatchAcknowledged(at: now)
             effects.append(.scheduleTimer(TimerRequest(
                 kind: .settleWindow,
-                fireAt: now.adding(Self.settleWindowMilliseconds)
+                fireAt: now.adding(settleWindowMilliseconds)
             )))
 
         case "cancel_task":
@@ -1070,7 +1084,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
                     // clock): re-arm it so a held dispatch is never silently dropped (I14).
                     effects.append(.scheduleTimer(TimerRequest(
                         kind: .settleWindow,
-                        fireAt: held.heldAt.adding(Self.settleWindowMilliseconds)
+                        fireAt: held.heldAt.adding(held.settleWindowMilliseconds)
                     )))
                 }
             }

@@ -19,22 +19,20 @@ private func f2Endpoint(path: String) -> F2ServiceEndpoint {
     )
 }
 
-private func f2Configuration(maxToolRounds: Int = 3) -> F2HTTPConfiguration {
+private func f2Configuration() -> F2HTTPConfiguration {
     F2HTTPConfiguration(
         apiKey: "test-key",
         stt: f2Endpoint(path: "/audio/transcriptions"),
         chat: f2Endpoint(path: "/chat/completions"),
         tts: f2Endpoint(path: "/audio/speech"),
-        ttsVoice: "verse",
-        maxToolRounds: maxToolRounds
+        ttsVoice: "verse"
     )
 }
 
 private func makeF2Provider(
     transport: HTTPTransport,
     events: EventLog,
-    frames: F2FrameLog? = nil,
-    maxToolRounds: Int = 3
+    frames: F2FrameLog? = nil
 ) -> F2HTTPVoiceProvider {
     var audioSink: (@Sendable (F2AudioDelta) -> Void)?
     if let frames {
@@ -42,7 +40,7 @@ private func makeF2Provider(
         audioSink = { log.append($0) }
     }
     return F2HTTPVoiceProvider(
-        configuration: f2Configuration(maxToolRounds: maxToolRounds),
+        configuration: f2Configuration(),
         transport: transport,
         onEvent: { events.append($0) },
         onAudioDelta: audioSink
@@ -175,7 +173,6 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
         name: "start_task",
         arguments: #"{"instruction":"Build the demo page.","title":"Demo"}"#
     ))
-    mock.enqueue(f2ChatResponse(content: "On it."))
     mock.enqueue(ttsPCM(milliseconds: 200))
 
     let utteranceID = try await provider.sendUserAudio(silentPCM(milliseconds: 900))
@@ -184,11 +181,12 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     #expect(events.all == [
         .connected(providerID: "f2-http"),
         .userSpeechFinal(utteranceID: UtteranceID("spoken_1"), transcript: "Please build the demo page."),
+        .chatCompleted(utteranceID: UtteranceID("spoken_1")),
+        .agentSpeechStarted(utteranceID: UtteranceID("spoken_1"), kind: .smallTalk),
+        .agentSpeechDelta(utteranceID: UtteranceID("spoken_1"), text: LocalSpokenText.english),
+        .agentSpeechEnded(utteranceID: UtteranceID("spoken_1")),
         .toolCall(name: "start_task", argumentsJSON: #"{"instruction":"Build the demo page.","title":"Demo"}"#),
         .toolResult(name: "start_task", status: "dispatched"),
-        .agentSpeechStarted(utteranceID: UtteranceID("spoken_1"), kind: .smallTalk),
-        .agentSpeechDelta(utteranceID: UtteranceID("spoken_1"), text: "On it."),
-        .agentSpeechEnded(utteranceID: UtteranceID("spoken_1")),
         .turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: true),
     ])
 
@@ -209,7 +207,8 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     let sampleRateBytes = [UInt8](wav.subdata(in: 24..<28))
     #expect(sampleRateBytes == [0xC0, 0x5D, 0x00, 0x00])
 
-    // Request 2 — chat: the five intent tools and the board-grounded system prompt.
+    // Request 2 — chat (the ONLY chat request: no round 2, issue #35): the
+    // five intent tools and the board-grounded system prompt.
     let chat = try #require(mock.requests.count >= 2 ? mock.requests[1] : nil)
     #expect(chat.url == URL(string: "https://api.example.com/v1/chat/completions")!)
     let chatBody = try #require(chat.bodyJSONObject)
@@ -226,19 +225,13 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     #expect(systemText.contains("Alpha task"))
     #expect(sentMessages.last?["content"] as? String == "Please build the demo page.")
 
-    // Request 3 — chat follow-up: the tool call and dispatched output in history.
-    let followUp = try #require(mock.requests.count >= 3 ? mock.requests[2] : nil)
-    let followUpMessages = try #require(followUp.bodyJSONObject?["messages"] as? [[String: Any]])
-    #expect(followUpMessages.count == 4)
-    #expect(followUpMessages[2]["tool_calls"] != nil)
-    #expect(followUpMessages.last?["role"] as? String == "tool")
-    #expect(followUpMessages.last?["content"] as? String == #"{"status":"dispatched"}"#)
-
-    // Request 4 — TTS: direct /audio/speech, pcm, 24 kHz, no tools, no history.
-    let tts = try #require(mock.requests.count >= 4 ? mock.requests[3] : nil)
+    // Request 3 — TTS: direct /audio/speech, pcm, 24 kHz, no tools, no
+    // history; the input is the canned acknowledgement (the reply carried no
+    // content of its own, issue #35).
+    let tts = try #require(mock.requests.count >= 3 ? mock.requests[2] : nil)
     #expect(tts.url == URL(string: "https://api.example.com/v1/audio/speech")!)
     let ttsBody = try #require(tts.bodyJSONObject)
-    #expect(ttsBody["input"] as? String == "On it.")
+    #expect(ttsBody["input"] as? String == LocalSpokenText.english)
     #expect(ttsBody["voice"] as? String == "verse")
     #expect(ttsBody["response_format"] as? String == "pcm")
     #expect((ttsBody["model"] as? String) == "/audio/speech-test-model")
@@ -252,7 +245,20 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     let total = frames.all.reduce(0) { $0 + $1.pcm16.count }
     #expect(total == silentPCM(milliseconds: 200).count)
 
-    #expect(mock.requestCount == 4)
+    #expect(mock.requestCount == 3)
+
+    // The tool call and its immediate dispatched result are in the history the
+    // NEXT turn sends (issue #35: appended synchronously, turn already over).
+    mock.enqueue(f2ChatResponse(content: "Done."))
+    mock.enqueue(ttsPCM(milliseconds: 100))
+    try await provider.sendUserSpeech(utteranceID: UtteranceID("fg_1"), transcript: "And the tests?")
+    let followUp = try #require(mock.requests.count == 5 ? mock.requests[3] : nil)
+    let followUpMessages = try #require(followUp.bodyJSONObject?["messages"] as? [[String: Any]])
+    #expect(followUpMessages.count == 5)
+    #expect(followUpMessages[2]["tool_calls"] != nil)
+    #expect(followUpMessages[3]["role"] as? String == "tool")
+    #expect(followUpMessages[3]["content"] as? String == #"{"status":"dispatched"}"#)
+    #expect(followUpMessages.last?["content"] as? String == "And the tests?")
 }
 
 @Test func f2SendUserSpeechSkipsSttAndRunsTheTurn() async throws {
@@ -335,7 +341,10 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     // Wait until the turn is parked inside the delayed TTS exchange.
     let inFlight = await f2WaitUntil { mock.requestCount == 3 }
     #expect(inFlight)
-    guard case .userSpeechFinal(let utteranceID, _)? = events.all.last else {
+    guard case .userSpeechFinal(let utteranceID, _)? = events.all.last(where: {
+        if case .userSpeechFinal = $0 { return true }
+        return false
+    }) else {
         Issue.record("expected userSpeechFinal before truncation")
         return
     }
@@ -489,30 +498,44 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     })
 }
 
-@Test func f2ToolLoopIsBounded() async throws {
+@Test func f2ToolCallTurnNeverRunsASecondChatRound() async throws {
     let mock = MockHTTPTransport()
     let events = EventLog()
-    let provider = makeF2Provider(transport: mock, events: events, maxToolRounds: 2)
+    let frames = F2FrameLog()
+    let provider = makeF2Provider(transport: mock, events: events, frames: frames)
 
     try await provider.start(sessionID: SessionID("sess_alpha"), segmentID: SegmentID("seg_1"), board: TaskBoard())
-    mock.enqueue(sttResponse("Status?"))
-    for index in 1...3 {
-        mock.enqueue(f2ChatToolResponse(id: "call_\(index)", name: "get_status", arguments: #"{}"#))
-    }
+    mock.enqueue(sttResponse("Do two things."))
+    // One reply, two tool calls, no content: every call is answered, the
+    // canned acknowledgement is spoken, and the turn STOPS (issue #35).
+    mock.enqueue(f2ChatResponseBody(message: [
+        "tool_calls": [
+            [
+                "id": "call_a",
+                "type": "function",
+                "function": ["name": "start_task", "arguments": #"{"instruction":"first"}"#],
+            ],
+            [
+                "id": "call_b",
+                "type": "function",
+                "function": ["name": "update_task", "arguments": #"{"instruction":"second"}"#],
+            ],
+        ],
+    ]))
+    mock.enqueue(ttsPCM(milliseconds: 100))
 
-    do {
-        try await provider.sendUserAudio(silentPCM(milliseconds: 100))
-        Issue.record("expected toolLoopExceeded")
-    } catch let error as F2HTTPVoiceError {
-        #expect(error == .toolLoopExceeded(rounds: 2))
-    }
-    #expect(events.all.contains { event in
-        if case .error(let message) = event { return message.contains("tool loop exceeded") }
-        return false
-    })
+    try await provider.sendUserAudio(silentPCM(milliseconds: 100))
+
+    #expect(events.all.contains(.toolCall(name: "start_task", argumentsJSON: #"{"instruction":"first"}"#)))
+    #expect(events.all.contains(.toolResult(name: "start_task", status: "dispatched")))
+    #expect(events.all.contains(.toolCall(name: "update_task", argumentsJSON: #"{"instruction":"second"}"#)))
+    #expect(events.all.contains(.toolResult(name: "update_task", status: "dispatched")))
+    #expect(events.all.contains(.agentSpeechDelta(utteranceID: UtteranceID("spoken_1"), text: LocalSpokenText.english)))
+    #expect(events.all.contains(.turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: true)))
+    // Exactly STT + one chat + TTS: no round 2.
+    #expect(mock.requestCount == 3)
+    #expect(frames.all.count == 1)
 }
-
-// MARK: - Lifecycle: unified start, stop, notStarted
 
 @Test func f2ReentryStartsFreshEachTimeLikeTheUnifiedPathRequires() async throws {
     let mock = MockHTTPTransport()
@@ -610,9 +633,9 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     mock.enqueue(f2ChatToolResponse(
         id: "call_1",
         name: "start_task",
-        arguments: #"{"instruction":"Build the demo page."}"#
+        arguments: #"{"instruction":"Build the demo page."}"#,
+        content: "Starting the demo page now."
     ))
-    mock.enqueue(f2ChatResponse(content: "On it."))
     mock.enqueue(ttsPCM(milliseconds: 100))
 
     let utteranceID = try await provider.submitTypedUtterance("Please build the demo page.")
@@ -625,23 +648,25 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     #expect(events.all == [
         .connected(providerID: "f2-http"),
         .userSpeechFinal(utteranceID: UtteranceID("typed_1"), transcript: "Please build the demo page."),
+        .chatCompleted(utteranceID: UtteranceID("typed_1")),
+        .agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk),
+        .agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: "Starting the demo page now."),
+        .agentSpeechEnded(utteranceID: UtteranceID("typed_1")),
         .toolCall(name: "start_task", argumentsJSON: #"{"instruction":"Build the demo page."}"#),
         .toolResult(name: "start_task", status: "dispatched"),
-        .agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk),
-        .agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: "On it."),
-        .agentSpeechEnded(utteranceID: UtteranceID("typed_1")),
         .turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true),
     ])
+    // One chat round only (issue #35): chat + TTS, nothing else.
+    #expect(mock.requestCount == 2)
 }
 
 
 // MARK: - turnFinished: exactly one terminal event per turn (issue #34)
 
 /// Every failure mode still ends the turn with exactly one `turnFinished`
-/// (issue #34): STT error, empty STT text, chat error, tool-loop error, and a
-/// truncated reply — so a failed or silent turn can never leave the Floor
-/// stuck in `.thinking`. The success paths (spoke: true) are covered by the
-/// round-trip tests above.
+/// (issue #34): STT error, empty STT text, chat error, and a truncated reply —
+/// so a failed or silent turn can never leave the Floor stuck in `.thinking`.
+/// The success paths (spoke: true) are covered by the round-trip tests above.
 @Suite struct F2TurnFinishedTests {
 
     private func makeStartedProvider(
@@ -699,42 +724,6 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
             _ = try await provider.sendUserAudio(silentPCM(milliseconds: 500))
         }
         #expect(events.all.last == .turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: false))
-    }
-
-    @Test func toolLoopExceededEmitsTurnFinishedSpokeFalseAndThrows() async throws {
-        let mock = MockHTTPTransport()
-        let events = EventLog()
-        let frames = F2FrameLog()
-        var provider: F2HTTPVoiceProvider?
-        let log = events
-        let frameLog = frames
-        provider = F2HTTPVoiceProvider(
-            configuration: f2Configuration(maxToolRounds: 1),
-            transport: mock,
-            onEvent: { log.append($0) },
-            onAudioDelta: { frameLog.append($0) }
-        )
-        try await provider!.start(
-            sessionID: SessionID("sess_alpha"),
-            segmentID: SegmentID("seg_1"),
-            board: makeF2Board(["Alpha task"])
-        )
-        mock.enqueue(sttResponse("Keep starting tasks forever."))
-        // Round 1 and round 2 both answer with another tool call: the loop
-        // budget (1) is exhausted before any spoken content.
-        for round in 1...2 {
-            mock.enqueue(f2ChatToolResponse(
-                id: "call_\(round)",
-                name: "start_task",
-                arguments: #"{"instruction":"round \(round)"}"#
-            ))
-        }
-
-        await #expect(throws: (any Error).self) {
-            _ = try await provider!.sendUserAudio(silentPCM(milliseconds: 500))
-        }
-        #expect(events.all.last == .turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: false))
-        #expect(frames.all.isEmpty, "no audio streamed for the failed turn")
     }
 
     @Test func truncatedReplyEmitsTurnFinishedSpokeFalse() async throws {

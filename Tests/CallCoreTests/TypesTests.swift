@@ -74,6 +74,16 @@ import Foundation
     #expect(!held.isSettled(at: Timestamp(millisecondsSinceEpoch: 11_199)))
     #expect(held.isSettled(at: Timestamp(millisecondsSinceEpoch: 11_200)))
     #expect(held.isSettled(at: Timestamp(millisecondsSinceEpoch: 12_000)))
+
+    // Push-to-talk settle window (issue #35): zero — the dispatch is settled
+    // the instant it is held.
+    let immediate = HeldDispatch(
+        request: .startTask(instruction: "run tests", title: "Tests"),
+        turnID: TurnID("turn-1"),
+        heldAt: Timestamp(millisecondsSinceEpoch: 5_000),
+        settleWindowMilliseconds: 0
+    )
+    #expect(immediate.isSettled(at: Timestamp(millisecondsSinceEpoch: 5_000)))
 }
 
 // MARK: - Announcement durability (A4)

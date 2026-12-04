@@ -109,6 +109,12 @@ public final class EpochPlayer: @unchecked Sendable {
         streamIsOpen.store(false, ordering: .relaxed)
     }
 
+    /// The currently active epoch (0 = no utterance). Read from the render
+    /// callback and the control plane; written only by control.
+    public var currentEpoch: Int32 {
+        epochValue.load(ordering: .relaxed)
+    }
+
     // MARK: Consumer (real-time render callback)
 
     /// Fills `out[0..<count]` (Float32, mono, nominal range [-1, 1]) and
