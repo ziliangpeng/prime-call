@@ -153,6 +153,15 @@ public actor DaemonClient: DaemonClientProtocol {
 
     // MARK: - State
 
+    /// The PR2 voice envelope as a hidden custom message (issue #36): the
+    /// daemon's `steer` command has no `customMessage` field, so a voice-origin
+    /// steer delivers its envelope as an appended hidden custom message
+    /// immediately before the steer itself (S1: `append_custom_message` persists
+    /// in model context without starting a turn).
+    public static func envelopeMessage(_ envelope: String) -> HiddenCustomMessage {
+        HiddenCustomMessage(customType: "prime_call_voice_envelope", content: envelope)
+    }
+
     /// Sendable projection of a response envelope for in-actor waits: the raw JSON
     /// bytes cross the await; parsing back into `DaemonResponse` happens on the actor.
     struct WireResponse: Sendable {
@@ -367,11 +376,14 @@ public actor DaemonClient: DaemonClientProtocol {
 
     public func send(_ command: DaemonCommand) async throws {
         switch command {
-        case .prompt(let text):
-            _ = try await prompt(text)
-        case .followUp(let text):
-            _ = try await prompt(text, asFollowUp: true)
-        case .steer(let text):
+        case .prompt(let text, let envelope):
+            _ = try await prompt(text, hiddenContext: envelope.map(Self.envelopeMessage))
+        case .followUp(let text, let envelope):
+            _ = try await prompt(text, asFollowUp: true, hiddenContext: envelope.map(Self.envelopeMessage))
+        case .steer(let text, let envelope):
+            if let envelope {
+                try await appendCustomMessage(Self.envelopeMessage(envelope))
+            }
             _ = try await steer(text)
         case .abort:
             try await stop()

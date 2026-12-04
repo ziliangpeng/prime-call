@@ -8,6 +8,10 @@ import Foundation
 // show ZERO `InvariantChecker` violations on EVERY step (asserted inside
 // `CallHarness.step`), plus the scenario-specific final state and effect assertions.
 
+private func voiceEnvelope(_ transcript: String, instruction: String? = nil) -> String? {
+    CallPrompts.voiceEnvelope(origin: .voice, transcript: transcript, autonomy: .askBeforeWrite, instruction: instruction)
+}
+
 private func ts(_ ms: Int64) -> Timestamp {
     Timestamp(millisecondsSinceEpoch: ms)
 }
@@ -80,7 +84,7 @@ private func ts(_ ms: Int64) -> Timestamp {
         let commands = daemonCommands(in: h.effectsLog)
         #expect(commands.count == 1)
         #expect(commands[0].turnID == TurnID("turn-1"))
-        #expect(commands[0].command == .prompt(text: "Summarize the deploy notes please"))
+        #expect(commands[0].command == .prompt(text: "Summarize the deploy notes please", envelope: voiceEnvelope("Summarize the deploy notes please")))
 
         // I13: zero abort commands on mode exit.
         #expect(!h.effectsLog.contains { eff in
@@ -191,7 +195,7 @@ private func ts(_ ms: Int64) -> Timestamp {
         let typed = "Please also run the linter."
         let commands = daemonCommands(in: h.effectsLog)
         #expect(commands.count == 1)
-        #expect(commands[0].command == .prompt(text: typed))
+        #expect(commands[0].command == .prompt(text: typed, envelope: nil))
 
         // The typed task ran in the background and its final was spoken in Voice
         // Mode like any other content.

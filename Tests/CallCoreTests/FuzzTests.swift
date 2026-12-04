@@ -240,7 +240,19 @@ struct FuzzRuntime {
     /// had in flight (decided from the Floor), so the world cancels the
     /// active turn's pending replies when it sees the cancel effect.
     private mutating func pushToTalkPress() {
-        enqueue(at: clockMs, .ui(.pushToTalkPressed))
+        // The played position of the interrupted utterance at press time
+        // (issue #36): unknown when nothing is on the air, otherwise the
+        // harness's honest played counter — sometimes past the 1 s
+        // re-offer threshold, sometimes below it.
+        let played: Int64?
+        if harness.playingUtterance != nil, rng.chance(3, 4) {
+            played = rng.chance(1, 2)
+                ? rng.ms(in: 1_200...8_000)
+                : rng.ms(in: 0...900)
+        } else {
+            played = nil
+        }
+        enqueue(at: clockMs, .ui(.pushToTalkPressed(interruptPlayedMilliseconds: played)))
         enqueue(at: clockMs + rng.ms(in: 60...1_200), .ui(.pushToTalkReleased))
     }
 
@@ -600,9 +612,9 @@ struct FuzzRuntime {
             arguments = ("update_task", #"{"instruction": "also \#(transcript)"}"#)
         case 45..<50:
             arguments = ("cancel_task", "{}")
-        case 50..<60:
-            arguments = (rng.chance(1, 2) ? "get_status" : "ask_about_result", "{}")
         default:
+            // The status tools are gone (issue #36): the provider either
+            // dispatches work or answers directly from the live board.
             arguments = ("", "")
         }
         var spoke = false

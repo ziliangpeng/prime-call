@@ -48,6 +48,9 @@ actor FakeTextDaemon: TextDaemonService {
     /// proves a typed message carried no voice envelope, I12).
     private(set) var promptHiddenContexts: [DaemonClient.HiddenCustomMessage?] = []
     private(set) var steerCalls: [String] = []
+    /// The hidden custom message appended before each steer, when one was
+    /// carried (issue #36: the voice envelope of a voice-origin steer).
+    private(set) var appendedCustomMessages: [DaemonClient.HiddenCustomMessage] = []
     private(set) var stopCount = 0
     private(set) var attachCalls: [String] = []
     private(set) var detachCount = 0
@@ -169,6 +172,12 @@ actor FakeTextDaemon: TextDaemonService {
     func steer(_ text: String) async throws -> DaemonResponse {
         steerCalls.append(text)
         return Self.successResponse("steer")
+    }
+
+    func appendCustomMessage(_ message: DaemonClient.HiddenCustomMessage) async throws {
+        // Records only: a hidden custom message is display: false and starts
+        // no daemon turn (S1), so the fake emits nothing (issue #36 review N4).
+        appendedCustomMessages.append(message)
     }
 
     func stop() async throws {

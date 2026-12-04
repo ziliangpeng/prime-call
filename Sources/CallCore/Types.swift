@@ -431,10 +431,27 @@ public struct TaskBoard: Equatable, Sendable, Codable {
 
 /// A foreground tool dispatch held for the settle window (A4, I10). Only
 /// `start_task` and `update_task` are ever held — `cancel_task` dispatches
-/// immediately.
+/// immediately. `updateTask` carries an explicit target task id when the model
+/// gave one or a running/created task existed at hold time; `nil` otherwise —
+/// the idle path creates its task at dispatch time, so no task id is burned on
+/// a hold that may still be voided (issue #36).
 public enum DispatchRequest: Equatable, Sendable, Codable {
     case startTask(instruction: String, title: String?)
-    case updateTask(taskID: TaskID, instruction: String)
+    case updateTask(taskID: TaskID?, instruction: String)
+}
+
+/// One dispatched daemon turn awaiting its `turnStarted` (issue #36): the
+/// reducer's provenance `turnID` and the task the turn was dispatched for, in
+/// dispatch order. Popped (FIFO) by `turnStarted(wokenBy: .userTurn)` to
+/// attribute the daemon's turn to its task.
+public struct DispatchedTurnTask: Equatable, Sendable, Codable {
+    public let turnID: TurnID
+    public let taskID: TaskID?
+
+    public init(turnID: TurnID, taskID: TaskID?) {
+        self.turnID = turnID
+        self.taskID = taskID
+    }
 }
 
 /// The held-dispatch slot of `VoiceCore` (A4): at most one held dispatch at a time.
@@ -447,6 +464,11 @@ public struct HeldDispatch: Equatable, Sendable, Codable {
     public let request: DispatchRequest
     /// User provenance (I7): the turn this dispatch traces back to.
     public let turnID: TurnID
+    /// The verbatim speech-to-text transcript of the utterance that produced
+    /// this dispatch (issue #36): the `Heard:` line of the voice envelope sent
+    /// with the daemon command. Empty when there is no transcript (F1 spoken
+    /// turns today).
+    public let transcript: String
     public let heldAt: Timestamp
     /// The settle window this dispatch waits out (issue #35): zero in
     /// push-to-talk, `settleWindowMilliseconds` in hands-free.
@@ -455,11 +477,13 @@ public struct HeldDispatch: Equatable, Sendable, Codable {
     public init(
         request: DispatchRequest,
         turnID: TurnID,
+        transcript: String = "",
         heldAt: Timestamp,
         settleWindowMilliseconds: Int64 = HeldDispatch.settleWindowMilliseconds
     ) {
         self.request = request
         self.turnID = turnID
+        self.transcript = transcript
         self.heldAt = heldAt
         self.settleWindowMilliseconds = settleWindowMilliseconds
     }

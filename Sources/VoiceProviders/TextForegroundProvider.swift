@@ -87,8 +87,9 @@ public enum TextForegroundError: Error, Equatable, CustomStringConvertible {
 
 // MARK: - Intent tools
 
-/// The five foreground user-intent tools (requirements A3) in Chat Completions
-/// wire shape. Tool *names* come from `RealtimeIntentTools` so the two providers
+/// The three foreground user-intent tools (requirements A3, issue #36) in Chat
+/// Completions wire shape. Status questions need no tool: the system message
+/// carries the live TaskBoard, refreshed before every chat request. Tool *names* come from `RealtimeIntentTools` so the two providers
 /// can never drift; the foreground voice never speaks raw daemon verbs.
 public enum ChatIntentTools {
     /// Chat Completions tool schemas for the request `tools` array.
@@ -145,25 +146,6 @@ public enum ChatIntentTools {
                 RealtimeIntentTools.cancelTask,
                 "Cancel the current background task. Use when the user clearly asks to cancel the running task, not just to stop speaking. Returns immediately with a dispatched status.",
                 parameters: emptyObject
-            ),
-            tool(
-                RealtimeIntentTools.getStatus,
-                "Ask for the current status of the attached session's tasks. Returns immediately with a dispatched status.",
-                parameters: emptyObject
-            ),
-            tool(
-                RealtimeIntentTools.askAboutResult,
-                "Ask a quick question about a finished task's result without starting new work. Returns immediately with a dispatched status.",
-                parameters: .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "question": .object([
-                            "type": .string("string"),
-                            "description": .string("The question about the finished task's result."),
-                        ]),
-                    ]),
-                    "required": .array([.string("question")]),
-                ])
             ),
         ]
     }
@@ -500,6 +482,10 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
     /// Conversation history for the live segment: `[0]` is the system message
     /// (PR1 instructions + catch-up board); user/assistant/tool messages follow.
     private var conversation: [RealtimeJSON] = []
+    /// The latest TaskBoard (issue #36): the system message is rebuilt from it
+    /// on every board update, so status questions are answered from the live
+    /// board.
+    private var currentBoard: TaskBoard = TaskBoard()
     private var sessionReady = false
     /// Utterances truncated while their turn was still in flight: pending speech
     /// for them is suppressed (there is no audio to flush in typed mode).
@@ -553,6 +539,7 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
     /// with the fresh catch-up board injected (the `< 50 ms` TaskBoard from
     /// `SessionCore`) and emits `connected`.
     public func start(sessionID: SessionID, segmentID: SegmentID, board: TaskBoard) async throws {
+        currentBoard = board
         conversation = [
             .object([
                 "role": .string("system"),
@@ -562,6 +549,30 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
         truncatedUtterances.removeAll()
         sessionReady = true
         onEvent(.connected(providerID: Self.providerIdentifier))
+    }
+
+    /// The live TaskBoard changed (issue #36): the system message is rebuilt
+    /// from the fresh board, so every later chat request answers status
+    /// questions from the current state.
+    public func boardUpdated(board: TaskBoard) async {
+        currentBoard = board
+        guard sessionReady, !conversation.isEmpty else { return }
+        conversation[0] = .object([
+            "role": .string("system"),
+            "content": .string(systemPromptText(board: board)),
+        ])
+    }
+
+    /// A delivered announcement (issue #36): its actually-spoken text becomes
+    /// an assistant message in the conversation, so later turns can refer to
+    /// what the agent said aloud. The announcement itself never touches the
+    /// history (I7); only the delivered text does.
+    public func announcementSpoken(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async {
+        guard sessionReady, !text.isEmpty else { return }
+        conversation.append(.object([
+            "role": .string("assistant"),
+            "content": .string(text),
+        ]))
     }
 
     /// Ends the segment locally: clears the conversation and emits a clean
@@ -743,7 +754,7 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
         configuration.instructions + "\n\n" + ForegroundSpeechDigest.boardText(board)
     }
 
-    /// Drives one user turn: request with the five intent tools; tool calls are
+    /// Drives one user turn: request with the three intent tools; tool calls are
     /// answered immediately with `{"status": "dispatched"}` (I9) and echoed into
     /// history, then the model is asked again for its spoken acknowledgement,
     /// bounded by `maxToolRounds`.
@@ -753,7 +764,7 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
     /// cancel the emission belongs to `cancelCurrentTurn` (immediate); this
     /// body stays silent for a superseded generation.
     /// Drives one user turn (issue #35: no chat round 2): ONE request with the
-    /// five intent tools. Tool calls are answered immediately with
+    /// three intent tools. Tool calls are answered immediately with
     /// `{"status": "dispatched"}` (I9) and appended to the history
     /// synchronously, then the turn stops — the spoken acknowledgement is the
     /// round-1 reply's own `content`, or a local canned line in the
@@ -871,3 +882,5 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
     static let announcementInstructions =
         "You are the announcement voice of a foreground assistant. Speak exactly the following text, verbatim, in the user's language, and say nothing else."
 }
+
+extension TextForegroundProvider: LiveContextForegroundVoice {}

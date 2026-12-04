@@ -207,6 +207,47 @@ private func unsolicited(_ distillation: Distillation) -> (trigger: String, text
         #expect(speakable(result)?.kind == .final)
     }
 
+    @Test func userTurnFinalForACompletedTaskStaysFinalWithAQueuedFollowUp() {
+        // Issue #36: the attributed task completed, but another task is still
+        // queued — the finished task's word is a durable final, not a
+        // milestone demoted by the queued follow-up.
+        var distiller = WorkerDistiller()
+        let state = makeSession(tasks: [
+            runningTask("task-1", phase: .completed),
+            runningTask("task-2", phase: .created),
+        ])
+        distiller.distill(
+            .turnStarted(turnID: TurnID("t1"), wokenBy: .userTurn(turnID: TurnID("u1"))),
+            session: state
+        )
+        distiller.attribute(turnID: TurnID("t1"), taskID: TaskID("task-1"))
+        let result = distiller.distill(
+            .turnEnded(turnID: TurnID("t1"), finalText: "Task one is done."),
+            session: state
+        )
+        let announcement = speakable(result)
+        #expect(announcement?.kind == .final)
+        #expect(announcement?.taskID == TaskID("task-1"))
+    }
+
+    @Test func userTurnProgressForAStillRunningAttributedTaskDistillsMilestone() {
+        var distiller = WorkerDistiller()
+        let state = makeSession(tasks: [
+            runningTask("task-1", phase: .running),
+            runningTask("task-2", phase: .completed),
+        ])
+        distiller.distill(
+            .turnStarted(turnID: TurnID("t1"), wokenBy: .userTurn(turnID: TurnID("u1"))),
+            session: state
+        )
+        distiller.attribute(turnID: TurnID("t1"), taskID: TaskID("task-1"))
+        let result = distiller.distill(
+            .turnEnded(turnID: TurnID("t1"), finalText: "Step 2 of 5 done."),
+            session: state
+        )
+        #expect(speakable(result)?.kind == .milestone)
+    }
+
     @Test func trackedChildWakeWithoutRunningTaskDistillsFinal() {
         var distiller = WorkerDistiller()
         let state = makeSession(
@@ -686,6 +727,64 @@ private func unsolicited(_ distillation: Distillation) -> (trigger: String, text
         var scheduler = makeScheduler(floorOpenedAt: ts(0))
         var queue = SpeechQueue()
         #expect(scheduler.interrupt(utteranceID: UtteranceID("nope"), queue: &queue) == .notInQueue)
+    }
+
+    // MARK: Interrupt re-offer threshold (issue #36)
+
+    @Test func interruptAfterMoreThanOneSecondPlayedNeverReoffers() {
+        var scheduler = makeScheduler(floorOpenedAt: ts(0))
+        var queue = SpeechQueue()
+        enqueue(&scheduler, &queue, id: "f1", kind: .final, text: "The build finished. 42 tests passed.", at: ts(0))
+        _ = scheduler.nextGrant(queue: &queue, now: ts(700))
+
+        let outcome = scheduler.interrupt(
+            utteranceID: UtteranceID("f1"),
+            queue: &queue,
+            playedMilliseconds: 1_001
+        )
+        #expect(outcome == .interruptedNoReoffer(utteranceID: UtteranceID("f1")))
+        #expect(queue.announcements.first?.delivery == .partial)
+        // The partial stays in the queue as an audit record (I5) and is never
+        // re-granted, however long the floor stays open.
+        scheduler.floorChanged(to: .open, at: ts(5_000))
+        #expect(scheduler.nextGrant(queue: &queue, now: ts(1_000_000)) == nil)
+    }
+
+    @Test func interruptAtOrBelowOneSecondPlayedStillReoffers() {
+        var scheduler = makeScheduler(floorOpenedAt: ts(0))
+        var queue = SpeechQueue()
+        enqueue(&scheduler, &queue, id: "f1", kind: .final, text: "The build finished. 42 tests passed.", at: ts(0))
+        _ = scheduler.nextGrant(queue: &queue, now: ts(700))
+
+        // Exactly 1 s is not "more than 1 s": the reminder is re-offered.
+        let atThreshold = scheduler.interrupt(
+            utteranceID: UtteranceID("f1"),
+            queue: &queue,
+            playedMilliseconds: 1_000
+        )
+        #expect(atThreshold == .reoffered(utteranceID: UtteranceID("f1"), reminderText: "The build finished."))
+        // So is any shorter position, and an unknown one (typed runs).
+        _ = scheduler.nextGrant(queue: &queue, now: ts(100_000))
+        let shortPlayed = scheduler.interrupt(utteranceID: UtteranceID("f1"), queue: &queue, playedMilliseconds: 200)
+        #expect(shortPlayed == .reoffered(utteranceID: UtteranceID("f1"), reminderText: "The build finished."))
+        _ = scheduler.nextGrant(queue: &queue, now: ts(200_000))
+        let unknownPlayed = scheduler.interrupt(utteranceID: UtteranceID("f1"), queue: &queue)
+        #expect(unknownPlayed == .reoffered(utteranceID: UtteranceID("f1"), reminderText: "The build finished."))
+    }
+
+    @Test func lateInterruptOfAReofferDropsTheReminderForGood() {
+        var scheduler = makeScheduler(floorOpenedAt: ts(0))
+        var queue = SpeechQueue()
+        enqueue(&scheduler, &queue, id: "f1", kind: .final, text: "The cluster is down. Recovery started.", at: ts(0))
+        _ = scheduler.nextGrant(queue: &queue, now: ts(700))
+        // First interrupt: little played, a reminder is armed.
+        _ = scheduler.interrupt(utteranceID: UtteranceID("f1"), queue: &queue, playedMilliseconds: 100)
+        // The reminder is granted again, then interrupted late.
+        _ = scheduler.nextGrant(queue: &queue, now: ts(100_000))
+        let late = scheduler.interrupt(utteranceID: UtteranceID("f1"), queue: &queue, playedMilliseconds: 3_000)
+        #expect(late == .interruptedNoReoffer(utteranceID: UtteranceID("f1")))
+        scheduler.floorChanged(to: .open, at: ts(200_000))
+        #expect(scheduler.nextGrant(queue: &queue, now: ts(1_000_000)) == nil)
     }
 
     // MARK: Liveness backoff (A4: 25 s -> 60 s -> 120 s, max 2 consecutive)

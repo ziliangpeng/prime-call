@@ -555,7 +555,7 @@ private func waitUntil(
     let body = try #require(request.bodyJSONObject)
     #expect(body["model"] as? String == "chat-test")
     #expect(toolNames(of: body) == [
-        "start_task", "update_task", "cancel_task", "get_status", "ask_about_result",
+        "start_task", "update_task", "cancel_task",
     ])
 
     let sentMessages = messages(of: body)
@@ -675,13 +675,11 @@ private func waitUntil(
     #expect(mock.requestCount == 1)
 }
 
-@Test func allFiveIntentToolsEmitToolCallEvents() async throws {
+@Test func allThreeIntentToolsEmitToolCallEvents() async throws {
     let cases: [(name: String, arguments: String)] = [
         ("start_task", #"{"instruction":"Do the thing."}"#),
         ("update_task", #"{"instruction":"Also add tests."}"#),
         ("cancel_task", #"{}"#),
-        ("get_status", #"{}"#),
-        ("ask_about_result", #"{"question":"Did it pass?"}"#),
     ]
     for testCase in cases {
         let mock = MockHTTPTransport()
@@ -700,6 +698,90 @@ private func waitUntil(
     }
 }
 
+
+// MARK: - Live context: board updates + delivered announcements (issue #36)
+
+@Test func boardUpdatedRebuildsTheSystemMessageForTheNextRequest() async throws {
+    let mock = MockHTTPTransport()
+    let events = EventLog()
+    let provider = makeTextProvider(transport: mock, events: events)
+
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeTextBoard(["Alpha task"])
+    )
+    // The board changes (a task completed): the NEXT chat request must carry
+    // the fresh board in its system message.
+    var updated = makeTextBoard(["Alpha task"])
+    updated.entries[0] = TaskBoardEntry(
+        taskID: TaskID("task_0"),
+        title: "Alpha task",
+        summary: "All done.",
+        phase: .completed
+    )
+    await provider.boardUpdated(board: updated)
+
+    mock.enqueue(chatResponse(content: "Anything else?"))
+    try await provider.submitTypedUtterance("What is left?")
+
+    let request = try #require(mock.requests.last)
+    let sentMessages = messages(of: request.bodyJSONObject ?? [:])
+    let systemText = try #require(sentMessages.first?["content"] as? String)
+    #expect(systemText.contains("All done."))
+    #expect(systemText.contains("completed"))
+    #expect(!systemText.contains("Summary for Alpha task."))
+}
+
+@Test func boardUpdatedBeforeStartIsIgnoredSafely() async {
+    let mock = MockHTTPTransport()
+    let events = EventLog()
+    let provider = makeTextProvider(transport: mock, events: events)
+    // No live segment: a late board update changes nothing and throws nothing.
+    await provider.boardUpdated(board: makeTextBoard(["Late"]))
+    #expect(mock.requestCount == 0)
+}
+
+@Test func announcementSpokenAppendsAnAssistantMessageWithTheSpokenText() async throws {
+    let mock = MockHTTPTransport()
+    let events = EventLog()
+    let provider = makeTextProvider(transport: mock, events: events)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeTextBoard(["Alpha task"])
+    )
+    mock.enqueue(chatResponse(content: "On it."))
+    try await provider.submitTypedUtterance("Run the suite")
+    #expect(mock.requestCount == 1)
+
+    // A delivered announcement (I4): its actually-spoken text — the digest,
+    // not the raw worker text — becomes an assistant message in the history.
+    await provider.announcementSpoken(
+        utteranceID: UtteranceID("utt-9"),
+        text: "The suite passed.",
+        kind: .final
+    )
+
+    mock.enqueue(chatResponse(content: "Great."))
+    try await provider.submitTypedUtterance("Nice")
+    let request = try #require(mock.requests.last)
+    let sentMessages = messages(of: request.bodyJSONObject ?? [:])
+    // system, user (1), assistant tool echo..., announcement, user (2) — the
+    // announcement sits before the newest user message.
+    #expect(sentMessages.count >= 3)
+    let roles = sentMessages.map { $0["role"] as? String }
+    #expect(roles.contains("assistant"))
+    let announcementMessage = sentMessages.first { message in
+        (message["role"] as? String) == "assistant"
+            && (message["content"] as? String) == "The suite passed."
+    }
+    #expect(announcementMessage != nil)
+    // The announcement text is what the NEXT turn's context carries.
+    let lastUserIndex = try #require(sentMessages.lastIndex { ($0["role"] as? String) == "user" })
+    let announcementIndex = try #require(sentMessages.firstIndex { ($0["content"] as? String) == "The suite passed." })
+    #expect(announcementIndex < lastUserIndex)
+}
 
 // MARK: - speak: tools disabled, out-of-band (I7)
 

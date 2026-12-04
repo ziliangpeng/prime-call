@@ -29,6 +29,10 @@ public protocol TextDaemonService: Sendable {
         hiddenContext: DaemonClient.HiddenCustomMessage?
     ) async throws -> DaemonResponse
     func steer(_ text: String) async throws -> DaemonResponse
+    /// Appends a hidden (`display: false`) custom message to the session
+    /// transcript (issue #36): the delivery path for a voice-origin steer's
+    /// envelope, which the `steer` command itself cannot carry.
+    func appendCustomMessage(_ message: DaemonClient.HiddenCustomMessage) async throws
     /// Stop Worker (P6): `abort_and_clear_queue` + `resume_queue`.
     func stop() async throws
 

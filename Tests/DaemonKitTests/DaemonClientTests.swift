@@ -772,9 +772,9 @@ private func attachScript(
     try await client.connect()
     _ = try await client.attach(to: "session-alpha")
 
-    try await client.send(.prompt(text: "Plain prompt"))
-    try await client.send(.followUp(text: "Follow-up while running"))
-    try await client.send(.steer(text: "Steer mid-turn"))
+    try await client.send(.prompt(text: "Plain prompt", envelope: nil))
+    try await client.send(.followUp(text: "Follow-up while running", envelope: "voice envelope"))
+    try await client.send(.steer(text: "Steer mid-turn", envelope: "voice envelope"))
 
     let mapped = await waitUntil {
         let verbs = server.received().map(\.type)

@@ -42,14 +42,28 @@
 
 - **Client arbitration**: `CallCoordinator` alone owns the Floor. The server never auto-creates a response.
   Announcement responses (`speak`) run with tools disabled (`tools: none`).
-- **Foreground tools = user intents** (5 tools; never raw daemon verbs):
+- **Foreground tools = user intents** (3 tools, issue #36; never raw daemon verbs):
   - `start_task(instruction, title)` → `prompt` (Idle) or `follow_up` (Running)
-  - `update_task(instruction)` → `prompt` (Idle) or `steer` (Running)
+  - `update_task(instruction)` → `prompt` (Idle, creating a task at dispatch time) or `steer` (Running)
   - `cancel_task()` → no-op (Idle) or `abort_and_clear_queue` + `resume_queue` (Running, resolved by S1)
-  - `get_status()` → returns TaskBoard + undelivered announcements
-  - `ask_about_result(question)` → `start_side_question` with `side_question_event` frames (proved by S1;
-    `previousTurns` optional)
+  - No status tool: the system message carries the live TaskBoard, rebuilt before every chat request
+    (issue #36), so status questions are answered directly from it. `ask_about_result` returns when the
+    side-question seam is actually wired.
   - Every tool returns immediately (`{"status": "dispatched"}`); tools never block on the Background Agent.
+- **Worker contract wiring** (issue #36):
+  - Voice-origin `prompt` / `follow_up` carry the PR2 envelope as hidden context (`customMessage`,
+    `display: false`); a voice-origin `steer` appends it as a hidden custom message first
+    (`append_custom_message`, S1-verified). Typed messages never carry it (I12).
+  - The foreground system message is rebuilt from the live TaskBoard on every board update, pushed by the
+    coordinator right before every user-speech submission.
+  - Each delivered announcement is appended to the conversation as an assistant message with the text
+    actually spoken (digested, a re-offer's reminder included) — the sidecar voice-only record carries the
+    same text.
+  - Task attribution: dispatched turns enter a FIFO (`turnID → taskID`) popped by `turnStarted(wokenBy:
+    .userTurn)`; unsolicited (heartbeat) and child-wake turns never change task phases; the abort that
+    cleared the daemon queue aborts every still-queued task and voids their announcements.
+  - An explicit push-to-talk interrupt after >1 s of a durable announcement's audio marks it `partial`
+    with no re-offer — the user heard enough.
 - **Provider priority (`pc-001`)**:
   - M5 first voice engine = **F1 (OpenAI-Realtime dialect only, client-arbitrated)**, gated by **Spike S2**
     (7 pass checks). If S2 fails any check, **F2 (HTTP STT + Fast LLM + Streaming TTS)** becomes the M5
@@ -76,7 +90,9 @@
   - Open floor ≥ 700 ms before starting an announcement; 4 s quiet window after dispatch ack.
   - Milestones: ≥ 12 s spacing per task (coalesce latest), ≤ 2 sentences / ≤ 6 s, 20 s speech TTL (kept in UI).
   - Liveness: 25 s → 60 s → 120 s backoff while running, max 2 consecutive without new content.
-  - Durable (`final` / `error`): never expire; interrupted finals mark `partial` and re-offer in ≤ 1 sentence.
+  - Durable (`final` / `error`): never expire; interrupted finals mark `partial` and re-offer in ≤ 1
+    sentence — except after an explicit push-to-talk interrupt with >1 s of the announcement actually
+    played (issue #36): the user heard enough, so it stays `partial` with no re-offer.
 - **Grant protocol**: `delivered` is set ONLY on `playback_drained` (never on `utt_generated`).
 - **Dispatch settle window**: hold `start_task` / `update_task` for 1.2 s after tool call in hands-free
   input; if user resumes speaking within 1.2 s, void the dispatch (`superseded`). In push-to-talk the window

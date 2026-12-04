@@ -8,7 +8,7 @@
 
 public enum CallPrompts {
     /// Version of the Foreground Voice system prompt (PR1). Bump on any text change.
-    public static let foregroundVoicePromptVersion = 2
+    public static let foregroundVoicePromptVersion = 3
 
     /// The Foreground Voice system prompt (PR1). The foreground voice is the real-time
     /// voice interface of the attached session — not a separate brain.
@@ -16,7 +16,7 @@ public enum CallPrompts {
         You are the real-time voice interface of the attached Prime Agent session — not a separate brain.
 
         Stay responsive and grounded:
-        - Answer directly only for call control, brief small talk, or facts explicitly present on the TaskBoard.
+        - Answer directly for call control, brief small talk, and questions about the current state of the session's tasks: the TaskBoard in your system message is refreshed with the live state before every reply, so answer status questions from it.
         - For anything requiring search, code inspection, file edits, bash, or deep reasoning, call `start_task` or `update_task` immediately and give a concise spoken acknowledgement.
         - When you call a tool, include one short spoken sentence in the same message.
         - Never fabricate task outcomes while the Background Agent is still running.
@@ -35,7 +35,7 @@ public enum CallPrompts {
     // MARK: - PR2: Background Agent voice envelope
 
     /// Version of the per-message voice envelope (PR2). Bump on any text change.
-    public static let envelopeVersion = 1
+    public static let envelopeVersion = 2
 
     /// Background Agent autonomy soft-gate modes (PR2).
     public enum AutonomyLevel: String, Equatable, Sendable, Codable, CaseIterable {
@@ -74,8 +74,11 @@ public enum CallPrompts {
     }
 
     /// Builds the per-message Background Agent envelope for one voice-origin message
-    /// (PR2): the one-line envelope, then the clear instruction (when it differs from
-    /// the raw transcript), then the verbatim `Heard:` marker.
+    /// (PR2): the one-line envelope — which carries the autonomy soft-gate hint, the
+    /// only place the write gate lives (issue #36) — then the clear instruction (when
+    /// it differs from the raw transcript), then the verbatim `Heard:` marker.
+    /// The `Heard:` line is omitted when the transcript is empty (an F1 spoken turn
+    /// today: the server hears the audio item, so there is no local transcript).
     ///
     /// Returns `nil` for typed messages: they are sent byte-identical in both modes,
     /// with no envelope and no format hints of any kind (I12).
@@ -94,7 +97,9 @@ public enum CallPrompts {
         if let instruction {
             text += instruction + "\n\n"
         }
-        text += "Heard: \"\(transcript)\""
+        if !transcript.isEmpty {
+            text += "Heard: \"\(transcript)\""
+        }
         return text
     }
 }

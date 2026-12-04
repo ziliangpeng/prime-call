@@ -330,7 +330,7 @@ public enum InvariantChecker {
 
         // I12: Pure typed input — composer messages are sent byte-identical in both
         // modes with no voice envelope: a composerSubmitted never emits foreground
-        // voice effects.
+        // voice effects, and the daemon command it dispatches carries no envelope.
         if case .ui(.composerSubmitted) = event.event {
             let touchesForeground = effects.contains { eff in
                 switch eff {
@@ -345,6 +345,23 @@ public enum InvariantChecker {
                     invariant: .i12,
                     message: "Typed composerSubmitted emitted foreground voice effect"
                 ))
+            }
+            for eff in daemonCommands {
+                if case .daemonCommand(_, let command) = eff {
+                    let envelope: String?
+                    switch command {
+                    case .prompt(_, let hidden), .followUp(_, let hidden), .steer(_, let hidden):
+                        envelope = hidden
+                    case .abort:
+                        envelope = nil
+                    }
+                    if envelope != nil {
+                        violations.append(.init(
+                            invariant: .i12,
+                            message: "Typed composerSubmitted dispatched a daemon command with a voice envelope"
+                        ))
+                    }
+                }
             }
         }
 
