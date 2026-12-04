@@ -459,6 +459,12 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         /// The first complete sentence already left for TTS.
         var cutFired = false
         var assistantMessageIndex: Int?
+        /// Speech events were emitted for this turn (PR #41 review nit 1:
+        /// every exit path after this point must end the utterance exactly
+        /// once, or the Floor stays `.agent` with a cancelled watchdog).
+        var speechStarted = false
+        /// The turn's one `agentSpeechEnded` was emitted.
+        var endedEmitted = false
     }
 
     private var turnSpeech: TurnSpeech?
@@ -980,22 +986,26 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             }
             guard turnGeneration == generation else { return }
             // One end-of-stream for the whole reply, whatever the piece count.
-            if spoke {
-                onEvent(.agentSpeechEnded(utteranceID: utteranceID))
-            }
+            emitEndOfSpeechIfNeeded(utteranceID: utteranceID)
         } catch is CancellationError {
             // A cancelled task: the cancel already emitted the terminal
             // event and closed the history (the generation check keeps this
             // exactly-once even when the cancellation raced a real failure).
             appendMissingToolResults()
             if turnGeneration == generation {
-                onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
+                emitEndOfSpeechIfNeeded(utteranceID: utteranceID)
+                onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke || turnSpeechDidStart()))
             }
             throw CancellationError()
         } catch {
+            // A failed turn whose speech already started still ends the
+            // utterance (PR #41 review nit 1): without the end-of-stream the
+            // FIFO never drains and the Floor stays `.agent` — a silent
+            // "Speaking" pill until the user interrupts.
             appendMissingToolResults()
             if turnGeneration == generation {
-                onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
+                emitEndOfSpeechIfNeeded(utteranceID: utteranceID)
+                onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke || turnSpeechDidStart()))
             }
             throw error
         }
@@ -1128,6 +1138,9 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                     started = true
                     if generation != nil {
                         currentTurnSpoke = true
+                        if turnSpeech?.utteranceID == utteranceID {
+                            turnSpeech?.speechStarted = true
+                        }
                     }
                     if emitStart {
                         onEvent(.agentSpeechStarted(utteranceID: utteranceID, kind: kind))
@@ -1154,6 +1167,14 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             return .superseded
         } catch {
             if Task.isCancelled { return .superseded }
+            if started, generation == nil {
+                // An announcement whose body failed mid-stream: end the
+                // utterance so the playback FIFO drains (PR #41 review nit
+                // 1); the coordinator's `speakFailed` recovers the grant
+                // (issue #34). Turn pieces leave this to `runTurn`, which
+                // owns the reply's one end-of-stream.
+                onEvent(.agentSpeechEnded(utteranceID: utteranceID))
+            }
             let error = Self.ttsStreamError(error)
             onEvent(.error(message: "\(error)"))
             throw error
@@ -1197,6 +1218,25 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             return .httpFailure(stage: "tts", status: failure.status, detail: failure.detail)
         }
         return .transportFailed(stage: "tts", why: "\(error)")
+    }
+
+    /// The turn's one `agentSpeechEnded`, emitted on EVERY exit path once
+    /// speech started (PR #41 review nit 1): a chat or TTS stream failure
+    /// after the first audio chunk would otherwise leave the Floor in
+    /// `.agent` with the watchdog already cancelled and the playback FIFO
+    /// never draining. Exactly once per utterance via `endedEmitted`.
+    private func emitEndOfSpeechIfNeeded(utteranceID: UtteranceID) {
+        guard turnSpeech?.utteranceID == utteranceID,
+              turnSpeech?.speechStarted == true,
+              turnSpeech?.endedEmitted != true else { return }
+        turnSpeech?.endedEmitted = true
+        onEvent(.agentSpeechEnded(utteranceID: utteranceID))
+    }
+
+    /// Whether the current turn's speech events were emitted (for the
+    /// `turnFinished(spoke:)` of the error exits).
+    private func turnSpeechDidStart() -> Bool {
+        turnSpeech?.speechStarted == true
     }
 
     /// Trims the interrupted turn's assistant history to the heard prefix

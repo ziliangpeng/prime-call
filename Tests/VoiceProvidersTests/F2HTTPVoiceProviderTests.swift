@@ -1276,6 +1276,92 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
         #expect(events.all.last == .agentSpeechEnded(utteranceID: UtteranceID("u_ann")))
     }
 
+    // MARK: Stream failures after speech started (PR #41 review nit 1)
+
+    /// A TTS stream failure AFTER the first audio chunk must still end the
+    /// utterance exactly once: without the end-of-stream the playback FIFO
+    /// never drains, `playbackDrained` never fires, and the Floor stays
+    /// `.agent` with its watchdog already cancelled — a silent "Speaking"
+    /// pill until the user interrupts.
+    @Test func ttsStreamFailureMidBodyEndsTheUtteranceAndReopensTheFloor() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events, frames: frames)
+
+        mock.enqueueStreamChunks([sseDelta(content: "Speaking now."), sseDone()])
+        // First chunk (100 ms) delivered, then the body fails mid-stream.
+        mock.enqueueStreamChunksThenFailure(
+            [silentPCM(milliseconds: 100)],
+            error: URLError(.notConnectedToInternet)
+        )
+
+        do {
+            try await provider.submitTypedUtterance("Hello?")
+            Issue.record("expected the TTS failure to throw")
+        } catch is F2HTTPVoiceError {
+            // The mapped transport failure surfaces to the caller.
+        }
+
+        func count(_ match: (ForegroundEvent) -> Bool) -> Int {
+            events.all.filter(match).count
+        }
+        // Exactly one speech triplet: the start on the first chunk, and the
+        // end-of-stream from the error exit.
+        #expect(count { if case .agentSpeechStarted = $0 { return true }; return false } == 1)
+        #expect(count { if case .agentSpeechEnded = $0 { return true }; return false } == 1)
+        // The turn is terminal exactly once, and it spoke (audio is playing).
+        #expect(count { if case .turnFinished = $0 { return true }; return false } == 1)
+        #expect(events.all.contains(.turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true)))
+        // The partial audio reached the sink; the failure surfaced as an
+        // error event.
+        #expect(frames.all.map(\.milliseconds) == [100])
+        #expect(events.all.contains { event in
+            if case .error(let message) = event { return message.contains("tts") }
+            return false
+        })
+    }
+
+    /// The same guarantee when the CHAT stream fails after the sentence-1 cut
+    /// already spoke: the reply's one end-of-stream still fires.
+    @Test func chatStreamFailureAfterTheCutEndsTheUtterance() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events, frames: frames)
+
+        let sentence = "Alright, I will start the build now."
+        // The chat parks on the gated filler chunk so the sentence-1 audio
+        // provably streams first; releasing the gate delivers the filler and
+        // then fails the chat body.
+        mock.enqueueStreamChunksThenFailure([
+            sseDelta(content: sentence),
+            sseDelta(content: " More"),
+        ], error: URLError(.networkConnectionLost), gatingFromIndex: 1)
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 200)])
+
+        let turn = Task { try? await provider.submitTypedUtterance("Please build the demo page.") }
+        // Sentence 1 spoke while the chat was still streaming.
+        _ = await events.awaitCount(minimum: 1) { event in
+            if case .agentSpeechStarted = event { return true }
+            return false
+        }
+        _ = await frames.awaitCount(2)
+        mock.releaseGatedChunk()
+        await turn.value
+
+        func count(_ match: (ForegroundEvent) -> Bool) -> Int {
+            events.all.filter(match).count
+        }
+        #expect(count { if case .agentSpeechStarted = $0 { return true }; return false } == 1)
+        #expect(count { if case .agentSpeechEnded = $0 { return true }; return false } == 1,
+                "the error exit still ends the utterance (the FIFO must drain)")
+        #expect(count { if case .turnFinished = $0 { return true }; return false } == 1)
+        #expect(events.all.contains(.turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true)))
+        #expect(!events.all.contains(.chatCompleted(utteranceID: UtteranceID("typed_1"))))
+        #expect(frames.all.map(\.milliseconds) == [100, 100])
+    }
+
     // MARK: Cancellation stops both streams
 
     @Test func cancelStopsTheChatStreamAndNeverFiresTheRemainderTts() async throws {

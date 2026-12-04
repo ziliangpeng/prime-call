@@ -468,8 +468,9 @@ open class VoiceAudioWiring: @unchecked Sendable {
     /// Last played position of flushed/dropped utterances, snapshotted before
     /// the flush clears the epoch (issue #35 part 2: the heard-prefix trim
     /// asks for the played position AT truncate time, after the barge-in
-    /// flush already ran).
-    private let lastPlayed = Mutex<[UtteranceID: Double]>([:])
+    /// flush already ran). Evicted in insertion order (PR #41 review nit 6:
+    /// the oldest snapshot goes, not the lexicographically smallest id).
+    private let lastPlayed = Mutex<(positions: [UtteranceID: Double], order: [UtteranceID])>(([:], []))
     private static let lastPlayedLimit = 64
     private static let droppedLimit = 64
 
@@ -830,20 +831,20 @@ open class VoiceAudioWiring: @unchecked Sendable {
     public func playedMilliseconds(utteranceID: UtteranceID) -> Double {
         let live = pipeline.playedMilliseconds(utteranceID: utteranceID)
         if live > 0 { return live }
-        return lastPlayed.withLock { $0[utteranceID] ?? 0 }
+        return lastPlayed.withLock { $0.positions[utteranceID] ?? 0 }
     }
 
     /// Snapshots the played position before the epoch is flushed away.
     private func rememberLastPlayed(utteranceID: UtteranceID) {
         let played = pipeline.playedMilliseconds(utteranceID: utteranceID)
         guard played > 0 else { return }
-        lastPlayed.withLock { positions in
-            positions[utteranceID] = played
-            if positions.count > Self.lastPlayedLimit {
-                let surplus = positions.count - Self.lastPlayedLimit
-                for key in positions.keys.sorted(by: { $0.rawValue < $1.rawValue }).prefix(surplus) {
-                    positions.removeValue(forKey: key)
-                }
+        lastPlayed.withLock { state in
+            if state.positions[utteranceID] == nil {
+                state.order.append(utteranceID)
+            }
+            state.positions[utteranceID] = played
+            while state.order.count > Self.lastPlayedLimit {
+                state.positions.removeValue(forKey: state.order.removeFirst())
             }
         }
     }

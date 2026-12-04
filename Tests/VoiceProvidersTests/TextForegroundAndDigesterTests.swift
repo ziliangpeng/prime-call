@@ -94,6 +94,9 @@ final class MockHTTPTransport: HTTPTransport, @unchecked Sendable {
     private enum StreamOutcome {
         /// Chunks in delivery order; `gated` chunks wait for the gate.
         case chunks([(data: Data, gated: Bool)])
+        /// Delivers the chunks, then fails the stream with the error (a
+        /// mid-body transport/HTTP failure).
+        case chunksThenFailure([(data: Data, gated: Bool)], error: any Error)
         /// Suspends until the producing task is cancelled, then ends the
         /// stream without delivering anything.
         case hangUntilCancelled
@@ -189,6 +192,21 @@ final class MockHTTPTransport: HTTPTransport, @unchecked Sendable {
                         self.signalDeliveredChunk()
                     }
                     continuation.finish()
+                case .chunksThenFailure(let chunks, let error):
+                    for chunk in chunks {
+                        if chunk.gated {
+                            guard await self.awaitGate(), !Task.isCancelled else {
+                                self.recordCancelledStream()
+                                break
+                            }
+                        } else if Task.isCancelled {
+                            self.recordCancelledStream()
+                            break
+                        }
+                        continuation.yield(chunk.data)
+                        self.signalDeliveredChunk()
+                    }
+                    continuation.finish(throwing: error)
                 case .hangUntilCancelled:
                     await self.parkStreamHang()
                     self.recordCancelledStream()
@@ -327,6 +345,24 @@ final class MockHTTPTransport: HTTPTransport, @unchecked Sendable {
         streamOutcomes.append(.chunks(chunks.enumerated().map { index, data in
             (data: data, gated: index >= gatingFromIndex)
         }))
+        lock.unlock()
+    }
+
+    /// The next `stream` exchange delivers these chunks, then fails with the
+    /// error (a mid-body failure after partial delivery). Chunks from
+    /// `gatingFromIndex` on wait for `releaseGatedChunk()`.
+    func enqueueStreamChunksThenFailure(
+        _ chunks: [Data],
+        error: any Error,
+        gatingFromIndex: Int = Int.max
+    ) {
+        lock.lock()
+        streamOutcomes.append(.chunksThenFailure(
+            chunks.enumerated().map { index, data in
+                (data: data, gated: index >= gatingFromIndex)
+            },
+            error: error
+        ))
         lock.unlock()
     }
 
