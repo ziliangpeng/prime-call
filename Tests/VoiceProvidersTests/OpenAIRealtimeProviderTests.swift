@@ -1042,3 +1042,96 @@ private func waitUntil(
     let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
     #expect(finished == [.turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: false)])
 }
+
+
+// MARK: - Turn cancellation (issue #34 A2)
+
+/// One cancellable turn task per provider (issue #34, the F1 realtime
+/// engine): a press's `cancelCurrentTurn` cancels the in-flight turn task and
+/// asks the server to cancel the turn's response, and `turnFinished` is
+/// emitted exactly once. Truncating the in-flight turn's id cancels it too.
+@Suite struct F1TurnCancellationTests {
+
+    @Test func cancelCurrentTurnCancelsTheResponseAndEmitsTurnFinishedOnce() async throws {
+        let mock = MockRealtimeTransport()
+        scriptStandardServer(mock)
+        mock.whenSent("input_audio_buffer.append") { _, _ in [] }
+        mock.whenSent("input_audio_buffer.commit") { _, _ in
+            [frame("input_audio_buffer.committed")]
+        }
+        // The response starts but never completes on its own: the turn parks
+        // in awaitDone.
+        mock.whenSent("response.create") { _, _ in
+            [frame("response.created", ["response": ["id": "resp_auto", "status": "in_progress"]])]
+        }
+        // The server ends the response when asked to cancel — exactly what a
+        // real endpoint does for `response.cancel`.
+        mock.whenSent("response.cancel") { _, _ in
+            [frame("response.done", [
+                "response": ["id": "resp_auto", "status": "cancelled", "output": [["type": "message"]]],
+            ])]
+        }
+        let events = EventLog()
+        let provider = makeProvider(transports: [mock], events: events)
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: makeBoard(["Deploy the widget"])
+        )
+
+        let turn = Task { try? await provider.sendUserAudio(Data([0x01, 0x02, 0x03, 0x04])) }
+        // The response is in flight (created, not done): the turn is parked
+        // waiting for its completion.
+        let inFlight = await waitUntil {
+            mock.sentObjects(ofType: "response.create").count == 1
+                && events.all.filter { if case .userSpeechFinal = $0 { return true }; return false }.count == 1
+        }
+        #expect(inFlight)
+
+        await provider.cancelCurrentTurn()
+        _ = await turn.value
+
+        // The server was asked to cancel the turn's response, and the turn
+        // ended with exactly one terminal event (spoke: the response had
+        // started streaming before the cancel — F1's `spoke` semantics).
+        #expect(mock.sentObjects(ofType: "response.cancel").count == 1)
+        let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
+        #expect(finished == [.turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: true)])
+    }
+
+    @Test func truncateOfTheInFlightTurnCancelsIt() async throws {
+        let mock = MockRealtimeTransport()
+        scriptStandardServer(mock)
+        mock.whenSent("input_audio_buffer.append") { _, _ in [] }
+        mock.whenSent("input_audio_buffer.commit") { _, _ in
+            [frame("input_audio_buffer.committed")]
+        }
+        mock.whenSent("response.create") { _, _ in
+            [frame("response.created", ["response": ["id": "resp_auto", "status": "in_progress"]])]
+        }
+        mock.whenSent("response.cancel") { _, _ in
+            [frame("response.done", [
+                "response": ["id": "resp_auto", "status": "cancelled", "output": [["type": "message"]]],
+            ])]
+        }
+        let events = EventLog()
+        let provider = makeProvider(transports: [mock], events: events)
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: makeBoard([])
+        )
+
+        let turn = Task { try? await provider.sendUserAudio(Data([0x01, 0x02, 0x03, 0x04])) }
+        let inFlight = await waitUntil {
+            mock.sentObjects(ofType: "response.create").count == 1
+        }
+        #expect(inFlight)
+
+        try await provider.truncate(utteranceID: UtteranceID("spoken_1"))
+        _ = await turn.value
+
+        let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
+        #expect(finished == [.turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: true)])
+    }
+}

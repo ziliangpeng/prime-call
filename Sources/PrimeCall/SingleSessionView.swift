@@ -85,8 +85,8 @@ struct SingleSessionView: View {
             await voice.start()
             pill.setVisible(voice.isVoiceActive)
             spacebarMonitor = SpacebarPushToTalkMonitor(
-                onPress: { Task { await voice.beginPushToTalk() } },
-                onRelease: { Task { await voice.endPushToTalk() } }
+                onPress: { Task { await voice.beginPushToTalk(source: .spacebar) } },
+                onRelease: { Task { await voice.endPushToTalk(source: .spacebar) } }
             )
             updateSpacebarMonitor()
             enableHotkeys()
@@ -202,10 +202,10 @@ struct SingleSessionView: View {
             try hotkeys.enable(
                 .pushToTalk,
                 onPress: {
-                    Task { await voice.beginPushToTalk() }
+                    Task { await voice.beginPushToTalk(source: .globalHotkey) }
                 },
                 onRelease: {
-                    Task { await voice.endPushToTalk() }
+                    Task { await voice.endPushToTalk(source: .globalHotkey) }
                 }
             )
             try hotkeys.enable(

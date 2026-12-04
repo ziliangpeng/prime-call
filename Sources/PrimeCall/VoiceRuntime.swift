@@ -21,6 +21,8 @@ extension F2HTTPVoiceProvider: AudioForegroundVoice {}
 extension OpenAIRealtimeProvider: TypedSpeechForegroundVoice {}
 extension F2HTTPVoiceProvider: TypedSpeechForegroundVoice {}
 
+
+
 // MARK: - Base-URL normalization (OpenAI-compatible endpoints)
 
 /// Normalizes the user-entered base URL for OpenAI-compatible HTTP endpoints.
@@ -276,21 +278,43 @@ public enum VoiceRuntime {
 
 /// Bounded, lock-guarded buffer for captured microphone PCM. Filled on the
 /// capture thread from the moment capture starts, collected on the main actor
-/// when VAD reports `speechEnded`. The buffer is reset when a segment's capture
-/// starts (and when it stops), NOT on speech onset: the onset event is
-/// processed asynchronously and would clear already-captured audio — including
-/// the pre-onset lead-in an STT front end wants.
+/// when VAD reports `speechEnded` (hands-free) or when a push-to-talk hold
+/// ends. The buffer is reset when a segment's capture starts (and when it
+/// stops), NOT on speech onset: the onset event is processed asynchronously
+/// and would clear already-captured audio — including the pre-onset lead-in an
+/// STT front end wants.
+///
+/// Push-to-talk edges (issue #34): while the gate is closed, a rolling
+/// pre-roll (the last ~300 ms) is kept and prepended when a hold begins, so
+/// the first syllable pressed-then-spoken is not clipped — unless the caller
+/// excludes it (agent audio was playing at press time; the pre-roll would
+/// contain the agent's own voice). A hold that reaches the 60 s cap does NOT
+/// drop the start: `onHoldCapReached` fires once, further frames are
+/// discarded, and the coordinator ends the hold and submits the audio from
+/// its start.
 final class MicCaptureBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Int16] = []
+    /// The rolling pre-roll kept while the gate is closed.
+    private var preroll: [Int16] = []
     /// Whether captured frames are stored. Open by default (hands-free); in
     /// push-to-talk mode the coordinator closes it except while the key is
-    /// held, so speaker output and room noise are never captured.
+    /// held (and for the short tail after key-up), so speaker output and room
+    /// noise are never captured.
     private var gateOpen = true
+    /// True once the current hold hit the 60 s cap: further gate-open frames
+    /// are discarded until the hold's audio is collected.
+    private var capped = false
+    /// Fired once when a hold's captured audio reaches `sampleLimit` (issue
+    /// #34: the 60 s cap ends the hold; the start is never dropped).
+    var onHoldCapReached: (@Sendable () -> Void)?
+
     /// Upper bound (60 s at 24 kHz): an unbounded mic must never grow memory
-    /// without limit; the overflow tail is dropped. Long spoken turns fit
-    /// without clipping.
+    /// without limit. A hold that fills it ends (cap callback) instead of
+    /// dropping its start.
     private static let sampleLimit = 1_440_000
+    /// Rolling pre-roll length while the gate is closed: ~300 ms at 24 kHz.
+    static let prerollSamples = 7_200
 
     /// Clears the buffer (capture start/stop: a fresh segment begins, or the
     /// segment ended and no mic audio is retained).
@@ -298,42 +322,83 @@ final class MicCaptureBuffer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         samples.removeAll(keepingCapacity: true)
+        preroll.removeAll(keepingCapacity: true)
+        capped = false
     }
 
     /// Opens or closes the capture gate (any thread; lock-guarded). While
-    /// closed, `append` is a no-op — frames from the capture thread are
-    /// discarded before they are ever stored.
+    /// closed, `append` only feeds the rolling pre-roll.
     func setCaptureGate(_ open: Bool) {
         lock.lock()
         defer { lock.unlock() }
         gateOpen = open
     }
 
-    /// Appends one captured frame (capture thread). A no-op while the gate is
-    /// closed.
-    func append(_ frame: [Int16]) {
+    /// Begins a push-to-talk hold (issue #34): opens the capture gate and —
+    /// atomically, so a release racing the press can never observe a
+    /// half-armed hold — seeds the buffer with the rolling pre-roll, unless
+    /// the caller excludes it. When the gate is already open (a quick
+    /// re-press inside the previous hold's tail), captured audio simply
+    /// continues: nothing is wiped and no pre-roll is re-applied.
+    func beginHold(includePreroll: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        guard gateOpen else { return }
-        samples.append(contentsOf: frame)
-        if samples.count > Self.sampleLimit {
-            samples.removeFirst(samples.count - Self.sampleLimit)
+        if !gateOpen {
+            samples = includePreroll ? preroll : []
+            preroll = []
         }
+        capped = false
+        gateOpen = true
     }
 
-    /// Takes the buffered PCM as raw little-endian bytes and clears the buffer.
+    /// Appends one captured frame (capture thread). While the gate is closed,
+    /// only the rolling pre-roll is kept; while a capped hold drains, frames
+    /// are discarded.
+    func append(_ frame: [Int16]) {
+        let capHandler: (@Sendable () -> Void)? = lock.withLock {
+            if gateOpen {
+                guard !capped else { return nil }
+                samples.append(contentsOf: frame)
+                if samples.count >= Self.sampleLimit {
+                    capped = true
+                    return onHoldCapReached
+                }
+            } else {
+                preroll.append(contentsOf: frame)
+                if preroll.count > Self.prerollSamples {
+                    preroll.removeFirst(preroll.count - Self.prerollSamples)
+                }
+            }
+            return nil
+        }
+        // Outside the lock: the handler hops to the coordinator and never
+        // re-enters this buffer synchronously.
+        capHandler?()
+    }
+
+    /// Takes the buffered PCM as raw little-endian bytes and clears the buffer
+    /// (the pre-roll keeps rolling for the next hold).
     func collect() -> Data {
         lock.lock()
         defer { lock.unlock() }
         let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
         samples.removeAll(keepingCapacity: true)
+        capped = false
         return data
     }
 
+    /// Samples held for the current hold (excludes the pre-roll).
     var sampleCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return samples.count
+    }
+
+    /// Samples currently held in the rolling pre-roll (diagnostics, tests).
+    var prerollSampleCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return preroll.count
     }
 }
 
@@ -388,6 +453,10 @@ open class VoiceAudioWiring: @unchecked Sendable {
     /// Ids the Floor owner dropped (`dropPlayback`): their frames are ignored
     /// until a fresh `setPlaybackEpoch` re-arms them (issue #34).
     private let dropped = Mutex<[UtteranceID]>([])
+    /// Ids whose FIFO overflowed (their unplayed tail was dropped, issue #34):
+    /// the coordinator consumes the mark and reports the playback as
+    /// truncated instead of delivered (I4).
+    private let overflowedIDs = Mutex<[UtteranceID]>([])
     private static let droppedLimit = 64
 
     /// Serializes feeder passes so exactly one pusher moves FIFO samples into
@@ -444,15 +513,17 @@ open class VoiceAudioWiring: @unchecked Sendable {
     // MARK: Playback producer side (called from the provider)
 
     /// Appends playback PCM16 for `utteranceID` to the per-utterance FIFO
-    /// (issue #34). Returns the number of samples buffered for the utterance;
-    /// 0 for a dropped (truncated/rejected) id or when the body overflowed
-    /// the FIFO bound. The feeder moves the samples into the player ring as
-    /// render space frees — providers never push the ring directly.
+    /// (issue #34). Returns the number of samples appended by this call
+    /// (`pcm.count`); 0 for a dropped (truncated/rejected) id or when the
+    /// body overflowed the FIFO bound. The feeder moves the samples into the
+    /// player ring as render space frees — providers never push the ring
+    /// directly.
     @discardableResult
     public func enqueue(utteranceID: UtteranceID, pcm: [Int16]) -> Int {
         guard !pcm.isEmpty else { return 0 }
         if dropped.withLock({ $0.contains(utteranceID) }) { return 0 }
         var wakeFeederOnUnlock = false
+        var overflowed = false
         let accepted = fifo.withLock { state -> Int in
             if state.utteranceID != utteranceID {
                 // A new utterance's frames replace any stale buffered ones
@@ -465,15 +536,40 @@ open class VoiceAudioWiring: @unchecked Sendable {
             }
             state.samples.append(contentsOf: pcm)
             if state.samples.count - state.head > PlaybackFIFO.sampleLimit {
-                // Overflow: drop the unplayed tail and end the stream.
+                // Overflow: drop the unplayed tail and end the stream. The
+                // drain that follows must never count as a full delivery
+                // (issue #34, I4): the id is marked so the coordinator
+                // translates its playbackDrained into a truncated marker.
                 state.samples.removeAll()
                 state.head = 0
                 state.ended = true
                 wakeFeederOnUnlock = true
+                overflowed = true
                 return 0
             }
             wakeFeederOnUnlock = true
             return pcm.count
+        }
+        if overflowed {
+            // The utterance is dead from here (its tail was dropped): late
+            // frames are ignored like a truncated id's, and the coordinator
+            // consumes the overflow mark when the drain reports.
+            dropped.withLock { ids in
+                if !ids.contains(utteranceID) {
+                    ids.append(utteranceID)
+                    if ids.count > Self.droppedLimit {
+                        ids.removeFirst(ids.count - Self.droppedLimit)
+                    }
+                }
+            }
+            overflowedIDs.withLock { ids in
+                if !ids.contains(utteranceID) {
+                    ids.append(utteranceID)
+                    if ids.count > Self.droppedLimit {
+                        ids.removeFirst(ids.count - Self.droppedLimit)
+                    }
+                }
+            }
         }
         // The feeder owns no poll loop: every append wakes it.
         if wakeFeederOnUnlock { wakeFeeder() }
@@ -484,6 +580,18 @@ open class VoiceAudioWiring: @unchecked Sendable {
     /// (diagnostics and tests: the FIFO must never outlive its utterance).
     var fifoSampleCount: Int {
         fifo.withLock { $0.samples.count - $0.head }
+    }
+
+    /// Consumes the overflow mark of `utteranceID` (issue #34): true exactly
+    /// once when the utterance's FIFO overflowed and its unplayed tail was
+    /// dropped — the drain that follows must be reported as a truncation,
+    /// never a full delivery (I4).
+    func consumeOverflow(utteranceID: UtteranceID) -> Bool {
+        overflowedIDs.withLock { ids in
+            guard let index = ids.firstIndex(of: utteranceID) else { return false }
+            ids.remove(at: index)
+            return true
+        }
     }
 
     /// The utterance the playback FIFO currently belongs to.
@@ -541,8 +649,8 @@ open class VoiceAudioWiring: @unchecked Sendable {
         await pipeline.flushPlayback(utteranceID: utteranceID)
     }
 
-    /// Clears all playback state (segment end): the FIFO, the dropped-id
-    /// memory, and whatever epoch the player still holds.
+    /// Clears all playback state (segment end): the FIFO, the dropped-id and
+    /// overflow memories, and whatever epoch the player still holds.
     public func resetPlayback() async {
         fifo.withLock { state in
             state.utteranceID = nil
@@ -552,6 +660,7 @@ open class VoiceAudioWiring: @unchecked Sendable {
             state.generation &+= 1
         }
         dropped.withLock { $0.removeAll() }
+        overflowedIDs.withLock { $0.removeAll() }
         if let active = pipeline.activePlaybackUtterance {
             await pipeline.flushPlayback(utteranceID: active)
         }

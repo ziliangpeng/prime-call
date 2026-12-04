@@ -7,6 +7,23 @@ public protocol ForegroundVoiceProvider: Sendable {
     var providerID: String { get }
 }
 
+/// A foreground voice whose user turns can be cancelled outright (issue #34):
+/// a push-to-talk press always cancels the in-flight turn — whatever its
+/// stage (STT, chat, or TTS) — so a stale reply can never play over the user.
+/// The provider cancels the turn's task (which cancels its URLSession
+/// requests), closes its conversation history synchronously (missing `tool`
+/// results are appended, so no `tool_calls` message is ever left dangling),
+/// and emits the cancelled turn's `turnFinished` exactly once.
+public protocol CancellableForegroundVoice: ForegroundVoiceProtocol {
+    /// Cancels the in-flight user turn at once. A no-op when no turn is in
+    /// flight.
+    func cancelCurrentTurn() async
+}
+
+extension F2HTTPVoiceProvider: CancellableForegroundVoice {}
+extension TextForegroundProvider: CancellableForegroundVoice {}
+extension OpenAIRealtimeProvider: CancellableForegroundVoice {}
+
 public enum VoiceProviders {
     /// Registered voice engines (A3, pc-001): F1 (OpenAI-Realtime dialect) is the
     /// M5 first voice engine; the M3 typed-as-speech text-LLM engine (issue #13)

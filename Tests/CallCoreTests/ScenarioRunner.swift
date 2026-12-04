@@ -209,6 +209,8 @@ struct CallHarness {
             switch effect {
             case .daemonCommand(let turnID, let command):
                 daemon.record(turnID: turnID, command: command)
+            case .cancelForegroundTurn:
+                break // no provider task in the harness; the fuzz world reacts in afterStep
             case .foregroundStart(let sessionID, let segmentID, let board):
                 lastStartFailed = false
                 do {

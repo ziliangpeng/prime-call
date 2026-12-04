@@ -120,6 +120,12 @@ struct FuzzRuntime {
     private var phraseN = 0
     private var openTurns: [TurnID] = []
     private var workerHistory: [WorkerEvent] = []
+    /// The foreground user turn currently in flight (issue #34): set when its
+    /// `userSpeechFinal` was applied, cleared by its `turnFinished`. The
+    /// press-cancels rule cancels its pending replies.
+    private var activeTurnUtterance: UtteranceID?
+    /// The pending reply chain ids of the in-flight foreground turn.
+    private var activeTurnReplyChains: [String] = []
     private(set) var appliedSteps = 0
     private(set) var trace: [(at: Int64, event: CallEvent)] = []
     /// Issue #34 invariant tracking: when the Floor first became stuck without
@@ -192,6 +198,7 @@ struct FuzzRuntime {
         case speakTurn, bargeIn
         case workerContent, heartbeatTurn, workerOutage, replayPrefix
         case foregroundDrop, noise
+        case pushToTalkPress
     }
 
     private mutating func act() {
@@ -222,7 +229,19 @@ struct FuzzRuntime {
             foregroundDrop()
         case .noise:
             noise()
+        case .pushToTalkPress:
+            pushToTalkPress()
         }
+    }
+
+    /// A push-to-talk press (issue #34 A2): the hold begins immediately and
+    /// its release is always scheduled — like the real controller, a press
+    /// without its release never occurs. The press cancels whatever the agent
+    /// had in flight (decided from the Floor), so the world cancels the
+    /// active turn's pending replies when it sees the cancel effect.
+    private mutating func pushToTalkPress() {
+        enqueue(at: clockMs, .ui(.pushToTalkPressed))
+        enqueue(at: clockMs + rng.ms(in: 60...1_200), .ui(.pushToTalkReleased))
     }
 
     private mutating func pickAction() -> Action {
@@ -250,6 +269,7 @@ struct FuzzRuntime {
         if !workerHistory.isEmpty { candidates.append((4, .replayPrefix)) }
         if modeIsVoiceLike { candidates.append((2, .foregroundDrop)) }
         candidates.append((2, .noise))
+        if modeIsVoiceLike { candidates.append((3, .pushToTalkPress)) }
 
         return rng.pickWeighted(candidates)
     }
@@ -491,6 +511,11 @@ struct FuzzRuntime {
         case .worker(.turnEnded(let turnID, _)):
             openTurns.removeAll { $0 == turnID }
             cancelChain(workerChain(turnID))
+        case .foreground(.turnFinished(let utteranceID, _)):
+            if activeTurnUtterance == utteranceID {
+                activeTurnUtterance = nil
+                activeTurnReplyChains = []
+            }
         default:
             break
         }
@@ -532,6 +557,15 @@ struct FuzzRuntime {
                 cancelChain(utteranceID.rawValue)
             case .flushPlayback(let utteranceID):
                 cancelChain(utteranceID.rawValue)
+            case .cancelForegroundTurn:
+                // The press-cancels rule (issue #34): the in-flight turn's
+                // pending replies never arrive. Its `turnFinished` still
+                // does — exactly once, like the real providers (it is
+                // unchained).
+                for chain in activeTurnReplyChains {
+                    cancelChain(chain)
+                }
+                activeTurnReplyChains = []
             case .foregroundStop:
                 // The provider connection is gone: every foreground stream dies,
                 // worker turns keep running.
@@ -553,6 +587,10 @@ struct FuzzRuntime {
             _ = utteranceID
             return
         }
+        // This is now the in-flight foreground turn (issue #34): a later
+        // press's cancel effect stops its pending replies.
+        activeTurnUtterance = utteranceID
+        activeTurnReplyChains = []
         let roll = rng.int(in: 0...99)
         let arguments: (name: String, json: String)
         switch roll {
@@ -577,6 +615,7 @@ struct FuzzRuntime {
             if rng.chance(6, 10) {
                 spoke = true
                 let ack = UtteranceID("fg-\(nextFgUtterance())")
+                activeTurnReplyChains.append(ack.rawValue)
                 enqueue(
                     at: at + rng.ms(in: 80...250),
                     .foreground(.agentSpeechStarted(utteranceID: ack, kind: .smallTalk)),
@@ -587,6 +626,7 @@ struct FuzzRuntime {
             // A direct spoken answer from the foreground voice itself.
             spoke = true
             let answer = UtteranceID("fg-\(nextFgUtterance())")
+            activeTurnReplyChains.append(answer.rawValue)
             enqueue(
                 at: at + rng.ms(in: 60...150),
                 .foreground(.agentSpeechStarted(utteranceID: answer, kind: .smallTalk)),
@@ -702,14 +742,17 @@ private func ts(_ ms: Int64) -> Timestamp {
     }
 
     /// Sanity: the seeds actually exercise the machine — voice segments, worker
-    /// commands, speech grants, playback flushes, and transcript replay dedup all
-    /// happen across the suite.
+    /// commands, speech grants, playback flushes, turn cancels, push-to-talk
+    /// presses, and transcript replay dedup all happen across the suite.
     @Test func fuzzSeedsExerciseVoiceSegmentsCommandsSpeechAndReplayDedup() async {
         var sawForegroundStart = false
         var sawDaemonCommand = false
         var sawSpeak = false
         var sawFlush = false
         var sawReplayedSeq = false
+        var sawCancelForegroundTurn = false
+        var sawPushToTalkPress = false
+        var sawPushToTalkRelease = false
         for seed in 0..<64 {
             var runtime = FuzzRuntime(seed: UInt64(seed))
             await runtime.run()
@@ -719,6 +762,14 @@ private func ts(_ ms: Int64) -> Timestamp {
                 case .daemonCommand: sawDaemonCommand = true
                 case .speak: sawSpeak = true
                 case .flushPlayback: sawFlush = true
+                case .cancelForegroundTurn: sawCancelForegroundTurn = true
+                default: break
+                }
+            }
+            for item in runtime.trace {
+                switch item.event {
+                case .ui(.pushToTalkPressed): sawPushToTalkPress = true
+                case .ui(.pushToTalkReleased): sawPushToTalkRelease = true
                 default: break
                 }
             }
@@ -737,5 +788,8 @@ private func ts(_ ms: Int64) -> Timestamp {
         #expect(sawSpeak)
         #expect(sawFlush)
         #expect(sawReplayedSeq)
+        #expect(sawCancelForegroundTurn)
+        #expect(sawPushToTalkPress)
+        #expect(sawPushToTalkRelease)
     }
 }

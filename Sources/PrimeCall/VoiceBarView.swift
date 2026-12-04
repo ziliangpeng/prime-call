@@ -254,12 +254,12 @@ struct PushToTalkHoldButton: View {
                 .onChanged { _ in
                     guard !mouseHeld else { return }
                     mouseHeld = true
-                    Task { await voice.beginPushToTalk() }
+                    Task { await voice.beginPushToTalk(source: .onScreenButton) }
                 }
                 .onEnded { _ in
                     guard mouseHeld else { return }
                     mouseHeld = false
-                    Task { await voice.endPushToTalk() }
+                    Task { await voice.endPushToTalk(source: .onScreenButton) }
                 }
         )
         .help(active ? "Release to send your speech" : "Hold Space (or press and hold here) to talk")

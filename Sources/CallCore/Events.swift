@@ -34,6 +34,11 @@ public enum AudioEvent: Equatable, Sendable, Codable {
     case speechEnded
     /// Playback of `utteranceID` fully drained — the only source of `delivered` (I4).
     case playbackDrained(utteranceID: UtteranceID)
+    /// Playback of `utteranceID` ended early because the playback FIFO hit its
+    /// overflow bound and dropped the tail (issue #34: an overflow must never
+    /// count as full delivery — the announcement is recovered like an
+    /// interrupted one, not marked delivered).
+    case playbackOverflowed(utteranceID: UtteranceID)
     /// Audio route changed; the engine rebuild happens in `AudioIO` (A6).
     case routeChanged
 }
@@ -125,6 +130,17 @@ public enum UIEvent: Equatable, Sendable, Codable {
     case composerSubmitted(text: String)
     case stopPressed
     case pillTapped
+    /// A push-to-talk key went down (Space, ⌥Space, or the on-screen button;
+    /// issue #34). The user takes the Floor, and whatever the agent had in
+    /// flight — a turn in `.thinking`, an announcement in its silent
+    /// digest/TTS phase, or playing audio — is cancelled from the Floor
+    /// state. In hands-free mode this event never occurs (VAD onset covers
+    /// it).
+    case pushToTalkPressed
+    /// The last held push-to-talk source went up. If the hold produced
+    /// submittable audio, the provider's `userSpeechFinal` follows; a tap
+    /// below the minimum hold interrupted only and never submits.
+    case pushToTalkReleased
 }
 
 // MARK: - The unified event type
@@ -209,6 +225,13 @@ public enum CallEffect: Equatable, Sendable, Codable {
     case speak(utteranceID: UtteranceID, text: String, kind: UtteranceKind)
     /// Truncate an in-flight provider response (barge-in).
     case truncate(utteranceID: UtteranceID)
+    /// Cancel the provider's in-flight user turn outright (issue #34): the
+    /// turn task is cancelled — which cancels its in-flight URLSession
+    /// requests — any missing `tool` results are appended synchronously so
+    /// the conversation history stays valid, and the cancelled turn still
+    /// emits exactly one `turnFinished`. A push-to-talk press always emits
+    /// this; a no-op when no turn is in flight.
+    case cancelForegroundTurn
     // Audio control plane (frames stay inside AudioIO, A6).
     case startCapture
     case stopCapture

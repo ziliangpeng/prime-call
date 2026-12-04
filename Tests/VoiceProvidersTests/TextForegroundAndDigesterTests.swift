@@ -19,11 +19,15 @@ final class MockHTTPTransport: HTTPTransport, @unchecked Sendable {
     private enum Outcome {
         case response(HTTPResponse, delay: TimeInterval)
         case failure(any Error)
+        /// Suspends until the sending task is cancelled (issue #34): a
+        /// deterministic in-flight request the provider must be able to stop.
+        case hangUntilCancelled
     }
 
     private var outcomes: [Outcome] = []
     private var recorded: [HTTPRequest] = []
     private var activeSends = 0
+    private var hangWaiters: [CheckedContinuation<Bool, Never>] = []
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         switch beginSend(request) {
@@ -36,7 +40,35 @@ final class MockHTTPTransport: HTTPTransport, @unchecked Sendable {
             }
             finishSend()
             return response
+        case .hangUntilCancelled:
+            // Park until task cancellation releases the hang, then surface
+            // the cancellation like URLSession does.
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    parkHang(continuation)
+                }
+            } onCancel: {
+                self.releaseHangs()
+            }
+            finishSend()
+            throw CancellationError()
         }
+    }
+
+    /// Parks one hanging send (synchronous, lock-scoped).
+    private func parkHang(_ continuation: CheckedContinuation<Bool, Never>) {
+        lock.lock()
+        hangWaiters.append(continuation)
+        lock.unlock()
+    }
+
+    /// Resumes every parked hang (the cancellation handler).
+    private func releaseHangs() {
+        lock.lock()
+        let waiters = hangWaiters
+        hangWaiters.removeAll()
+        lock.unlock()
+        for waiter in waiters { waiter.resume(returning: true) }
     }
 
     /// Records the request and pops the next outcome (synchronous, lock-scoped).
@@ -69,6 +101,20 @@ final class MockHTTPTransport: HTTPTransport, @unchecked Sendable {
         lock.lock()
         outcomes.append(.failure(error))
         lock.unlock()
+    }
+
+    /// The next send suspends until its task is cancelled (issue #34).
+    func enqueueHangUntilCancelled() {
+        lock.lock()
+        outcomes.append(.hangUntilCancelled)
+        lock.unlock()
+    }
+
+    /// True while a hanging send is parked.
+    var isHanging: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !hangWaiters.isEmpty
     }
 
     var requests: [HTTPRequest] {
@@ -771,5 +817,98 @@ private enum MockOutcome: CaseIterable {
         _ = try await provider.submitTypedUtterance("run the tests")
         let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
         #expect(finished == [.turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true)])
+    }
+}
+
+
+// MARK: - Turn cancellation (issue #34 A2)
+
+/// One cancellable turn task per provider (issue #34, the T1 typed engine): a
+/// new utterance, a `truncate` of the turn's id, or `cancelCurrentTurn`
+/// cancels the in-flight turn — the URLSession request stops, and
+/// `turnFinished` is emitted exactly once.
+@Suite struct T1TurnCancellationTests {
+
+    private func makeStartedProvider(
+        transport: MockHTTPTransport,
+        events: EventLog
+    ) async throws -> TextForegroundProvider {
+        let provider = makeTextProvider(transport: transport, events: events)
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: makeTextBoard(["Alpha task"])
+        )
+        return provider
+    }
+
+    private func turnFinishedEvents(_ events: EventLog) -> [UtteranceID] {
+        events.all.compactMap { event in
+            if case .turnFinished(let utteranceID, _) = event { return utteranceID }
+            return nil
+        }
+    }
+
+    @Test func cancelDuringChatEmitsTurnFinishedOnceAndKeepsTheProviderUsable() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+
+        mock.enqueueHangUntilCancelled()
+        let turn = Task { try? await provider.submitTypedUtterance("run the tests") }
+        let hanging = await waitUntil { mock.isHanging }
+        #expect(hanging, "the chat request is in flight")
+
+        await provider.cancelCurrentTurn()
+        await turn.value
+
+        #expect(turnFinishedEvents(events) == [UtteranceID("typed_1")])
+        #expect(events.all.filter { if case .agentSpeechStarted = $0 { return true }; return false }.isEmpty)
+
+        // The next turn runs normally over the closed history.
+        mock.enqueue(HTTPResponse(
+            statusCode: 200,
+            body: Data(#"{"choices":[{"message":{"content":"On it."}}]}"#.utf8)
+        ))
+        _ = try await provider.submitTypedUtterance("try again")
+        #expect(turnFinishedEvents(events) == [UtteranceID("typed_1"), UtteranceID("typed_2")])
+    }
+
+    @Test func newUtteranceCancelsThePreviousTurn() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+
+        mock.enqueueHangUntilCancelled()
+        let first = Task { try? await provider.submitTypedUtterance("first request") }
+        let hanging = await waitUntil { mock.isHanging }
+        #expect(hanging)
+
+        mock.enqueue(HTTPResponse(
+            statusCode: 200,
+            body: Data(#"{"choices":[{"message":{"content":"On it."}}]}"#.utf8)
+        ))
+        try await provider.submitTypedUtterance("second request")
+        await first.value
+
+        #expect(turnFinishedEvents(events) == [UtteranceID("typed_1"), UtteranceID("typed_2")])
+        #expect(events.all.filter { if case .agentSpeechStarted = $0 { return true }; return false }
+            == [.agentSpeechStarted(utteranceID: UtteranceID("typed_2"), kind: .smallTalk)])
+    }
+
+    @Test func truncateOfTheInFlightTurnCancelsIt() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+
+        mock.enqueueHangUntilCancelled()
+        let turn = Task { try? await provider.submitTypedUtterance("run the tests") }
+        let hanging = await waitUntil { mock.isHanging }
+        #expect(hanging)
+
+        try await provider.truncate(utteranceID: UtteranceID("typed_1"))
+        await turn.value
+
+        #expect(turnFinishedEvents(events) == [UtteranceID("typed_1")])
     }
 }
