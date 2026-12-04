@@ -38,7 +38,11 @@ struct SingleSessionView: View {
             Divider()
             ZStack(alignment: .top) {
                 if model.currentSessionID == nil, model.connection == .connected {
-                    NoSessionView(model: model, onOpenSwitcher: { showingSwitcher = true })
+                    NoSessionView(
+                        model: model,
+                        voiceActive: voice.isVoiceActive,
+                        onOpenSwitcher: { showingSwitcher = true }
+                    )
                 } else {
                     TranscriptView(model: model, speechMarks: voice.speechMarks)
                 }
@@ -198,10 +202,11 @@ struct SingleSessionView: View {
     private func toggleVoice() {
         if voice.isVoiceActive {
             Task { await voice.endVoiceMode() }
-        } else {
+        } else if model.currentSessionID != nil {
             // Unconfigured stores never enter Voice Mode: the controller raises
             // `pendingConfigurationNotice` and the onChange above opens Settings
-            // with the configuration banner.
+            // with the configuration banner. Voice Mode needs an attached session;
+            // with none it is a no-op (the button is disabled, this covers the rest).
             Task {
                 await voice.requestVoiceMode(externalSession: model.isCurrentSessionExternal)
             }
@@ -239,7 +244,9 @@ struct SingleSessionView: View {
                 onPress: {
                     if voice.isVoiceActive {
                         Task { await voice.endVoiceMode() }
-                    } else {
+                    } else if model.currentSessionID != nil {
+                        // Global hotkey needs an attached session; with none it is a
+                        // no-op instead of entering Voice Mode on the placeholder id.
                         Task {
                             await voice.requestVoiceMode(
                                 externalSession: model.isCurrentSessionExternal
@@ -281,6 +288,8 @@ struct SingleSessionView: View {
 /// open an existing one from the ⌘K switcher.
 struct NoSessionView: View {
     let model: TextModeViewModel
+    /// Mirrors the header rule: New Session is locked while Voice Mode is active.
+    let voiceActive: Bool
     let onOpenSwitcher: () -> Void
 
     var body: some View {
@@ -302,8 +311,10 @@ struct NoSessionView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(model.isCreatingSession)
-                .help(model.isCreatingSession ? "Creating a new session…" : "Create a new session (⌘N)")
+                .disabled(voiceActive || model.isCreatingSession)
+                .help(voiceActive
+                    ? "Locked while in Voice Mode (P3)"
+                    : model.isCreatingSession ? "Creating a new session…" : "Create a new session (⌘N)")
                 Button("Open existing session…", action: onOpenSwitcher)
                     .controlSize(.large)
                     .help("Quick session switcher (⌘K)")

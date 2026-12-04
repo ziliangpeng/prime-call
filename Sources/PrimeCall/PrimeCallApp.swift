@@ -34,5 +34,11 @@ struct PrimeCallApp: App {
             SingleSessionView(model: model, voice: voice, settings: settings)
                 .frame(minWidth: 620, minHeight: 460)
         }
+        // Single-window app (P3): remove the default File > New Window (⌘N) so the
+        // key equivalent reliably belongs to the header's New Session button and
+        // never opens a second window (a second daemon client on the same id).
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
     }
 }

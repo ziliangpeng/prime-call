@@ -182,6 +182,20 @@ private func startedModel(
     #expect(model.isCurrentSessionExternal == false, "created sessions are never external (P4)")
 }
 
+@Test @MainActor func createFailureResetsInFlightFlagAndSurfacesError() async throws {
+    let (model, fake) = try await startedModel(sessions: [])
+    await fake.setFailCreate(true)
+
+    await model.createSession()
+
+    #expect(await fake.createCalls.count == 1)
+    #expect(model.currentSessionID == nil)
+    #expect(model.lastError != nil)
+    // The in-flight flag must reset even when the create throws, or every later
+    // New Session press would be gated forever.
+    #expect(model.isCreatingSession == false, "flag must reset when the create throws")
+}
+
 @Test @MainActor func concurrentCreateSessionCallsCreateOnlyOne() async throws {
     let (model, fake) = try await startedModel(sessions: [])
 
