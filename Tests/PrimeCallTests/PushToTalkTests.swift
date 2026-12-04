@@ -864,6 +864,35 @@ struct PushToTalkControllerTests {
 
     // MARK: The capture tail after key-up
 
+    /// A gate the injected tail waiter parks on: the tail is open until the
+    /// test releases it, with zero wall-clock dependence (review nit 5).
+    private final class TailGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        var isParked: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return !waiters.isEmpty
+        }
+
+        func park() async {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                waiters.append(continuation)
+                lock.unlock()
+            }
+        }
+
+        func open() {
+            lock.lock()
+            let parked = waiters
+            waiters.removeAll()
+            lock.unlock()
+            for waiter in parked { waiter.resume() }
+        }
+    }
+
     @Test func releaseKeepsCapturingTheTailBeforeCollect() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
@@ -873,8 +902,11 @@ struct PushToTalkControllerTests {
         await enterVoice(voice)
         let mock = try #require(box.mock)
 
-        // A 150 ms tail: the final syllable after key-up still lands.
+        // A real-length tail, but driven through an injected waiter: the
+        // gate provably stays open until the test says the tail is over.
+        let tailGate = TailGate()
         voice.pushToTalkTailMilliseconds = 150
+        voice.pushToTalkTailWaiter = { _ in await tailGate.park() }
         await voice.beginPushToTalk(source: .spacebar)
         var heldFrames: [[Int16]] = []
         for _ in 0..<40 {
@@ -884,10 +916,14 @@ struct PushToTalkControllerTests {
         }
         clock.advance(byMilliseconds: 400)
 
-        // The release returns only after the tail; frames ingested right
-        // after key-up (well inside the 150 ms window) are captured too.
+        // The release parks in the tail; frames landing after key-up (the
+        // final syllable) are still captured — the gate closes only after
+        // the tail.
         let releaseTask = Task { await voice.endPushToTalk(source: .spacebar) }
+        let parked = await yieldUntil { tailGate.isParked }
+        #expect(parked, "the release is parked in the capture tail")
         for _ in 0..<15 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        tailGate.open()
         await releaseTask.value
 
         #expect(!voice.isPushToTalkActive)
@@ -897,6 +933,29 @@ struct PushToTalkControllerTests {
         #expect(voice.invariantViolations.isEmpty)
 
         await voice.endVoiceMode()
+    }
+
+    // MARK: The energy check tolerates clipped audio (review blocker)
+
+    @Test func hasSpeechEnergyToleratesFullScaleNegativeSamples() {
+        // A clipped mic produces Int16.min (-32768): full-scale energy, never
+        // an Int16 overflow trap (issue #34 review blocker).
+        let clipped = withUnsafeBytes(of: Int16.min.littleEndian) { Data($0) }
+        #expect(clipped.count == 2)
+        #expect(VoiceModeController.hasSpeechEnergy(clipped))
+
+        var loud = Data()
+        for _ in 0..<240 {
+            loud.append(contentsOf: withUnsafeBytes(of: Int16(-30_000).littleEndian) { Data($0) })
+        }
+        #expect(VoiceModeController.hasSpeechEnergy(loud))
+
+        // Pure near-silence still fails the check.
+        var quiet = Data()
+        for _ in 0..<240 {
+            quiet.append(contentsOf: withUnsafeBytes(of: Int16(8).littleEndian) { Data($0) })
+        }
+        #expect(!VoiceModeController.hasSpeechEnergy(quiet))
     }
 
     // MARK: Hands-free unchanged

@@ -1080,11 +1080,13 @@ private func waitUntil(
         )
 
         let turn = Task { try? await provider.sendUserAudio(Data([0x01, 0x02, 0x03, 0x04])) }
-        // The response is in flight (created, not done): the turn is parked
-        // waiting for its completion.
-        let inFlight = await waitUntil {
-            mock.sentObjects(ofType: "response.create").count == 1
-                && events.all.filter { if case .userSpeechFinal = $0 { return true }; return false }.count == 1
+        // The response is in flight AND attributed: `agentSpeechStarted` is
+        // emitted by the pump when `response.created` is processed, so at
+        // this point the provider knows the turn's response id and it is the
+        // active one — the cancel provably has a response to cancel (the
+        // wire-shape assertion below depends on it).
+        let inFlight = await waitUntil(timeout: 5) {
+            events.all.contains(.agentSpeechStarted(utteranceID: UtteranceID("spoken_1"), kind: .smallTalk))
         }
         #expect(inFlight)
 
@@ -1123,13 +1125,17 @@ private func waitUntil(
         )
 
         let turn = Task { try? await provider.sendUserAudio(Data([0x01, 0x02, 0x03, 0x04])) }
-        let inFlight = await waitUntil {
-            mock.sentObjects(ofType: "response.create").count == 1
+        // The response is in flight AND attributed (see the cancel test):
+        // the truncate provably has an active response to cancel — exactly
+        // once (no duplicate `response.cancel`, review nit 4).
+        let inFlight = await waitUntil(timeout: 5) {
+            events.all.contains(.agentSpeechStarted(utteranceID: UtteranceID("spoken_1"), kind: .smallTalk))
         }
         #expect(inFlight)
 
         try await provider.truncate(utteranceID: UtteranceID("spoken_1"))
         _ = await turn.value
+        #expect(mock.sentObjects(ofType: "response.cancel").count == 1)
 
         let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
         #expect(finished == [.turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: true)])

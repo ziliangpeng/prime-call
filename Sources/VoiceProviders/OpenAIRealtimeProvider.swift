@@ -528,15 +528,20 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
     /// cancels the whole turn task (issue #34).
     public func truncate(utteranceID: UtteranceID) async throws {
         try requireSession()
+        var cancelledTheTurn = false
         if currentTurn?.utteranceID == utteranceID {
             await cancelCurrentTurn()
+            cancelledTheTurn = true
         }
         guard let responseID = responseIDByUtterance[utteranceID] else { return }
 
         // Cancel first, then truncate the audio item at the played position
         // (S2 check 4 order). Cancelling with nothing in flight would only draw
         // the benign `response_cancel_not_active` soft error, so skip it then.
-        if responseID == activeResponseID {
+        // The turn cancel above already sent it (the server's `response.done`
+        // has not been pumped yet, so the active-response check alone would
+        // send it twice — issue #34 review nit 4).
+        if responseID == activeResponseID, !cancelledTheTurn {
             try await send(.object(["type": .string("response.cancel")]))
         }
         guard let audioItem = audioItemByResponse[responseID] else { return }
@@ -711,6 +716,16 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         turnGeneration &+= 1
         let generation = turnGeneration
         let task = Task {
+            // The body leaves the turn slot itself, synchronously with its
+            // own completion: a cancel that lands between the body's final
+            // event and this defer cannot run (no await in between), so the
+            // exactly-once terminal event is unconditional — the cancel finds
+            // an empty slot and stays silent.
+            defer {
+                if currentTurn?.generation == generation {
+                    currentTurn = nil
+                }
+            }
             try await performTurn(generation: generation, utteranceID: utteranceID, input: input)
         }
         currentTurn = (utteranceID, generation, task)
@@ -720,11 +735,6 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
             // A cancelled or superseded turn reports nothing further to the
             // caller: its terminal event was emitted by the cancel.
             if !task.isCancelled { throw error }
-        }
-        // A completed turn leaves the slot; a newer turn that started while
-        // this frame was suspended owns it now and must not be cleared.
-        if currentTurn?.generation == generation {
-            currentTurn = nil
         }
     }
 

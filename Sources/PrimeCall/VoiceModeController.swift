@@ -272,6 +272,12 @@ public final class VoiceModeController {
     /// syllable lands before collect (issue #34). Injectable so tests run it
     /// at zero.
     @ObservationIgnored var pushToTalkTailMilliseconds: Int64 = 250
+    /// The tail wait itself (issue #34): injectable so tests drive the tail
+    /// deterministically (park on a continuation) instead of a wall-clock
+    /// sleep. The default is the real sleep for `milliseconds`.
+    @ObservationIgnored var pushToTalkTailWaiter: @MainActor (_ milliseconds: Int64) async -> Void = { milliseconds in
+        try? await Task.sleep(for: .milliseconds(milliseconds))
+    }
     /// Observer ending every hold when the app resigns active (a key-up
     /// delivered elsewhere must not strand an open gate, issue #34).
     @ObservationIgnored nonisolated(unsafe) private var resignActiveObserver: NSObjectProtocol?
@@ -573,15 +579,17 @@ public final class VoiceModeController {
     static let pushToTalkSpeechEnergyThreshold: Int16 = 512
 
     /// True when the captured PCM's peak amplitude clears the energy floor.
+    /// Magnitudes are compared in `Int32`: a clipped sample (`Int16.min`,
+    /// -32768) must count as full-scale energy, not trap the app.
     static func hasSpeechEnergy(_ pcm: Data) -> Bool {
-        var peak: Int16 = 0
+        var peak: Int32 = 0
         pcm.withUnsafeBytes { raw in
             for sample in raw.bindMemory(to: Int16.self) {
-                let magnitude = sample < 0 ? Int16(-Int32(sample)) : sample
+                let magnitude = abs(Int32(sample))
                 if magnitude > peak { peak = magnitude }
             }
         }
-        return peak >= pushToTalkSpeechEnergyThreshold
+        return peak >= Int32(pushToTalkSpeechEnergyThreshold)
     }
 
     /// Begins a push-to-talk hold from one source (Space / ⌥Space down, or
@@ -654,7 +662,7 @@ public final class VoiceModeController {
             return
         }
         if tail, pushToTalkTailMilliseconds > 0 {
-            try? await Task.sleep(for: .milliseconds(pushToTalkTailMilliseconds))
+            await pushToTalkTailWaiter(pushToTalkTailMilliseconds)
         }
         // A newer hold began during the tail (quick re-press): its audio
         // simply continues in the buffer; this stale end touches nothing.

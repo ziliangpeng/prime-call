@@ -353,6 +353,10 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
     /// history never keeps an assistant `tool_calls` message separated from
     /// its `tool` messages (issue #34).
     private var unansweredToolCalls: [ChatCompletions.Reply.ToolCall] = []
+    /// Whether the in-flight turn already spoke (issue #34): the cancel's
+    /// `turnFinished` reports it, like F1 does — a turn cancelled after its
+    /// acknowledgement played did speak.
+    private var currentTurnSpoke = false
 
     private static let truncatedUtteranceLimit = 64
 
@@ -474,7 +478,7 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
         turnGeneration &+= 1
         appendMissingToolResults()
         turn.task.cancel()
-        onEvent(.turnFinished(utteranceID: turn.utteranceID, spoke: false))
+        onEvent(.turnFinished(utteranceID: turn.utteranceID, spoke: currentTurnSpoke))
     }
 
     // MARK: Typed-as-speech entry (M3)
@@ -508,7 +512,18 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
         turnGeneration &+= 1
         let generation = turnGeneration
         unansweredToolCalls = []
+        currentTurnSpoke = false
         let task = Task {
+            // The body leaves the turn slot itself, synchronously with its
+            // own completion: a cancel that lands between the body's final
+            // event and this defer cannot run (no await in between), so the
+            // exactly-once terminal event is unconditional — the cancel finds
+            // an empty slot and stays silent.
+            defer {
+                if currentTurn?.generation == generation {
+                    currentTurn = nil
+                }
+            }
             try await performTurn(generation: generation, utteranceID: utteranceID, transcript: transcript)
         }
         currentTurn = (utteranceID, generation, task)
@@ -518,11 +533,6 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
             // A cancelled or superseded turn reports nothing further to the
             // caller: its terminal event was emitted by the cancel itself.
             if !task.isCancelled { throw error }
-        }
-        // A completed turn leaves the slot; a newer turn that started while
-        // this frame was suspended owns it now and must not be cleared.
-        if currentTurn?.generation == generation {
-            currentTurn = nil
         }
     }
 
@@ -594,6 +604,7 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
                 if let content = reply.content, !content.isEmpty {
                     if emitSpeech(utteranceID: utteranceID, kind: kind, text: content) {
                         spoke = true
+                        currentTurnSpoke = true
                     }
                 }
                 guard turnGeneration == generation else { return }

@@ -351,6 +351,10 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// once, so the history never keeps an assistant `tool_calls` message
     /// separated from its `tool` messages (issue #34).
     private var unansweredToolCalls: [ChatCompletions.Reply.ToolCall] = []
+    /// Whether the in-flight turn already spoke (issue #34): the cancel's
+    /// `turnFinished` reports it, like F1 does — a turn cancelled after its
+    /// acknowledgement played did speak.
+    private var currentTurnSpoke = false
 
     private static let truncatedUtteranceLimit = 64
 
@@ -460,7 +464,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         // The cancelled turn's terminal event, emitted exactly once and at
         // once (issue #34): the turn task's own exit path stays silent for a
         // superseded generation.
-        onEvent(.turnFinished(utteranceID: turn.utteranceID, spoke: false))
+        onEvent(.turnFinished(utteranceID: turn.utteranceID, spoke: currentTurnSpoke))
     }
 
     // MARK: Spoken input (STT + model turn + TTS)
@@ -514,7 +518,18 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         turnGeneration &+= 1
         let generation = turnGeneration
         unansweredToolCalls = []
+        currentTurnSpoke = false
         let task = Task {
+            // The body leaves the turn slot itself, synchronously with its
+            // own completion: a cancel that lands between the body's final
+            // event and this defer cannot run (no await in between), so the
+            // exactly-once terminal event is unconditional — the cancel finds
+            // an empty slot and stays silent.
+            defer {
+                if currentTurn?.generation == generation {
+                    currentTurn = nil
+                }
+            }
             try await performTurn(generation: generation, utteranceID: utteranceID, input: input)
         }
         currentTurn = (utteranceID, generation, task)
@@ -524,11 +539,6 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             // A cancelled or superseded turn reports nothing further to the
             // caller: its terminal event was emitted by the cancel itself.
             if !task.isCancelled { throw error }
-        }
-        // A completed turn leaves the slot; a newer turn that started while
-        // this frame was suspended owns it now and must not be cleared.
-        if currentTurn?.generation == generation {
-            currentTurn = nil
         }
     }
 
@@ -645,8 +655,9 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                 // `{"status":"cancelled"}` results (issue #34).
                 unansweredToolCalls = reply.toolCalls
                 if let content = reply.content, !content.isEmpty {
-                    if try await synthesize(utteranceID: utteranceID, kind: kind, text: content) {
+                    if try await synthesize(utteranceID: utteranceID, kind: kind, text: content, generation: generation) {
                         spoke = true
+                        currentTurnSpoke = true
                     }
                 }
                 guard turnGeneration == generation else { return }
@@ -734,10 +745,17 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// One TTS exchange: POST `/audio/speech` with the exact text (no LLM, no
     /// tools — I7) and stream the returned PCM16 body as frames. A truncation
     /// that landed before or during the stream suppresses everything not yet
-    /// emitted and stops the stream at the next frame boundary. Returns true
-    /// when the agent-speech triplet was emitted (issue #34 `turnFinished`).
+    /// emitted and stops the stream at the next frame boundary; so does a
+    /// cancel of the turn the synthesis belongs to (`generation`, issue #34 —
+    /// a cancelled turn never emits its speech). Returns true when the
+    /// agent-speech triplet was emitted (issue #34 `turnFinished`).
     @discardableResult
-    private func synthesize(utteranceID: UtteranceID, kind: UtteranceKind, text: String) async throws -> Bool {
+    private func synthesize(
+        utteranceID: UtteranceID,
+        kind: UtteranceKind,
+        text: String,
+        generation: Int? = nil
+    ) async throws -> Bool {
         if let index = truncatedUtterances.firstIndex(of: utteranceID) {
             truncatedUtterances.remove(at: index)
             return false
@@ -766,6 +784,12 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         // The truncation may have landed while the request was in flight.
         if let index = truncatedUtterances.firstIndex(of: utteranceID) {
             truncatedUtterances.remove(at: index)
+            return false
+        }
+        // So may a cancel of the owning turn (issue #34): a transport that
+        // ignores task cancellation still returns here — a superseded turn
+        // never emits its speech.
+        if let generation, turnGeneration != generation {
             return false
         }
         onEvent(.agentSpeechStarted(utteranceID: utteranceID, kind: kind))
