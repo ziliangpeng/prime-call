@@ -270,6 +270,25 @@ struct M6PillAndHotkeysTests {
         #expect(!panel.hidesOnDeactivate)
     }
 
+    @Test func pillPanelStaysFixedSizeAndHostingDoesNotResizeTheWindow() {
+        let controller = FloatingPillController(rootView: Text("pill"))
+        let panel = controller.panel
+
+        // The hosting controller never drives the window size: its sizingOptions
+        // are empty, so SwiftUI content updates cannot resize the panel.
+        #expect(panel.contentViewController is NSHostingController<SwiftUI.AnyView>)
+        #expect((panel.contentViewController as? NSHostingController<SwiftUI.AnyView>)?.sizingOptions.isEmpty == true)
+
+        // A content change (floor label, task summary) must not resize the
+        // panel (regression test for the NSGenericException
+        // update-constraints abort).
+        let hosting = panel.contentViewController as? NSHostingController<SwiftUI.AnyView>
+        hosting?.rootView = AnyView(
+            Text("changed content").frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
+        #expect(panel.frame.size == NSSize(width: 620, height: 56))
+    }
+
     @Test func pillShowsOnlyWhileVoiceModeIsActive() {
         let controller = FloatingPillController(rootView: Text("pill"))
 
