@@ -784,7 +784,7 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
 /// the in-flight turn — its URLSession requests stop, the conversation history
 /// is closed synchronously (no `tool_calls` message is ever left separated
 /// from its `tool` messages), and `turnFinished` is emitted exactly once.
-@Suite struct F2TurnCancellationTests {
+@Suite(.serialized) struct F2TurnCancellationTests {
 
     private func makeStartedProvider(
         transport: MockHTTPTransport,

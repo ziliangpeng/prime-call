@@ -827,7 +827,7 @@ private enum MockOutcome: CaseIterable {
 /// new utterance, a `truncate` of the turn's id, or `cancelCurrentTurn`
 /// cancels the in-flight turn — the URLSession request stops, and
 /// `turnFinished` is emitted exactly once.
-@Suite struct T1TurnCancellationTests {
+@Suite(.serialized) struct T1TurnCancellationTests {
 
     private func makeStartedProvider(
         transport: MockHTTPTransport,

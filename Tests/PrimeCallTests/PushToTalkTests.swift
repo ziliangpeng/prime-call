@@ -33,6 +33,13 @@ private func speechFrame(_ amplitude: Double) -> [Int16] {
     }
 }
 
+/// A loud speech-like chunk of any length (24 kHz mono PCM16).
+private func speechChunk(sampleCount: Int) -> [Int16] {
+    (0..<sampleCount).map { i in
+        Int16(0.05 * 32768 * sin(2 * .pi * 440 * Double(i % 240) / 24_000))
+    }
+}
+
 private func quietFrame() -> [Int16] {
     (0..<240).map { _ in Int16(8) }
 }
@@ -299,6 +306,7 @@ struct PushToTalkSettingsTests {
 /// loop. The reducer clock is virtual, so hold durations (the 350 ms minimum)
 /// are scripted, never slept.
 @MainActor
+@Suite(.serialized)
 struct PushToTalkControllerTests {
 
     /// Holds the mock the controller's foreground factory built (the factory
@@ -748,14 +756,13 @@ struct PushToTalkControllerTests {
         await voice.beginPushToTalk(source: .spacebar)
         #expect(voice.isPushToTalkActive)
 
-        // 60 s of speech (the mic buffer's hard cap): ingesting it
-        // synchronously trips the cap inside the last append; the cap handler
-        // hops to the main actor and ends the hold.
-        var firstFrame: [Int16] = []
-        for index in 0..<6_001 {
-            let frame = speechFrame(0.05)
-            if index == 0 { firstFrame = frame }
-            wiring.pipeline.ingestCapturedFrame(frame)
+        // 60 s of speech (the mic buffer's hard cap), ingested as a few large
+        // chunks: the cap trips inside the final append; the cap handler hops
+        // to the main actor and ends the hold.
+        let firstFrame = speechChunk(sampleCount: 240)
+        wiring.pipeline.ingestCapturedFrame(firstFrame)
+        for _ in 0..<5 {
+            wiring.pipeline.ingestCapturedFrame(speechChunk(sampleCount: 288_000))
         }
 
         // The cap ended the hold and submitted the audio from its start (the

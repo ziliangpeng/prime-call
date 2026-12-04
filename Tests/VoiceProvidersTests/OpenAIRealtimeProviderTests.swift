@@ -323,6 +323,13 @@ private func waitUntil(
     )
 
     try await provider.sendUserSpeech(utteranceID: UtteranceID("u1"), transcript: "Hello from a fake session.")
+    // `sendUserSpeech` returns once the response is created; the deltas and
+    // `response.done` stream through the pump afterwards — wait for the
+    // stream to finish before asserting on it (issue #34 review: the direct
+    // event assertions raced the pump on slow runners).
+    #expect(await waitUntil {
+        events.all.contains(.agentSpeechEnded(utteranceID: UtteranceID("u1")))
+    })
 
     let sent = mock.sentObjects
     // [session.update, board item, user item, response.create]
@@ -493,13 +500,17 @@ private func waitUntil(
         // No response.done: the response stays in flight, like a mid-utterance barge-in.
     }
     let events = EventLog()
-    let provider = makeProvider(transports: [mock], events: events)
+    let frames = AudioFrameLog()
+    let provider = makeProvider(transports: [mock], events: events, audio: frames)
     try await provider.start(
         sessionID: SessionID("sess_alpha"),
         segmentID: SegmentID("seg_1"),
         board: makeBoard([])
     )
     try await provider.sendUserSpeech(utteranceID: UtteranceID("u1"), transcript: "Keep counting.")
+    // The audio item (id + content index) is learned from the first pumped
+    // audio delta — wait until the pump has processed it before truncating.
+    #expect(await waitUntil { !frames.all.isEmpty })
 
     await provider.updatePlayedMilliseconds(utteranceID: UtteranceID("u1"), playedMilliseconds: 1234)
     try await provider.truncate(utteranceID: UtteranceID("u1"))
@@ -525,13 +536,17 @@ private func waitUntil(
         ]
     }
     let events = EventLog()
-    let provider = makeProvider(transports: [mock], events: events)
+    let frames = AudioFrameLog()
+    let provider = makeProvider(transports: [mock], events: events, audio: frames)
     try await provider.start(
         sessionID: SessionID("sess_alpha"),
         segmentID: SegmentID("seg_1"),
         board: makeBoard([])
     )
     try await provider.sendUserSpeech(utteranceID: UtteranceID("u1"), transcript: "Keep counting.")
+    // The audio item is learned from the first pumped audio delta — wait
+    // until the pump has processed it before truncating.
+    #expect(await waitUntil { !frames.all.isEmpty })
 
     // No played-ms report: the received-bytes estimate is used (24 kHz PCM16).
     try await provider.truncate(utteranceID: UtteranceID("u1"))
@@ -1050,7 +1065,7 @@ private func waitUntil(
 /// engine): a press's `cancelCurrentTurn` cancels the in-flight turn task and
 /// asks the server to cancel the turn's response, and `turnFinished` is
 /// emitted exactly once. Truncating the in-flight turn's id cancels it too.
-@Suite struct F1TurnCancellationTests {
+@Suite(.serialized) struct F1TurnCancellationTests {
 
     @Test func cancelCurrentTurnCancelsTheResponseAndEmitsTurnFinishedOnce() async throws {
         let mock = MockRealtimeTransport()
