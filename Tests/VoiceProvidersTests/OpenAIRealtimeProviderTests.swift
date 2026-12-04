@@ -323,6 +323,13 @@ private func waitUntil(
     )
 
     try await provider.sendUserSpeech(utteranceID: UtteranceID("u1"), transcript: "Hello from a fake session.")
+    // `sendUserSpeech` returns once the response is created; the deltas and
+    // `response.done` stream through the pump afterwards — wait for the
+    // stream to finish before asserting on it (issue #34 review: the direct
+    // event assertions raced the pump on slow runners).
+    #expect(await waitUntil {
+        events.all.contains(.agentSpeechEnded(utteranceID: UtteranceID("u1")))
+    })
 
     let sent = mock.sentObjects
     // [session.update, board item, user item, response.create]
@@ -493,13 +500,17 @@ private func waitUntil(
         // No response.done: the response stays in flight, like a mid-utterance barge-in.
     }
     let events = EventLog()
-    let provider = makeProvider(transports: [mock], events: events)
+    let frames = AudioFrameLog()
+    let provider = makeProvider(transports: [mock], events: events, audio: frames)
     try await provider.start(
         sessionID: SessionID("sess_alpha"),
         segmentID: SegmentID("seg_1"),
         board: makeBoard([])
     )
     try await provider.sendUserSpeech(utteranceID: UtteranceID("u1"), transcript: "Keep counting.")
+    // The audio item (id + content index) is learned from the first pumped
+    // audio delta — wait until the pump has processed it before truncating.
+    #expect(await waitUntil { !frames.all.isEmpty })
 
     await provider.updatePlayedMilliseconds(utteranceID: UtteranceID("u1"), playedMilliseconds: 1234)
     try await provider.truncate(utteranceID: UtteranceID("u1"))
@@ -525,13 +536,17 @@ private func waitUntil(
         ]
     }
     let events = EventLog()
-    let provider = makeProvider(transports: [mock], events: events)
+    let frames = AudioFrameLog()
+    let provider = makeProvider(transports: [mock], events: events, audio: frames)
     try await provider.start(
         sessionID: SessionID("sess_alpha"),
         segmentID: SegmentID("seg_1"),
         board: makeBoard([])
     )
     try await provider.sendUserSpeech(utteranceID: UtteranceID("u1"), transcript: "Keep counting.")
+    // The audio item is learned from the first pumped audio delta — wait
+    // until the pump has processed it before truncating.
+    #expect(await waitUntil { !frames.all.isEmpty })
 
     // No played-ms report: the received-bytes estimate is used (24 kHz PCM16).
     try await provider.truncate(utteranceID: UtteranceID("u1"))
@@ -1041,4 +1056,103 @@ private func waitUntil(
     }
     let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
     #expect(finished == [.turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: false)])
+}
+
+
+// MARK: - Turn cancellation (issue #34 A2)
+
+/// One cancellable turn task per provider (issue #34, the F1 realtime
+/// engine): a press's `cancelCurrentTurn` cancels the in-flight turn task and
+/// asks the server to cancel the turn's response, and `turnFinished` is
+/// emitted exactly once. Truncating the in-flight turn's id cancels it too.
+@Suite(.serialized) struct F1TurnCancellationTests {
+
+    @Test func cancelCurrentTurnCancelsTheResponseAndEmitsTurnFinishedOnce() async throws {
+        let mock = MockRealtimeTransport()
+        scriptStandardServer(mock)
+        mock.whenSent("input_audio_buffer.append") { _, _ in [] }
+        mock.whenSent("input_audio_buffer.commit") { _, _ in
+            [frame("input_audio_buffer.committed")]
+        }
+        // The response starts but never completes on its own: the turn parks
+        // in awaitDone.
+        mock.whenSent("response.create") { _, _ in
+            [frame("response.created", ["response": ["id": "resp_auto", "status": "in_progress"]])]
+        }
+        // The server ends the response when asked to cancel — exactly what a
+        // real endpoint does for `response.cancel`.
+        mock.whenSent("response.cancel") { _, _ in
+            [frame("response.done", [
+                "response": ["id": "resp_auto", "status": "cancelled", "output": [["type": "message"]]],
+            ])]
+        }
+        let events = EventLog()
+        let provider = makeProvider(transports: [mock], events: events)
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: makeBoard(["Deploy the widget"])
+        )
+
+        let turn = Task { try? await provider.sendUserAudio(Data([0x01, 0x02, 0x03, 0x04])) }
+        // The response is in flight AND attributed: `agentSpeechStarted` is
+        // emitted by the pump when `response.created` is processed, so at
+        // this point the provider knows the turn's response id and it is the
+        // active one — the cancel provably has a response to cancel (the
+        // wire-shape assertion below depends on it).
+        let inFlight = await waitUntil(timeout: 5) {
+            events.all.contains(.agentSpeechStarted(utteranceID: UtteranceID("spoken_1"), kind: .smallTalk))
+        }
+        #expect(inFlight)
+
+        await provider.cancelCurrentTurn()
+        _ = await turn.value
+
+        // The server was asked to cancel the turn's response, and the turn
+        // ended with exactly one terminal event (spoke: the response had
+        // started streaming before the cancel — F1's `spoke` semantics).
+        #expect(mock.sentObjects(ofType: "response.cancel").count == 1)
+        let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
+        #expect(finished == [.turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: true)])
+    }
+
+    @Test func truncateOfTheInFlightTurnCancelsIt() async throws {
+        let mock = MockRealtimeTransport()
+        scriptStandardServer(mock)
+        mock.whenSent("input_audio_buffer.append") { _, _ in [] }
+        mock.whenSent("input_audio_buffer.commit") { _, _ in
+            [frame("input_audio_buffer.committed")]
+        }
+        mock.whenSent("response.create") { _, _ in
+            [frame("response.created", ["response": ["id": "resp_auto", "status": "in_progress"]])]
+        }
+        mock.whenSent("response.cancel") { _, _ in
+            [frame("response.done", [
+                "response": ["id": "resp_auto", "status": "cancelled", "output": [["type": "message"]]],
+            ])]
+        }
+        let events = EventLog()
+        let provider = makeProvider(transports: [mock], events: events)
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: makeBoard([])
+        )
+
+        let turn = Task { try? await provider.sendUserAudio(Data([0x01, 0x02, 0x03, 0x04])) }
+        // The response is in flight AND attributed (see the cancel test):
+        // the truncate provably has an active response to cancel — exactly
+        // once (no duplicate `response.cancel`, review nit 4).
+        let inFlight = await waitUntil(timeout: 5) {
+            events.all.contains(.agentSpeechStarted(utteranceID: UtteranceID("spoken_1"), kind: .smallTalk))
+        }
+        #expect(inFlight)
+
+        try await provider.truncate(utteranceID: UtteranceID("spoken_1"))
+        _ = await turn.value
+        #expect(mock.sentObjects(ofType: "response.cancel").count == 1)
+
+        let finished = events.all.filter { if case .turnFinished = $0 { return true }; return false }
+        #expect(finished == [.turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: true)])
+    }
 }

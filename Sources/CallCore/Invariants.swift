@@ -292,7 +292,7 @@ public enum InvariantChecker {
         // 1.2 s window, never dispatched.
         let isUserSpeech: Bool
         switch event.event {
-        case .audio(.speechOnset), .audio(.bargeInConfirmed):
+        case .audio(.speechOnset), .audio(.bargeInConfirmed), .ui(.pushToTalkPressed):
             isUserSpeech = true
         default:
             isUserSpeech = false

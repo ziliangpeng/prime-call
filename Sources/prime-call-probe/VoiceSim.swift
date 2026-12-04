@@ -399,6 +399,8 @@ private final class ScriptedRun: @unchecked Sendable {
                 emitted.append(contentsOf: foreground.speak(utteranceID: utteranceID, text: text, kind: kind))
             case .truncate(let utteranceID):
                 foreground.truncate(utteranceID: utteranceID)
+            case .cancelForegroundTurn:
+                break // the scripted foreground has no in-flight turn task
             case .sidecarAppend:
                 sidecarRecords += 1
             case .startCapture, .stopCapture, .duckPlayback, .flushPlayback, .setPlaybackEpoch:
@@ -842,6 +844,13 @@ private final class LiveVoiceSim: @unchecked Sendable {
 
         case .truncate(let utteranceID):
             try? await foreground.truncate(utteranceID: utteranceID)
+
+        case .cancelForegroundTurn:
+            // A push-to-talk press cancelled the in-flight turn (issue #34);
+            // providers that support outright cancellation stop it here.
+            if let cancellable = foreground as? any CancellableForegroundVoice {
+                await cancellable.cancelCurrentTurn()
+            }
 
         case .scheduleTimer(let request):
             armTimer(request)

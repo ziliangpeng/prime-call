@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 
@@ -91,6 +92,21 @@ public enum VoiceModeError: Error, Equatable, LocalizedError {
     }
 }
 
+// MARK: - Push-to-talk hold sources
+
+/// Where a push-to-talk hold comes from (issue #34): the in-app Spacebar, the
+/// global ⌥Space hotkey, or the on-screen hold button. Holds are tracked as a
+/// SET of sources — press Space, then the button: releasing one leaves the
+/// other's hold running; the hold ends when the last source releases.
+public enum PushToTalkSource: String, Sendable, Hashable {
+    /// The local Spacebar monitor (app focused).
+    case spacebar
+    /// The global ⌥Space Carbon hotkey (any app focused).
+    case globalHotkey
+    /// The on-screen hold-to-talk button (mouse or trackpad).
+    case onScreenButton
+}
+
 // MARK: - Floor badge
 
 /// The live Floor state shown in the Voice Bar (P3).
@@ -166,8 +182,9 @@ public final class VoiceModeController {
     /// like a muted microphone would refuse capture; the real mic gate lands with
     /// the AudioIO wiring.
     public private(set) var isMicMuted = false
-    /// True while a push-to-talk key (Space, ⌥Space, or the on-screen button)
-    /// is held: the capture gate is open and the floor is the user's.
+    /// True while a push-to-talk hold is live (any source held, or the short
+    /// capture tail after the last release): the capture gate is open and the
+    /// floor is the user's.
     public private(set) var isPushToTalkActive = false
     /// How Voice Mode captures the microphone. Push-to-talk is the default:
     /// the capture gate stays closed except while the key is held, and the
@@ -239,6 +256,32 @@ public final class VoiceModeController {
     @ObservationIgnored nonisolated(unsafe) private var audioTask: Task<Void, Never>?
     @ObservationIgnored private var timerTasks: [TimerKind: [Task<Void, Never>]] = [:]
 
+    // MARK: Push-to-talk hold state (issue #34)
+
+    /// Sources whose key is currently down. A hold is live while this set is
+    /// non-empty; releasing one source of several never ends the hold.
+    @ObservationIgnored private var heldSources: Set<PushToTalkSource> = []
+    /// The current hold's token: bumped on every new hold and every hold end,
+    /// so a stale tail or cap path can never clobber a newer hold (each
+    /// release closes its own press).
+    @ObservationIgnored private var holdToken = 0
+    /// When the current hold began (the reducer clock; measures the minimum
+    /// hold so a quick tap means "interrupt only", never a submission).
+    @ObservationIgnored private var holdStartedAt: Timestamp?
+    /// Capture tail after key-up: how long the gate stays open so the final
+    /// syllable lands before collect (issue #34). Injectable so tests run it
+    /// at zero.
+    @ObservationIgnored var pushToTalkTailMilliseconds: Int64 = 250
+    /// The tail wait itself (issue #34): injectable so tests drive the tail
+    /// deterministically (park on a continuation) instead of a wall-clock
+    /// sleep. The default is the real sleep for `milliseconds`.
+    @ObservationIgnored var pushToTalkTailWaiter: @MainActor (_ milliseconds: Int64) async -> Void = { milliseconds in
+        try? await Task.sleep(for: .milliseconds(milliseconds))
+    }
+    /// Observer ending every hold when the app resigns active (a key-up
+    /// delivered elsewhere must not strand an open gate, issue #34).
+    @ObservationIgnored nonisolated(unsafe) private var resignActiveObserver: NSObjectProtocol?
+
     public init(
         sessionID: SessionID,
         service: any TextDaemonService,
@@ -272,6 +315,9 @@ public final class VoiceModeController {
         for tasks in timerTasks.values {
             for task in tasks { task.cancel() }
         }
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+        }
     }
 
     // MARK: Lifecycle
@@ -281,6 +327,16 @@ public final class VoiceModeController {
     public func start() async {
         guard !started else { return }
         started = true
+
+        // The 60 s hold cap ends the hold and submits from the start (issue
+        // #34): the mic buffer fires on the capture thread, so hop to the
+        // main actor.
+        audio?.micBuffer.onHoldCapReached = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.handleHoldCapReached()
+            }
+        }
+        installResignActiveObserver()
 
         let stream = channel.open()
         foregroundTask = Task { [weak self] in
@@ -307,8 +363,35 @@ public final class VoiceModeController {
                     guard Self.forwardsPipelineAudioEvent(event, inputMode: self.inputMode) else {
                         continue
                     }
+                    // A drain of an utterance whose FIFO overflowed is NOT a
+                    // full delivery (issue #34, I4): report it as truncated so
+                    // the reducer recovers the announcement instead of
+                    // marking it delivered.
+                    if case .playbackDrained(let utteranceID) = event,
+                       audio.consumeOverflow(utteranceID: utteranceID) {
+                        await self.process(.audio(.playbackOverflowed(utteranceID: utteranceID)))
+                        continue
+                    }
                     await self.process(.audio(event))
                 }
+            }
+        }
+    }
+
+    /// Ends every hold when the app resigns active (issue #34): a key-up
+    /// delivered to another app must not strand an open capture gate. The
+    /// hold ends like a release — tail, then submit — exactly as the
+    /// Spacebar monitor's own force-release does for its key.
+    private func installResignActiveObserver() {
+        guard resignActiveObserver == nil else { return }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard Thread.isMainThread else { return }
+            Task { @MainActor [weak self] in
+                await self?.releaseAllHeldSources()
             }
         }
     }
@@ -320,6 +403,10 @@ public final class VoiceModeController {
         foregroundTask = nil
         workerTask = nil
         audioTask = nil
+        if let observer = resignActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            resignActiveObserver = nil
+        }
         // The mic indicator turns off immediately, even at app teardown.
         await audio?.stopCapture()
         channel.close()
@@ -348,7 +435,7 @@ public final class VoiceModeController {
         activeSegmentID = nil
         isHoldingDispatch = false
         isMicMuted = false
-        isPushToTalkActive = false
+        endHoldDiscardingAudio()
         activeAgentUtteranceID = nil
         taskBoardEntries = []
         speechMarks = []
@@ -403,10 +490,10 @@ public final class VoiceModeController {
 
     /// Ends Voice Mode: zero `.abort`, held dispatch flushed, unprocessed speech
     /// becomes a composer draft (I13/I14/I15). A held push-to-talk key releases
-    /// with the segment and the capture gate closes.
+    /// with the segment: the hold ends at once, its audio is discarded, and the
+    /// capture gate closes (issue #34).
     public func endVoiceMode() async {
-        isPushToTalkActive = false
-        audio?.micBuffer.setCaptureGate(false)
+        endHoldDiscardingAudio()
         await process(.ui(.textModeRequested))
     }
 
@@ -480,49 +567,135 @@ public final class VoiceModeController {
         }
     }
 
-    /// Minimum captured PCM (bytes) a push-to-talk hold must produce to be
-    /// sent: 100 ms of 24 kHz mono PCM16 (4800 bytes). Shorter holds are
-    /// dropped as accidental taps.
-    static let pushToTalkMinimumPCMBytes = 4_800
+    /// Minimum hold (issue #34): 350 ms. A shorter press is an accidental tap
+    /// and means "interrupt only" — a useful gesture, never a submission.
+    static let pushToTalkMinimumHoldMilliseconds: Int64 = 350
+    /// Minimum captured PCM (bytes) for a submitted hold: 350 ms of 24 kHz
+    /// mono PCM16 (16,800 bytes) — consistent with the minimum hold.
+    static let pushToTalkMinimumPCMBytes = 16_800
+    /// Peak-amplitude floor for a submitted hold (issue #34, the simple
+    /// energy check): a hold that captured only near-silence is dropped like
+    /// a short tap — STT on noise invents words.
+    static let pushToTalkSpeechEnergyThreshold: Int16 = 512
 
-    /// Begins a push-to-talk hold (Space / ⌥Space down, or the on-screen
-    /// button pressed). The hold arms synchronously — buffer reset, gate open,
-    /// flag set — before the first `await`, so a quick tap's release (or a
-    /// second press from another input path) can never race past the arming
-    /// and leave the gate stuck open. If the agent is speaking, the barge-in
-    /// (I3: flush playback, truncate the utterance) runs next as an awaited
-    /// round trip; audio captured during it is the user's speech from press
-    /// time on, which is exactly what should be captured. A draining tail
-    /// with the floor already `.thinking`/`.draining` is NOT flushed — the
-    /// same window hands-free VAD has; only a confirmed press interrupts.
-    public func beginPushToTalk() async {
-        guard isVoiceActive, inputMode == .pushToTalk, !isMicMuted, !isPushToTalkActive else {
-            return
+    /// True when the captured PCM's peak amplitude clears the energy floor.
+    /// Magnitudes are compared in `Int32`: a clipped sample (`Int16.min`,
+    /// -32768) must count as full-scale energy, not trap the app.
+    static func hasSpeechEnergy(_ pcm: Data) -> Bool {
+        var peak: Int32 = 0
+        pcm.withUnsafeBytes { raw in
+            for sample in raw.bindMemory(to: Int16.self) {
+                let magnitude = abs(Int32(sample))
+                if magnitude > peak { peak = magnitude }
+            }
         }
-        // Arm before any await (see above): everything below this line is
-        // interruptible, and `endPushToTalk`'s guard must already see an
-        // armed hold when a release arrives mid-barge-in.
-        audio?.micBuffer.reset()
-        audio?.micBuffer.setCaptureGate(true)
-        isPushToTalkActive = true
-        if activeAgentUtteranceID != nil {
-            await interruptSpeaking()
-        }
-        await process(.audio(.speechOnset))
+        return peak >= Int32(pushToTalkSpeechEnergyThreshold)
     }
 
-    /// Ends a push-to-talk hold: the capture gate closes, the floor moves on,
-    /// and the exactly-captured PCM is dispatched to the provider as one
-    /// finalized utterance (100 ms minimum; shorter holds are dropped).
-    public func endPushToTalk() async {
-        guard isPushToTalkActive else { return }
+    /// Begins a push-to-talk hold from one source (Space / ⌥Space down, or
+    /// the on-screen button pressed; issue #34). The hold arms synchronously —
+    /// source set, hold token, gate open (with the rolling ~300 ms pre-roll,
+    /// unless agent audio was playing at press time), flag set — before the
+    /// first `await`, so a quick tap's release can never race past the arming
+    /// and leave the gate stuck open. The interrupt itself (I3: flush
+    /// playback, truncate, cancel the in-flight turn) runs as the reducer's
+    /// `.pushToTalkPressed` step next; audio captured during it is the user's
+    /// speech from press time on, which is exactly what should be captured.
+    public func beginPushToTalk(source: PushToTalkSource) async {
+        guard isVoiceActive, inputMode == .pushToTalk, !isMicMuted,
+              !heldSources.contains(source) else {
+            return
+        }
+        if heldSources.isEmpty {
+            holdToken &+= 1
+            holdStartedAt = clock.now()
+            // The pre-roll would contain the agent's own voice when agent
+            // audio was playing (streaming or draining) at press time: start
+            // clean instead.
+            audio?.micBuffer.beginHold(includePreroll: activeAgentUtteranceID == nil)
+            isPushToTalkActive = true
+        }
+        heldSources.insert(source)
+        await process(.ui(.pushToTalkPressed))
+    }
+
+    /// Ends one source's hold (key up, button release, or a force-release
+    /// from a lifecycle observer). The LAST release ends the hold: short taps
+    /// close the gate synchronously (interrupt only), longer holds keep
+    /// capturing the ~250 ms tail, then collect and submit exactly what was
+    /// captured. A release for a source that is not held is a no-op — each
+    /// release closes its own press.
+    public func endPushToTalk(source: PushToTalkSource) async {
+        guard heldSources.contains(source) else { return }
+        heldSources.remove(source)
+        guard heldSources.isEmpty else { return }
+        await finishHold(token: holdToken, tail: true)
+    }
+
+    /// Releases every held source at once (app resigned active, issue #34):
+    /// the last release runs the normal hold end — tail, then submit.
+    func releaseAllHeldSources() async {
+        let sources = heldSources
+        for source in sources {
+            await endPushToTalk(source: source)
+        }
+    }
+
+    /// Ends the current hold (issue #34). `tail`: keep capturing briefly
+    /// after key-up so the final syllable lands before collect; the 60 s cap
+    /// path skips it (the hold is already at its bound). A quick tap below
+    /// the minimum hold is an interrupt-only gesture: the gate closes
+    /// synchronously right here, before any await, so a release racing the
+    /// press's interrupt round trip can never leave it open.
+    private func finishHold(token: Int, tail: Bool) async {
+        let heldMs = holdStartedAt.map {
+            clock.now().millisecondsSinceEpoch - $0.millisecondsSinceEpoch
+        } ?? 0
+        if tail, heldMs < Self.pushToTalkMinimumHoldMilliseconds {
+            audio?.micBuffer.setCaptureGate(false)
+            // Discard the tap's audio but keep the pre-roll rolling for the
+            // next press.
+            _ = audio?.micBuffer.collect()
+            isPushToTalkActive = false
+            holdToken &+= 1
+            await process(.ui(.pushToTalkReleased))
+            return
+        }
+        if tail, pushToTalkTailMilliseconds > 0 {
+            await pushToTalkTailWaiter(pushToTalkTailMilliseconds)
+        }
+        // A newer hold began during the tail (quick re-press): its audio
+        // simply continues in the buffer; this stale end touches nothing.
+        guard holdToken == token else { return }
+        endCaptureGate()
+        let pcm = audio?.micBuffer.collect() ?? Data()
+        await process(.ui(.pushToTalkReleased))
+        await submitHoldAudio(pcm)
+    }
+
+    /// The 60 s hold cap (issue #34): the mic buffer dropped nothing — it
+    /// stopped storing at the bound — so the hold ends now and the full
+    /// audio from its start is submitted. The still-held keys' later
+    /// releases find an empty hold and are no-ops.
+    private func handleHoldCapReached() async {
+        guard isVoiceActive, isPushToTalkActive else { return }
+        await finishHold(token: holdToken, tail: false)
+    }
+
+    /// Closes the capture gate and ends the live-hold flag.
+    private func endCaptureGate() {
         audio?.micBuffer.setCaptureGate(false)
         isPushToTalkActive = false
-        // Collect before the reducer step (its `.speechEnded` handler drains
-        // the buffer for the hands-free path; here the PCM goes out directly).
-        let pcm = audio?.micBuffer.collect() ?? Data()
-        await process(.audio(.speechEnded))
-        guard !isMicMuted, pcm.count >= Self.pushToTalkMinimumPCMBytes else { return }
+        holdToken &+= 1
+    }
+
+    /// Submits one hold's captured PCM to the provider as a finalized
+    /// utterance (issue #34): the minimum-PCM and energy checks drop taps and
+    /// silent holds; a missing audio-capable provider is surfaced, not
+    /// silently swallowed.
+    private func submitHoldAudio(_ pcm: Data) async {
+        guard !isMicMuted else { return }
+        guard pcm.count >= Self.pushToTalkMinimumPCMBytes, Self.hasSpeechEnergy(pcm) else { return }
         guard let provider = foreground as? any AudioForegroundVoice else {
             // The user spoke but there is no audio-capable provider to send
             // to (segment ending, typed-only provider): surface it instead of
@@ -535,6 +708,17 @@ public final class VoiceModeController {
         } catch {
             lastError = Self.describe(error)
         }
+    }
+
+    /// Ends any live hold at once, discarding its audio (issue #34, every
+    /// exit path: Voice exit, session switch, rollover, reconnect): gate
+    /// closed, flags cleared, nothing sent — the segment ended and no mic
+    /// audio is retained (I11).
+    private func endHoldDiscardingAudio() {
+        guard isPushToTalkActive || !heldSources.isEmpty else { return }
+        heldSources.removeAll()
+        endCaptureGate()
+        audio?.micBuffer.reset()
     }
 
     /// Hands the exit-converted draft (I15) to the composer and clears it here.
@@ -684,6 +868,10 @@ public final class VoiceModeController {
                 }
 
             case .foregroundStop:
+                // Segment end on every path (exit, rollover, reconnect): a
+                // live hold ends with the segment, its audio discarded
+                // (issue #34).
+                endHoldDiscardingAudio()
                 let provider = foreground
                 foreground = nil
                 providerID = nil
@@ -691,6 +879,14 @@ public final class VoiceModeController {
 
             case .speak(let utteranceID, let text, let kind):
                 await speakAnnouncement(utteranceID: utteranceID, text: text, kind: kind)
+
+            case .cancelForegroundTurn:
+                // A push-to-talk press always cancels the provider's
+                // in-flight user turn (issue #34): STT, chat, or TTS —
+                // whichever stage it is in.
+                if let cancellable = foreground as? any CancellableForegroundVoice {
+                    await cancellable.cancelCurrentTurn()
+                }
 
             case .truncate(let utteranceID):
                 // Exact played position for F1's audio-item truncation (I3).

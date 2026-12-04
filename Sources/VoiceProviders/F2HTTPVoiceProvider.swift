@@ -334,6 +334,28 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     private var spokenUtteranceCount = 0
     private var typedUtteranceCount = 0
 
+    // MARK: Turn arbitration (issue #34)
+
+    /// The in-flight user turn, if any: the turn's utterance id and its
+    /// cancellable task. One turn at a time — a new utterance or a
+    /// `cancelCurrentTurn` / `truncate` of its id cancels the task, which
+    /// cancels the URLSession requests it is suspended in.
+    private var currentTurn: (utteranceID: UtteranceID, generation: Int, task: Task<Void, Error>)?
+    /// Bumped on every new turn and every cancel: a turn body that observes a
+    /// mismatch after one of its awaits stops at once — its results are stale.
+    private var turnGeneration = 0
+    /// Tool calls of the in-flight turn whose `tool` result messages are not
+    /// yet appended to the conversation (the window between appending the
+    /// assistant `tool_calls` message and the synchronous result append,
+    /// which spans the TTS `synthesize` await). A cancel appends them at
+    /// once, so the history never keeps an assistant `tool_calls` message
+    /// separated from its `tool` messages (issue #34).
+    private var unansweredToolCalls: [ChatCompletions.Reply.ToolCall] = []
+    /// Whether the in-flight turn already spoke (issue #34): the cancel's
+    /// `turnFinished` reports it, like F1 does — a turn cancelled after its
+    /// acknowledgement played did speak.
+    private var currentTurnSpoke = false
+
     private static let truncatedUtteranceLimit = 64
 
     public init(
@@ -375,8 +397,11 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
 
     /// Ends the segment locally: clears the conversation and emits a clean
     /// `disconnected` (no reason — an HTTP provider has no connection to lose).
-    /// No-op when no segment is live.
+    /// No-op when no segment is live. An in-flight turn is cancelled first —
+    /// its history is closed synchronously — so nothing dangles past the
+    /// segment (issue #34).
     public func stop() async {
+        cancelCurrentTurn()
         guard sessionReady else { return }
         sessionReady = false
         conversation = []
@@ -386,14 +411,10 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
 
     /// Streams one finalized user utterance (transcript already known, for
     /// example from a different STT front end) through the model turn and speaks
-    /// the reply.
+    /// the reply. Runs as the segment's one cancellable user turn (issue #34).
     public func sendUserSpeech(utteranceID: UtteranceID, transcript: String) async throws {
         try requireSession()
-        conversation.append(.object([
-            "role": .string("user"),
-            "content": .string(transcript),
-        ]))
-        try await runTurn(utteranceID: utteranceID, kind: .smallTalk)
+        try await runAsCurrentTurn(utteranceID: utteranceID, input: .transcript(transcript))
     }
 
     /// Announcement speech (I7: zero LLM calls). Posts `/audio/speech` directly
@@ -408,9 +429,13 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// speech events and frames still pending for it are suppressed, and a frame
     /// stream already in progress stops at the next frame boundary. Speech and
     /// frames already emitted cannot be retracted; the `Floor` owner handles
-    /// playback state.
+    /// playback state. Truncating the in-flight turn's id cancels the whole
+    /// turn task (issue #34).
     public func truncate(utteranceID: UtteranceID) async throws {
         try requireSession()
+        if currentTurn?.utteranceID == utteranceID {
+            cancelCurrentTurn()
+        }
         if !truncatedUtterances.contains(utteranceID) {
             truncatedUtterances.append(utteranceID)
             if truncatedUtterances.count > Self.truncatedUtteranceLimit {
@@ -419,33 +444,42 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         }
     }
 
+    /// Cancels the in-flight user turn outright (issue #34, the press-cancels
+    /// rule): the turn task is cancelled — which cancels the URLSession request
+    /// it is suspended in — and the conversation history is closed
+    /// synchronously: unanswered `tool` results are appended and the
+    /// interrupted assistant message marked, so the history never keeps an
+    /// assistant `tool_calls` message separated from its `tool` messages.
+    /// The cancelled turn's `turnFinished` was emitted by its own task at
+    /// cancel time; a late reply is suppressed. A no-op when no turn is in
+    /// flight.
+    public func cancelCurrentTurn() {
+        guard let turn = currentTurn else { return }
+        currentTurn = nil
+        turnGeneration &+= 1
+        // Close the history synchronously, BEFORE the cancelled task can
+        // resume: every unanswered tool call gets its result message.
+        appendMissingToolResults()
+        turn.task.cancel()
+        // The cancelled turn's terminal event, emitted exactly once and at
+        // once (issue #34): the turn task's own exit path stays silent for a
+        // superseded generation.
+        onEvent(.turnFinished(utteranceID: turn.utteranceID, spoke: currentTurnSpoke))
+    }
+
     // MARK: Spoken input (STT + model turn + TTS)
 
     /// One full spoken user turn (issue #18 pipeline): WAV-wrapped multipart STT
     /// POST → `userSpeechFinal` → Chat Completions with the five intent tools →
     /// `/audio/speech` for the spoken acknowledgement, streamed as PCM frames.
-    /// Returns the generated utterance id.
+    /// Runs as the segment's one cancellable user turn (issue #34). Returns
+    /// the generated utterance id.
     @discardableResult
     public func sendUserAudio(_ pcm24k: Data) async throws -> UtteranceID {
         try requireSession()
         spokenUtteranceCount += 1
         let utteranceID = UtteranceID("spoken_\(spokenUtteranceCount)")
-        let transcript: String
-        do {
-            transcript = try await transcribe(pcm24k: pcm24k)
-        } catch {
-            // STT failure (or empty transcript — every noise-triggered
-            // utterance on some models) ends the turn without speech at once
-            // (issue #34); runTurn emits its own turnFinished.
-            onEvent(.turnFinished(utteranceID: utteranceID, spoke: false))
-            throw error
-        }
-        onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: transcript))
-        conversation.append(.object([
-            "role": .string("user"),
-            "content": .string(transcript),
-        ]))
-        try await runTurn(utteranceID: utteranceID, kind: .smallTalk)
+        try await runAsCurrentTurn(utteranceID: utteranceID, input: .spokenAudio(pcm24k))
         return utteranceID
     }
 
@@ -460,6 +494,102 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: text))
         try await sendUserSpeech(utteranceID: utteranceID, transcript: text)
         return utteranceID
+    }
+
+    // MARK: Turn arbitration (issue #34)
+
+    /// Runs one user turn as the segment's ONE in-flight turn (issue #34):
+    /// any previous turn is cancelled first (its URLSession requests stop and
+    /// its history is closed synchronously), then the turn executes inside a
+    /// cancellable task tagged with a fresh generation. The turn checks the
+    /// generation after each await and stops at once when it was superseded.
+    /// A cancelled turn's error is swallowed — its terminal `turnFinished`
+    /// was emitted by the cancel itself; every other error surfaces to the
+    /// caller as before.
+    /// One user turn's input (issue #34): captured mic audio (STT first) or
+    /// an already-finalized transcript.
+    private enum TurnInput {
+        case spokenAudio(Data)
+        case transcript(String)
+    }
+
+    private func runAsCurrentTurn(utteranceID: UtteranceID, input: TurnInput) async throws {
+        cancelCurrentTurn()
+        turnGeneration &+= 1
+        let generation = turnGeneration
+        unansweredToolCalls = []
+        currentTurnSpoke = false
+        let task = Task {
+            // The body leaves the turn slot itself, synchronously with its
+            // own completion: a cancel that lands between the body's final
+            // event and this defer cannot run (no await in between), so the
+            // exactly-once terminal event is unconditional — the cancel finds
+            // an empty slot and stays silent.
+            defer {
+                if currentTurn?.generation == generation {
+                    currentTurn = nil
+                }
+            }
+            try await performTurn(generation: generation, utteranceID: utteranceID, input: input)
+        }
+        currentTurn = (utteranceID, generation, task)
+        do {
+            _ = try await task.value
+        } catch {
+            // A cancelled or superseded turn reports nothing further to the
+            // caller: its terminal event was emitted by the cancel itself.
+            if !task.isCancelled { throw error }
+        }
+    }
+
+    /// Appends a `{"status":"cancelled"}` tool result for every unanswered
+    /// tool call of the in-flight turn (issue #34): the history never keeps an
+    /// assistant `tool_calls` message separated from its `tool` messages —
+    /// not on cancel, not on a mid-round throw. Idempotent.
+    private func appendMissingToolResults() {
+        guard !unansweredToolCalls.isEmpty else { return }
+        for call in unansweredToolCalls {
+            conversation.append(.object([
+                "role": .string("tool"),
+                "tool_call_id": .string(call.id),
+                "content": .string(#"{"status":"cancelled"}"#),
+            ]))
+        }
+        unansweredToolCalls = []
+    }
+
+    /// The turn body (issue #34): STT for spoken input, the user message, and
+    /// the model turn — with a generation check after every await so a
+    /// superseded turn appends and emits nothing further.
+    private func performTurn(generation: Int, utteranceID: UtteranceID, input: TurnInput) async throws {
+        let transcript: String
+        switch input {
+        case .spokenAudio(let pcm24k):
+            do {
+                transcript = try await transcribe(pcm24k: pcm24k)
+            } catch {
+                // STT failure (or empty transcript — every noise-triggered
+                // utterance on some models) ends the turn without speech at
+                // once (issue #34). A cancelled turn's terminal event was
+                // already emitted by the cancel itself.
+                if turnGeneration == generation {
+                    onEvent(.turnFinished(utteranceID: utteranceID, spoke: false))
+                }
+                throw error
+            }
+            // A cancel may have landed while STT was in flight (a transport
+            // that ignores task cancellation still returns here): everything
+            // this stale turn would append or emit is suppressed.
+            guard turnGeneration == generation else { return }
+            onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: transcript))
+        case .transcript(let text):
+            transcript = text
+        }
+        conversation.append(.object([
+            "role": .string("user"),
+            "content": .string(transcript),
+        ]))
+        try await runTurn(utteranceID: utteranceID, kind: .smallTalk, generation: generation)
     }
 
     // MARK: Internals
@@ -506,31 +636,49 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// never appended to the conversation as audio.
     ///
     /// Emits `turnFinished(utteranceID, spoke:)` exactly once on every exit —
-    /// success or throw (issue #34) — so a failed or silent turn can never
-    /// leave the Floor stuck in `.thinking`. `spoke` is true when the agent
-    /// produced any speech for this turn.
-    private func runTurn(utteranceID: UtteranceID, kind: UtteranceKind) async throws {
+    /// success, throw, or cancellation (issue #34) — so a failed, silent, or
+    /// cancelled turn can never leave the Floor stuck in `.thinking`. On a
+    /// cancel the emission belongs to `cancelCurrentTurn` (immediate); this
+    /// body stays silent for a superseded generation. `spoke` is true when the
+    /// agent produced any speech for this turn.
+    private func runTurn(utteranceID: UtteranceID, kind: UtteranceKind, generation: Int) async throws {
         var spoke = false
         do {
             var round = 0
             while true {
                 let reply = try await chatExchange(messages: conversation, tools: ChatIntentTools.schemas())
+                guard turnGeneration == generation else { return }
                 conversation.append(reply.assistantMessage)
+                // The results for these calls are appended only after the
+                // content synthesis below — the one await-spanning window of
+                // the round. A cancel or throw inside it is closed with
+                // `{"status":"cancelled"}` results (issue #34).
+                unansweredToolCalls = reply.toolCalls
                 if let content = reply.content, !content.isEmpty {
-                    if try await synthesize(utteranceID: utteranceID, kind: kind, text: content) {
+                    if try await synthesize(utteranceID: utteranceID, kind: kind, text: content, generation: generation) {
                         spoke = true
+                        currentTurnSpoke = true
                     }
                 }
+                guard turnGeneration == generation else { return }
                 guard !reply.toolCalls.isEmpty else { break }
                 for call in reply.toolCalls {
                     onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
                     onEvent(.toolResult(name: call.name, status: "dispatched"))
+                    // The results are appended synchronously with the
+                    // assistant message: this whole loop iteration has no
+                    // await between append and append, so an
+                    // `assistant(tool_calls) -> user -> tool` history can
+                    // never form, even mid-cancel (issue #34). The window
+                    // bookkeeping exists for the cancel that lands between
+                    // rounds.
                     conversation.append(.object([
                         "role": .string("tool"),
                         "tool_call_id": .string(call.id),
                         "content": .string(#"{"status":"dispatched"}"#),
                     ]))
                 }
+                unansweredToolCalls = []
                 round += 1
                 guard round <= configuration.maxToolRounds else {
                     let error = F2HTTPVoiceError.toolLoopExceeded(rounds: configuration.maxToolRounds)
@@ -538,8 +686,20 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                     throw error
                 }
             }
+        } catch is CancellationError {
+            // A cancelled task: the cancel already emitted the terminal
+            // event and closed the history (the generation check keeps this
+            // exactly-once even when the cancellation raced a real failure).
+            appendMissingToolResults()
+            if turnGeneration == generation {
+                onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
+            }
+            throw CancellationError()
         } catch {
-            onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
+            appendMissingToolResults()
+            if turnGeneration == generation {
+                onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
+            }
             throw error
         }
         onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
@@ -585,10 +745,17 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// One TTS exchange: POST `/audio/speech` with the exact text (no LLM, no
     /// tools — I7) and stream the returned PCM16 body as frames. A truncation
     /// that landed before or during the stream suppresses everything not yet
-    /// emitted and stops the stream at the next frame boundary. Returns true
-    /// when the agent-speech triplet was emitted (issue #34 `turnFinished`).
+    /// emitted and stops the stream at the next frame boundary; so does a
+    /// cancel of the turn the synthesis belongs to (`generation`, issue #34 —
+    /// a cancelled turn never emits its speech). Returns true when the
+    /// agent-speech triplet was emitted (issue #34 `turnFinished`).
     @discardableResult
-    private func synthesize(utteranceID: UtteranceID, kind: UtteranceKind, text: String) async throws -> Bool {
+    private func synthesize(
+        utteranceID: UtteranceID,
+        kind: UtteranceKind,
+        text: String,
+        generation: Int? = nil
+    ) async throws -> Bool {
         if let index = truncatedUtterances.firstIndex(of: utteranceID) {
             truncatedUtterances.remove(at: index)
             return false
@@ -617,6 +784,12 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         // The truncation may have landed while the request was in flight.
         if let index = truncatedUtterances.firstIndex(of: utteranceID) {
             truncatedUtterances.remove(at: index)
+            return false
+        }
+        // So may a cancel of the owning turn (issue #34): a transport that
+        // ignores task cancellation still returns here — a superseded turn
+        // never emits its speech.
+        if let generation, turnGeneration != generation {
             return false
         }
         onEvent(.agentSpeechStarted(utteranceID: utteranceID, kind: kind))

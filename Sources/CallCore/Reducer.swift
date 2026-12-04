@@ -300,6 +300,76 @@ public struct CallReducer: Equatable, Sendable, Codable {
 
         case .pillTapped:
             break
+
+        case .pushToTalkPressed:
+            // A push-to-talk press is first-class user input (issue #34): the
+            // user takes the Floor, and everything the agent had in flight is
+            // cancelled — decided from the Floor, so the silent digest/TTS
+            // phase of an announcement (`.agent` before any audio) is covered
+            // exactly like playing audio or a `.thinking` turn.
+            guard case .voice = state.session.mode else { return }
+            // Like resumed speech inside the settle window (I10): the user is
+            // talking again, so a held dispatch is voided, never dispatched.
+            if state.voice?.heldDispatch != nil {
+                state.voice?.heldDispatch = nil
+                effects.append(.cancelTimer(.settleWindow))
+            }
+            // A press always cancels the provider's in-flight turn (STT,
+            // chat, or TTS — including a turn whose id the reducer does not
+            // know yet, for example STT of the previous hold).
+            effects.append(.cancelForegroundTurn)
+            let agentUtteranceID: UtteranceID?
+            switch state.voice?.floor {
+            case .agent(let uttID, _):
+                agentUtteranceID = uttID
+            case .draining:
+                agentUtteranceID = activePlaybackUtteranceID
+            default:
+                agentUtteranceID = nil
+            }
+            if let uttID = agentUtteranceID {
+                // Playing or draining agent audio, or the silent phase of a
+                // granted announcement: flush, truncate, and recover the
+                // grant exactly like a confirmed barge-in (I3).
+                effects.append(.flushPlayback(utteranceID: uttID))
+                effects.append(.truncate(utteranceID: uttID))
+                if var q = state.voice?.speechQueue {
+                    _ = scheduler.interrupt(utteranceID: uttID, queue: &q)
+                    state.voice?.speechQueue = q
+                }
+                activePlaybackUtteranceID = nil
+                audioStartedUtteranceID = nil
+                // The interrupted reply is dead: a stale
+                // agentSpeechStarted for it is rejected even once the
+                // Floor reopens (issue #34).
+                rememberTruncated(uttID)
+            } else if case .thinking = state.voice?.floor {
+                // The in-flight turn is cancelled outright; its reply must
+                // never play later, so the turn's utterance id (when the
+                // reducer knows it) is truncated and remembered.
+                effects.append(.cancelTimer(.floorStuck))
+                if let uttID = activeTurnUtteranceID {
+                    effects.append(.truncate(utteranceID: uttID))
+                    rememberTruncated(uttID)
+                    activeTurnUtteranceID = nil
+                }
+            }
+            // `.open` / `.user`: nothing of the agent's in flight from the
+            // Floor's view; the cancel effect above still stops any
+            // provider-side turn the reducer has not seen yet.
+            setFloor(.user, state: &state, now: now)
+            effects.append(.cancelTimer(.openFloor))
+
+        case .pushToTalkReleased:
+            // The last source released. The Floor returns to `.open`; if the
+            // hold produced submittable audio, the provider's
+            // `userSpeechFinal` re-takes it as `.thinking` (and arms the
+            // floor-stuck backstop for that turn).
+            guard case .voice = state.session.mode else { return }
+            if state.voice?.floor == .user {
+                setFloor(.open, state: &state, now: now)
+                scheduleOpenFloorIfNeeded(state: state, now: now, effects: &effects)
+            }
         }
     }
 
@@ -829,6 +899,27 @@ public struct CallReducer: Equatable, Sendable, Codable {
                 audioStartedUtteranceID = nil
             }
             lastPlayedUtteranceID = uttID
+            if state.voice?.floor == .draining || state.voice?.floor == .agent(utteranceID: uttID, kind: .milestone) || state.voice?.floor == .agent(utteranceID: uttID, kind: .final) || state.voice?.floor == .agent(utteranceID: uttID, kind: .error) || state.voice?.floor == .agent(utteranceID: uttID, kind: .liveness) || state.voice?.floor == .agent(utteranceID: uttID, kind: .orientation) || state.voice?.floor == .agent(utteranceID: uttID, kind: .smallTalk) {
+                setFloor(.open, state: &state, now: now)
+                scheduleOpenFloorIfNeeded(state: state, now: now, effects: &effects)
+            }
+
+        case .playbackOverflowed(let uttID):
+            // The playback FIFO hit its overflow bound and dropped the tail
+            // (issue #34): this must NEVER count as full delivery (I4). The
+            // announcement is recovered exactly like an interrupted one —
+            // durable items are re-offered as a concise reminder, non-durable
+            // ones end `.notSpoken` — and the Floor reopens.
+            if var q = state.voice?.speechQueue {
+                _ = scheduler.interrupt(utteranceID: uttID, queue: &q)
+                state.voice?.speechQueue = q
+            }
+            if activePlaybackUtteranceID == uttID {
+                activePlaybackUtteranceID = nil
+            }
+            if audioStartedUtteranceID == uttID {
+                audioStartedUtteranceID = nil
+            }
             if state.voice?.floor == .draining || state.voice?.floor == .agent(utteranceID: uttID, kind: .milestone) || state.voice?.floor == .agent(utteranceID: uttID, kind: .final) || state.voice?.floor == .agent(utteranceID: uttID, kind: .error) || state.voice?.floor == .agent(utteranceID: uttID, kind: .liveness) || state.voice?.floor == .agent(utteranceID: uttID, kind: .orientation) || state.voice?.floor == .agent(utteranceID: uttID, kind: .smallTalk) {
                 setFloor(.open, state: &state, now: now)
                 scheduleOpenFloorIfNeeded(state: state, now: now, effects: &effects)

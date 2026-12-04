@@ -775,3 +775,214 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
         #expect(events.all.filter { if case .turnFinished = $0 { return true }; return false }.isEmpty)
     }
 }
+
+
+// MARK: - Turn cancellation (issue #34 A2)
+
+/// One cancellable turn task with a generation counter (issue #34): a new
+/// utterance, a `truncate` of the turn's id, or `cancelCurrentTurn` cancels
+/// the in-flight turn — its URLSession requests stop, the conversation history
+/// is closed synchronously (no `tool_calls` message is ever left separated
+/// from its `tool` messages), and `turnFinished` is emitted exactly once.
+@Suite(.serialized) struct F2TurnCancellationTests {
+
+    private func makeStartedProvider(
+        transport: MockHTTPTransport,
+        events: EventLog
+    ) async throws -> F2HTTPVoiceProvider {
+        let provider = makeF2Provider(transport: transport, events: events)
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: makeF2Board(["Alpha task"])
+        )
+        return provider
+    }
+
+    /// The messages array of one recorded Chat Completions request.
+    private func chatMessages(of request: HTTPRequest) -> [[String: Any]] {
+        let body = request.bodyJSONObject ?? [:]
+        return (body["messages"] as? [[String: Any]]) ?? []
+    }
+
+    /// Every Chat Completions request's messages, in request order.
+    private func allChatMessages(_ mock: MockHTTPTransport) -> [[[String: Any]]] {
+        mock.requests
+            .filter { $0.url.absoluteString.hasSuffix("/chat/completions") }
+            .map { chatMessages(of: $0) }
+    }
+
+    /// The history invariant (issue #34): every assistant message that
+    /// carries `tool_calls` is followed (before any other user or assistant
+    /// message) by one `tool` message per call id — a
+    /// `tool_calls`-separated-from-`tool` history is what
+    /// OpenAI-compatible servers reject with 400.
+    private func historyIsWellFormed(_ messages: [[String: Any]]) -> Bool {
+        var pendingToolCallIDs: [String] = []
+        for message in messages {
+            switch message["role"] as? String {
+            case "assistant":
+                if let calls = message["tool_calls"] as? [[String: Any]] {
+                    guard pendingToolCallIDs.isEmpty else { return false }
+                    pendingToolCallIDs = calls.compactMap { $0["id"] as? String }
+                } else if !pendingToolCallIDs.isEmpty {
+                    return false
+                }
+            case "tool":
+                guard let id = message["tool_call_id"] as? String,
+                      let index = pendingToolCallIDs.firstIndex(of: id) else {
+                    return false
+                }
+                pendingToolCallIDs.remove(at: index)
+            case "user", "system":
+                guard pendingToolCallIDs.isEmpty else { return false }
+            default:
+                break
+            }
+        }
+        return pendingToolCallIDs.isEmpty
+    }
+
+    private func turnFinishedEvents(_ events: EventLog) -> [UtteranceID] {
+        events.all.compactMap { event in
+            if case .turnFinished(let utteranceID, _) = event { return utteranceID }
+            return nil
+        }
+    }
+
+    // MARK: The PR-A checklist line: press during .thinking keeps the F2
+    // history valid (no tool message separated from its tool_calls).
+
+    @Test func cancelDuringTTSClosesTheHistoryWithMissingToolResults() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+
+        // Round 1 answers with content AND a tool call; the acknowledgement
+        // TTS hangs — the exact window between the assistant `tool_calls`
+        // message and the tool results (issue #34).
+        mock.enqueue(sttResponse("Please build the demo page."))
+        mock.enqueue(f2ChatToolResponse(
+            id: "call_1",
+            name: "start_task",
+            arguments: #"{"instruction":"Build the demo page."}"#,
+            content: "On it."
+        ))
+        mock.enqueueHangUntilCancelled()
+        let turn = Task { try? await provider.sendUserAudio(silentPCM(milliseconds: 900)) }
+        let hanging = await f2WaitUntil { mock.isHanging }
+        #expect(hanging, "the TTS request is in flight")
+
+        // A push-to-talk press cancels the turn outright.
+        await provider.cancelCurrentTurn()
+        await turn.value
+
+        // Exactly one terminal event for the cancelled turn, and it never
+        // spoke.
+        #expect(turnFinishedEvents(events) == [UtteranceID("spoken_1")])
+        #expect(events.all.filter { if case .agentSpeechStarted = $0 { return true }; return false }.isEmpty)
+
+        // A follow-up turn stays valid: its request shows the cancelled
+        // turn's tool result appended synchronously (no dangling tool_calls).
+        mock.enqueue(f2ChatResponse(content: "All set."))
+        mock.enqueue(ttsPCM(milliseconds: 100))
+        try await provider.submitTypedUtterance("What is the status?")
+        let histories = allChatMessages(mock)
+        #expect(histories.count == 2)
+        let cancelledToolMessages = histories[1].filter { ($0["role"] as? String) == "tool" }
+        #expect(cancelledToolMessages.count == 1)
+        #expect((cancelledToolMessages.first?["tool_call_id"] as? String) == "call_1")
+        #expect((cancelledToolMessages.first?["content"] as? String)?.contains("cancelled") == true)
+        for history in histories {
+            #expect(historyIsWellFormed(history), "no tool message separated from its tool_calls")
+        }
+    }
+
+    @Test func cancelDuringSTTEmitsTurnFinishedOnceAndNeverSpeaks() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+
+        mock.enqueueHangUntilCancelled()
+        let turn = Task { try? await provider.sendUserAudio(silentPCM(milliseconds: 900)) }
+        let hanging = await f2WaitUntil { mock.isHanging }
+        #expect(hanging)
+
+        await provider.cancelCurrentTurn()
+        await turn.value
+
+        #expect(turnFinishedEvents(events) == [UtteranceID("spoken_1")])
+        #expect(events.all.filter { if case .userSpeechFinal = $0 { return true }; return false }.isEmpty,
+                "the cancelled turn never produced a transcript")
+        #expect(events.all.filter { if case .agentSpeechStarted = $0 { return true }; return false }.isEmpty)
+
+        // The provider stays usable: the next turn runs normally.
+        mock.enqueue(sttResponse("Hello again."))
+        mock.enqueue(f2ChatResponse(content: "Hi."))
+        mock.enqueue(ttsPCM(milliseconds: 100))
+        _ = try await provider.sendUserAudio(silentPCM(milliseconds: 400))
+        #expect(turnFinishedEvents(events).count == 2)
+        #expect(events.all.last == .turnFinished(utteranceID: UtteranceID("spoken_2"), spoke: true))
+    }
+
+    @Test func newUtteranceCancelsThePreviousTurn() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+
+        // Turn 1 hangs in STT; turn 2 (typed) supersedes it.
+        mock.enqueueHangUntilCancelled()
+        let first = Task { try? await provider.sendUserAudio(silentPCM(milliseconds: 900)) }
+        let hanging = await f2WaitUntil { mock.isHanging }
+        #expect(hanging)
+
+        mock.enqueue(f2ChatResponse(content: "On it."))
+        mock.enqueue(ttsPCM(milliseconds: 100))
+        try await provider.submitTypedUtterance("Do something else.")
+        await first.value
+
+        // Turn 1 ended with exactly one terminal event (from the cancel);
+        // turn 2 ran to completion and spoke.
+        #expect(turnFinishedEvents(events) == [UtteranceID("spoken_1"), UtteranceID("typed_1")])
+        #expect(events.all.filter { if case .agentSpeechStarted = $0 { return true }; return false }
+            == [.agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk)])
+        for history in allChatMessages(mock) {
+            #expect(historyIsWellFormed(history))
+        }
+    }
+
+    @Test func truncateOfTheInFlightTurnCancelsIt() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+
+        mock.enqueueHangUntilCancelled()
+        let turn = Task { try? await provider.sendUserAudio(silentPCM(milliseconds: 900)) }
+        let hanging = await f2WaitUntil { mock.isHanging }
+        #expect(hanging)
+
+        // The Floor owner truncated the turn's utterance id: the whole turn
+        // is cancelled (issue #34), not just its speech.
+        try await provider.truncate(utteranceID: UtteranceID("spoken_1"))
+        await turn.value
+
+        #expect(turnFinishedEvents(events) == [UtteranceID("spoken_1")])
+        #expect(events.all.filter { if case .agentSpeechStarted = $0 { return true }; return false }.isEmpty)
+    }
+
+    @Test func stopCancelsAnInFlightTurn() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events)
+
+        mock.enqueueHangUntilCancelled()
+        let turn = Task { try? await provider.sendUserAudio(silentPCM(milliseconds: 900)) }
+        let hanging = await f2WaitUntil { mock.isHanging }
+        #expect(hanging)
+
+        await provider.stop()
+        await turn.value
+
+        #expect(turnFinishedEvents(events) == [UtteranceID("spoken_1")])
+    }
+}

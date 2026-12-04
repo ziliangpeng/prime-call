@@ -4,6 +4,7 @@ import Testing
 
 import CallCore
 import DaemonKit
+import VoiceProviders
 
 @testable import PrimeCall
 
@@ -32,6 +33,13 @@ private func speechFrame(_ amplitude: Double) -> [Int16] {
     }
 }
 
+/// A loud speech-like chunk of any length (24 kHz mono PCM16).
+private func speechChunk(sampleCount: Int) -> [Int16] {
+    (0..<sampleCount).map { i in
+        Int16(0.05 * 32768 * sin(2 * .pi * 440 * Double(i % 240) / 24_000))
+    }
+}
+
 private func quietFrame() -> [Int16] {
     (0..<240).map { _ in Int16(8) }
 }
@@ -43,8 +51,12 @@ private func pcmData(_ frames: [[Int16]]) -> Data {
 /// Scriptable audio foreground: records `sendUserAudio` PCM, can hold an agent
 /// utterance open (no `agentSpeechEnded`) so a streaming reply is
 /// deterministically interrupt-able, and answers captured speech like the real
-/// F1/F2 providers do.
-private final class PushToTalkMockForeground: TypedSpeechForegroundVoice, AudioForegroundVoice, @unchecked Sendable {
+/// F1/F2 providers do. Issue #34 additions: `hangUserAudio` suspends the turn
+/// mid-flight until `cancelCurrentTurn` (a deterministic in-flight turn),
+/// `dieAfterSpeechStart` reproduces the A1 limitation (the provider emits
+/// `agentSpeechStarted` and then dies), and `suspendTruncate` parks the
+/// interrupt round trip until the test releases it.
+private final class PushToTalkMockForeground: TypedSpeechForegroundVoice, AudioForegroundVoice, CancellableForegroundVoice, @unchecked Sendable {
     let providerID = "ptt-mock"
     let capabilities = ForegroundCapabilities(
         supportsTruncation: true,
@@ -53,7 +65,7 @@ private final class PushToTalkMockForeground: TypedSpeechForegroundVoice, AudioF
     )
 
     private let lock = NSLock()
-    private let channel: ForegroundEventChannel
+    let channel: ForegroundEventChannel
     /// Holds the typed utterance's agent reply open (no `agentSpeechEnded`)
     /// until it is truncated: a streaming utterance stays interrupt-able with
     /// zero timing dependence.
@@ -61,9 +73,26 @@ private final class PushToTalkMockForeground: TypedSpeechForegroundVoice, AudioF
     /// Artificial delay inside `truncate`, simulating a real provider round
     /// trip so a release can be scripted to arrive mid-barge-in.
     var truncateDelay: Duration = .zero
+    /// Parks `truncate` on a continuation until `releaseSuspendedTruncates()`
+    /// (a fully deterministic interrupt-in-flight, no real waiting).
+    var suspendTruncate = false
+    /// When set, `sendUserAudio` emits `userSpeechFinal` and then suspends
+    /// until `cancelCurrentTurn()` — the turn is in flight (STT/chat/TTS),
+    /// exactly like the real providers.
+    var hangUserAudio = false
+    /// When set, `sendUserAudio` emits `userSpeechFinal` +
+    /// `agentSpeechStarted` and then suspends until `cancelCurrentTurn()` —
+    /// the A1 limitation: the provider started speech and died without audio
+    /// or `agentSpeechEnded`.
+    var dieAfterSpeechStart = false
 
     private var submissions: [Data] = []
     private var truncates: [UtteranceID] = []
+    private var turnCancellations = 0
+    private var turnFinishedEvents: [UtteranceID] = []
+    private var truncateWaiters: [CheckedContinuation<Void, Never>] = []
+    private var userAudioWaiters: [CheckedContinuation<Void, Never>] = []
+    private var spokenCount = 0
 
     init(channel: ForegroundEventChannel) {
         self.channel = channel
@@ -83,6 +112,37 @@ private final class PushToTalkMockForeground: TypedSpeechForegroundVoice, AudioF
         withLock { truncates }
     }
 
+    /// How often the in-flight turn was cancelled outright (issue #34).
+    var turnCancellationCount: Int {
+        withLock { turnCancellations }
+    }
+
+    /// The utterance ids of every emitted `turnFinished`, in order.
+    var turnFinishedUtterances: [UtteranceID] {
+        withLock { turnFinishedEvents }
+    }
+
+    /// True while a `sendUserAudio` call is parked mid-turn.
+    var userAudioInFlight: Bool {
+        withLock { !userAudioWaiters.isEmpty }
+    }
+
+    /// True once a `truncate` call is parked on the gate (the interrupt round
+    /// trip is provably in flight).
+    var isTruncateParked: Bool {
+        withLock { !truncateWaiters.isEmpty }
+    }
+
+    /// Releases every parked `truncate` (deterministic interrupt completion).
+    func releaseSuspendedTruncates() {
+        let waiters = withLock {
+            let waiters = truncateWaiters
+            truncateWaiters = []
+            return waiters
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
     func start(sessionID: SessionID, segmentID: SegmentID, board: TaskBoard) async throws {
         channel.send(.connected(providerID: providerID))
     }
@@ -96,10 +156,34 @@ private final class PushToTalkMockForeground: TypedSpeechForegroundVoice, AudioF
     func speak(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async throws {}
 
     func truncate(utteranceID: UtteranceID) async throws {
-        if truncateDelay > .zero {
+        if suspendTruncate {
+            await withCheckedContinuation { continuation in
+                let parked: Bool = withLock {
+                    if suspendTruncate {
+                        truncateWaiters.append(continuation)
+                        return true
+                    }
+                    return false
+                }
+                if !parked { continuation.resume() }
+            }
+        } else if truncateDelay > .zero {
             try? await Task.sleep(for: truncateDelay)
         }
         withLock { truncates.append(utteranceID) }
+    }
+
+    /// Issue #34: the press-cancels rule. A parked turn resumes, emits its
+    /// terminal `turnFinished` exactly once (like the real providers), and
+    /// never emits the reply it was generating.
+    func cancelCurrentTurn() async {
+        let waiters = withLock {
+            turnCancellations += 1
+            let waiters = userAudioWaiters
+            userAudioWaiters = []
+            return waiters
+        }
+        for waiter in waiters { waiter.resume() }
     }
 
     @discardableResult
@@ -116,8 +200,32 @@ private final class PushToTalkMockForeground: TypedSpeechForegroundVoice, AudioF
 
     @discardableResult
     func sendUserAudio(_ pcm24k: Data) async throws -> UtteranceID {
+        let utteranceID = withLock {
+            spokenCount += 1
+            return UtteranceID("spoken-\(spokenCount)")
+        }
         withLock { submissions.append(pcm24k) }
-        return UtteranceID("spoken-1")
+        if hangUserAudio || dieAfterSpeechStart {
+            channel.send(.userSpeechFinal(utteranceID: utteranceID, transcript: "hello there"))
+            if dieAfterSpeechStart {
+                channel.send(.agentSpeechStarted(utteranceID: utteranceID, kind: .smallTalk))
+            }
+            await withCheckedContinuation { continuation in
+                let parked: Bool = withLock {
+                    if hangUserAudio || dieAfterSpeechStart {
+                        userAudioWaiters.append(continuation)
+                        return true
+                    }
+                    return false
+                }
+                if !parked { continuation.resume() }
+            }
+            // Cancelled mid-turn: the terminal event, exactly once, and no
+            // reply (the real providers emit it from the cancel itself).
+            withLock { turnFinishedEvents.append(utteranceID) }
+            channel.send(.turnFinished(utteranceID: utteranceID, spoke: dieAfterSpeechStart))
+        }
+        return utteranceID
     }
 }
 
@@ -191,11 +299,14 @@ struct PushToTalkSettingsTests {
 
 // MARK: - Controller push-to-talk behavior
 
-/// The push-to-talk input mode over the offline audio loop (issue: default
-/// voice input mode): automatic VAD / barge-in events are ignored, a hold
-/// barges in cleanly and sends exactly the captured PCM, frames outside a
-/// hold are discarded, and hands-free keeps the automatic loop.
+/// The push-to-talk input mode over the offline audio loop (issue #34):
+/// automatic VAD / barge-in events are ignored, a hold barges in cleanly and
+/// sends exactly the captured PCM (pre-roll + held + tail), frames outside a
+/// hold feed only the rolling pre-roll, and hands-free keeps the automatic
+/// loop. The reducer clock is virtual, so hold durations (the 350 ms minimum)
+/// are scripted, never slept.
 @MainActor
+@Suite(.serialized)
 struct PushToTalkControllerTests {
 
     /// Holds the mock the controller's foreground factory built (the factory
@@ -222,11 +333,13 @@ struct PushToTalkControllerTests {
         wiring: VoiceAudioWiring,
         inputMode: VoiceInputMode = .pushToTalk,
         holdUtteranceOpen: Bool = false
-    ) -> (VoiceModeController, MockBox) {
+    ) -> (VoiceModeController, MockBox, VirtualClock) {
         let box = MockBox()
+        let clock = VirtualClock()
         let controller = VoiceModeController(
             sessionID: SessionID("session-alpha"),
             service: daemon,
+            clock: clock,
             settings: nil,
             audio: wiring,
             makeForeground: { _, channel in
@@ -237,7 +350,10 @@ struct PushToTalkControllerTests {
             }
         )
         controller.inputMode = inputMode
-        return (controller, box)
+        // The capture tail is exercised in its own test; zero elsewhere keeps
+        // every other test synchronous.
+        controller.pushToTalkTailMilliseconds = 0
+        return (controller, box, clock)
     }
 
     @discardableResult
@@ -253,7 +369,7 @@ struct PushToTalkControllerTests {
     @Test func pushToTalkIgnoresPipelineVADAndBargeInEvents() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -283,7 +399,8 @@ struct PushToTalkControllerTests {
         #expect(mock.truncatedUtterances.isEmpty, "no truncation from speaker echo")
         #expect(voice.floorBadge == .speaking, "the floor stays the agent's")
         #expect(mock.audioSubmissions.isEmpty, "no mic PCM was treated as user speech")
-        // The capture gate is closed outside a hold: nothing was buffered.
+        // The capture gate is closed outside a hold: nothing was buffered
+        // (the loud frames only fed the rolling pre-roll).
         #expect(wiring.micBuffer.sampleCount == 0)
         #expect(voice.isPushToTalkActive == false)
         #expect(voice.invariantViolations.isEmpty)
@@ -296,7 +413,7 @@ struct PushToTalkControllerTests {
     @Test func beginPushToTalkInterruptsAgentAndEndSendsExactPCM() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -308,29 +425,34 @@ struct PushToTalkControllerTests {
         let utteranceID = try #require(voice.activeAgentUtteranceID)
 
         // Press: the streaming reply is barged into at once — flushed and
-        // truncated (I3) — and the hold begins.
-        await voice.beginPushToTalk()
+        // truncated (I3) — and the hold begins. The gate opens synchronously
+        // with the press, so audio from press time on is captured, including
+        // anything that arrives while the interrupt round trip is in flight.
+        await voice.beginPushToTalk(source: .spacebar)
         #expect(voice.isPushToTalkActive)
         #expect(voice.activeAgentUtteranceID == nil, "the utterance disarmed on barge-in")
         #expect(mock.truncatedUtterances == [utteranceID])
 
-        // Held speech: 150 ms of loud frames. The gate is open, so the buffer
-        // holds exactly these frames (the VAD events they trigger are ignored).
+        // Held speech: 400 ms of loud frames (the minimum hold). The gate is
+        // open, so the buffer holds exactly these frames.
         var heldFrames: [[Int16]] = []
-        for _ in 0..<15 {
+        for _ in 0..<40 {
             let frame = speechFrame(0.05)
             heldFrames.append(frame)
             wiring.pipeline.ingestCapturedFrame(frame)
         }
-        #expect(wiring.micBuffer.sampleCount == 15 * 240)
+        #expect(wiring.micBuffer.sampleCount == 40 * 240)
+        // A valid hold lasts 400 ms on the virtual clock.
+        clock.advance(byMilliseconds: 400)
 
         // Release: the gate closes and the exact captured PCM is dispatched
         // to the provider as one finalized utterance.
-        await voice.endPushToTalk()
+        await voice.endPushToTalk(source: .spacebar)
         #expect(!voice.isPushToTalkActive)
         #expect(mock.audioSubmissions == [pcmData(heldFrames)], "the exact captured PCM reached sendUserAudio")
 
-        // Frames after the release are discarded.
+        // Frames after the release are discarded (they only feed the next
+        // hold's pre-roll).
         for _ in 0..<5 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
         #expect(wiring.micBuffer.sampleCount == 0)
         #expect(mock.audioSubmissions.count == 1)
@@ -339,23 +461,98 @@ struct PushToTalkControllerTests {
         await voice.endVoiceMode()
     }
 
-    @Test func shortHoldsAreDropped() async throws {
+    @Test func prerollIsPrependedOnPressButNotDuringAgentAudio() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
         let mock = try #require(box.mock)
 
-        // 20 ms of audio: below the 100 ms minimum — an accidental tap.
-        await voice.beginPushToTalk()
-        for _ in 0..<2 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
-        await voice.endPushToTalk()
+        // 100 ms of speech while the gate is closed: it lands in the rolling
+        // pre-roll only — nothing is captured yet.
+        var prerollFrames: [[Int16]] = []
+        for _ in 0..<10 {
+            let frame = speechFrame(0.05)
+            prerollFrames.append(frame)
+            wiring.pipeline.ingestCapturedFrame(frame)
+        }
+        #expect(wiring.micBuffer.sampleCount == 0)
+        #expect(wiring.micBuffer.prerollSampleCount == 10 * 240)
+
+        // A hold right after: the pre-roll is prepended, so the first
+        // syllable spoken at press time is not clipped (issue #34).
+        await voice.beginPushToTalk(source: .spacebar)
+        var heldFrames: [[Int16]] = []
+        for _ in 0..<40 {
+            let frame = speechFrame(0.05)
+            heldFrames.append(frame)
+            wiring.pipeline.ingestCapturedFrame(frame)
+        }
+        clock.advance(byMilliseconds: 400)
+        await voice.endPushToTalk(source: .spacebar)
+        #expect(mock.audioSubmissions == [pcmData(prerollFrames + heldFrames)],
+                "pre-roll + held audio is submitted as one utterance")
+
+        // Now the agent is speaking (floor `.agent`, audio streaming): a
+        // press must NOT prepend the pre-roll — it would contain the agent's
+        // own voice.
+        await voice.submitSimulatedSpeech("Another report")
+        let speaking = await waitUntil { voice.activeAgentUtteranceID != nil }
+        #expect(speaking)
+        for _ in 0..<10 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        #expect(wiring.micBuffer.prerollSampleCount > 0, "the pre-roll rolls while the gate is closed")
+        await voice.beginPushToTalk(source: .spacebar)
+        #expect(wiring.micBuffer.sampleCount == 0, "no pre-roll while agent audio was playing at press")
+        await voice.endPushToTalk(source: .spacebar)
+        #expect(mock.audioSubmissions.count == 1)
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    @Test func shortTapsAreInterruptOnlyAndSendNothing() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        let mock = try #require(box.mock)
+
+        // A tap under the 350 ms minimum with real speech energy: it
+        // interrupts (the reducer step ran) but nothing is sent (issue #34).
+        await voice.beginPushToTalk(source: .spacebar)
+        for _ in 0..<20 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        await voice.endPushToTalk(source: .spacebar)
 
         #expect(!voice.isPushToTalkActive)
-        #expect(mock.audioSubmissions.isEmpty, "holds under 100 ms are dropped")
+        #expect(mock.audioSubmissions.isEmpty, "taps under 350 ms never submit")
         #expect(wiring.micBuffer.sampleCount == 0)
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    @Test func silentHoldIsDroppedByTheEnergyCheck() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        let mock = try #require(box.mock)
+
+        // A long hold of pure near-silence: above the minimum PCM, but the
+        // energy check drops it — STT on noise invents words (issue #34).
+        await voice.beginPushToTalk(source: .spacebar)
+        for _ in 0..<40 { wiring.pipeline.ingestCapturedFrame(quietFrame()) }
+        clock.advance(byMilliseconds: 400)
+        await voice.endPushToTalk(source: .spacebar)
+
+        #expect(!voice.isPushToTalkActive)
+        #expect(mock.audioSubmissions.isEmpty, "silent holds never submit")
         #expect(voice.invariantViolations.isEmpty)
 
         await voice.endVoiceMode()
@@ -366,15 +563,15 @@ struct PushToTalkControllerTests {
     @Test func pushToTalkGuardsMuteModeAndReentry() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
 
         // Outside Voice Mode: a no-op.
-        await voice.beginPushToTalk()
+        await voice.beginPushToTalk(source: .spacebar)
         #expect(!voice.isPushToTalkActive)
         // endPushToTalk without a hold: a no-op (and no foreground exists yet).
-        await voice.endPushToTalk()
+        await voice.endPushToTalk(source: .spacebar)
         #expect(box.mock?.audioSubmissions.isEmpty ?? true)
 
         await enterVoice(voice)
@@ -382,17 +579,21 @@ struct PushToTalkControllerTests {
 
         // Muted: a hold is refused exactly like muted speech.
         voice.setMicMuted(true)
-        await voice.beginPushToTalk()
+        await voice.beginPushToTalk(source: .spacebar)
         #expect(!voice.isPushToTalkActive)
         voice.setMicMuted(false)
 
-        // A second begin while already holding changes nothing.
-        await voice.beginPushToTalk()
+        // A re-press from the same source while already holding: a no-op that
+        // neither re-arms nor wipes captured audio.
+        await voice.beginPushToTalk(source: .spacebar)
         #expect(voice.isPushToTalkActive)
         for _ in 0..<10 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
-        await voice.beginPushToTalk()
+        await voice.beginPushToTalk(source: .spacebar)
         #expect(voice.isPushToTalkActive)
-        await voice.endPushToTalk()
+        #expect(wiring.micBuffer.sampleCount == 10 * 240, "captured audio was not wiped")
+        clock.advance(byMilliseconds: 400)
+        for _ in 0..<30 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        await voice.endPushToTalk(source: .spacebar)
         #expect(mock.audioSubmissions.count == 1)
 
         await voice.endVoiceMode()
@@ -401,13 +602,13 @@ struct PushToTalkControllerTests {
     @Test func exitingVoiceModeReleasesHoldAndClosesGate() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
         let mock = try #require(box.mock)
 
-        await voice.beginPushToTalk()
+        await voice.beginPushToTalk(source: .spacebar)
         #expect(voice.isPushToTalkActive)
         for _ in 0..<10 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
 
@@ -425,12 +626,39 @@ struct PushToTalkControllerTests {
         #expect(mock.audioSubmissions.isEmpty)
     }
 
-    // MARK: Press/release race (B3): the hold arms before any await
+    @Test func foregroundDisconnectDuringHoldEndsItAndDiscardsAudio() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        let mock = try #require(box.mock)
+
+        await voice.beginPushToTalk(source: .spacebar)
+        #expect(voice.isPushToTalkActive)
+        for _ in 0..<10 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+
+        // A foreground disconnect (the reconnect/rollover path, A2) lands
+        // mid-hold: the hold ends with the segment at once — gate closed,
+        // flags cleared — and its audio is discarded, nothing is sent
+        // (issue #34: every exit path ends the hold).
+        mock.channel.send(.disconnected(reason: "provider drop"))
+        let holdEnded = await waitUntil { !voice.isPushToTalkActive }
+        #expect(holdEnded, "the hold ended with the segment")
+        #expect(wiring.micBuffer.sampleCount == 0)
+        #expect(mock.audioSubmissions.isEmpty)
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    // MARK: Press/release race (quick-tap): the hold arms before any await
 
     @Test func quickTapDuringSlowBargeInNeverLeavesTheGateOpen() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -440,18 +668,24 @@ struct PushToTalkControllerTests {
         let speaking = await waitUntil { voice.floorBadge == .speaking && voice.activeAgentUtteranceID != nil }
         #expect(speaking)
 
-        // A slow provider truncate: the barge-in round trip stays in flight
-        // long enough for a quick tap's release to arrive mid-begin.
-        mock.truncateDelay = .milliseconds(300)
-        let beginTask = Task { await voice.beginPushToTalk() }
+        // A parked provider truncate: the barge-in round trip stays in flight
+        // until the test releases it, so a quick tap's release provably
+        // arrives mid-begin with zero timing dependence.
+        mock.suspendTruncate = true
+        let beginTask = Task { await voice.beginPushToTalk(source: .spacebar) }
 
-        // The hold arms synchronously, before the truncate round trip.
+        // The hold arms synchronously, before the interrupt round trip.
         let armed = await waitUntil { voice.isPushToTalkActive }
         #expect(armed, "the hold is armed before the barge-in await")
 
-        // The release arrives while the truncate is still in flight.
-        await voice.endPushToTalk()
+        // The truncate round trip is provably in flight (parked), and the
+        // release arrives while it still is.
+        let parked = await waitUntil { mock.isTruncateParked }
+        #expect(parked, "the interrupt round trip is in flight")
+        await voice.endPushToTalk(source: .spacebar)
         #expect(!voice.isPushToTalkActive)
+        #expect(wiring.micBuffer.sampleCount == 0, "a quick tap's gate is closed synchronously at release")
+        mock.releaseSuspendedTruncates()
         await beginTask.value
         #expect(!voice.isPushToTalkActive, "no stuck hold after the quick tap")
 
@@ -466,34 +700,41 @@ struct PushToTalkControllerTests {
         await voice.endVoiceMode()
     }
 
-    @Test func concurrentBeginsArmOnlyOnceAndNeverWipeCapturedAudio() async throws {
+    @Test func twoSourcesHeldOneReleasedHoldContinues() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
         let mock = try #require(box.mock)
-        mock.truncateDelay = .milliseconds(300)
 
-        await voice.submitSimulatedSpeech("Draft the release notes")
-        let speaking = await waitUntil { voice.floorBadge == .speaking && voice.activeAgentUtteranceID != nil }
-        #expect(speaking)
-
-        // Two input paths press nearly simultaneously (Spacebar + ⌥Space or
-        // the on-screen button): the second must not re-arm or reset.
-        let first = Task { await voice.beginPushToTalk() }
-        let armed = await waitUntil { voice.isPushToTalkActive }
-        #expect(armed)
-        await voice.beginPushToTalk()
+        // Two input paths press nearly simultaneously (Spacebar + ⌥Space):
+        // one hold, both sources tracked.
+        await voice.beginPushToTalk(source: .spacebar)
+        #expect(voice.isPushToTalkActive)
+        await voice.beginPushToTalk(source: .globalHotkey)
         #expect(voice.isPushToTalkActive, "still the same single hold")
 
-        // 120 ms of speech (12 frames) captured, not wiped by the second press.
-        for _ in 0..<12 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        // 120 ms of speech captured, not wiped by the second press.
+        var heldFrames: [[Int16]] = []
+        for _ in 0..<12 {
+            let frame = speechFrame(0.05)
+            heldFrames.append(frame)
+            wiring.pipeline.ingestCapturedFrame(frame)
+        }
         #expect(wiring.micBuffer.sampleCount == 12 * 240, "captured audio was not wiped")
 
-        await voice.endPushToTalk()
-        await first.value
+        // Releasing ONE source never ends the hold: the gate stays open and
+        // capture continues.
+        await voice.endPushToTalk(source: .spacebar)
+        #expect(voice.isPushToTalkActive, "the button source keeps the hold")
+        for _ in 0..<28 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        #expect(wiring.micBuffer.sampleCount == 40 * 240)
+
+        // The last release ends the hold and submits everything.
+        clock.advance(byMilliseconds: 400)
+        await voice.endPushToTalk(source: .globalHotkey)
         #expect(!voice.isPushToTalkActive)
         #expect(mock.audioSubmissions.count == 1, "one hold, one dispatch")
         #expect(voice.invariantViolations.isEmpty)
@@ -501,12 +742,235 @@ struct PushToTalkControllerTests {
         await voice.endVoiceMode()
     }
 
+    // MARK: The 60 s cap ends the hold and submits from the start
+
+    @Test func sixtySecondCapEndsHoldAndSubmitsFromTheStart() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        let mock = try #require(box.mock)
+
+        await voice.beginPushToTalk(source: .spacebar)
+        #expect(voice.isPushToTalkActive)
+
+        // 60 s of speech (the mic buffer's hard cap), ingested as a few large
+        // chunks: the cap trips inside the final append; the cap handler hops
+        // to the main actor and ends the hold.
+        let firstFrame = speechChunk(sampleCount: 240)
+        wiring.pipeline.ingestCapturedFrame(firstFrame)
+        for _ in 0..<5 {
+            wiring.pipeline.ingestCapturedFrame(speechChunk(sampleCount: 288_000))
+        }
+
+        // The cap ended the hold and submitted the audio from its start (the
+        // FIRST frame is intact — the start is never dropped, issue #34).
+        let ended = await yieldUntil { !voice.isPushToTalkActive && !mock.audioSubmissions.isEmpty }
+        #expect(ended)
+        let submitted = try #require(mock.audioSubmissions.first)
+        #expect(submitted.count >= MicCapTests.sampleLimitBytes)
+        let submittedFirst = submitted.withUnsafeBytes { $0.load(as: Int16.self) }
+        #expect(submittedFirst == firstFrame.first, "the submission starts at the hold's first sample")
+
+        // Frames after the cap are discarded; the still-held key's later
+        // release finds an empty hold (no second submission).
+        for _ in 0..<5 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        await voice.endPushToTalk(source: .spacebar)
+        #expect(mock.audioSubmissions.count == 1)
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    // MARK: Press during .thinking: the in-flight turn is cancelled
+
+    @Test func pressDuringThinkingCancelsInFlightTurnAndItsReplyNeverPlays() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        let mock = try #require(box.mock)
+
+        // Hold #1 submits speech; the provider hangs mid-turn (STT done,
+        // chat in flight): the floor is `.thinking` with the turn armed. The
+        // release runs as its own task — a real provider turn takes seconds
+        // and the press must land while it is in flight.
+        mock.hangUserAudio = true
+        await voice.beginPushToTalk(source: .spacebar)
+        for _ in 0..<40 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        clock.advance(byMilliseconds: 400)
+        let releaseTask = Task { await voice.endPushToTalk(source: .spacebar) }
+        let thinking = await yieldUntil { voice.floorBadge == .thinking }
+        #expect(thinking, "the floor is .thinking while the turn is in flight")
+        let inFlight = await yieldUntil { mock.userAudioInFlight }
+        #expect(inFlight)
+
+        // Press: the in-flight turn is cancelled at once (the reducer's
+        // press step), the floor is the user's, and no reply ever plays.
+        // (Both presses emit the cancel effect: the first found nothing in
+        // flight, this one lands on the hung turn.)
+        await voice.beginPushToTalk(source: .spacebar)
+        #expect(mock.turnCancellationCount == 2, "the in-flight turn was cancelled by the press")
+        #expect(voice.floorBadge == .listening, "the press takes the floor")
+        let finished = await yieldUntil { mock.turnFinishedUtterances.count == 1 }
+        #expect(finished, "the cancelled turn emitted turnFinished exactly once")
+        #expect(mock.truncatedUtterances.isEmpty || mock.truncatedUtterances == [UtteranceID("spoken-1")])
+
+        // The press's own hold ends as a quick tap: nothing more is sent.
+        await voice.endPushToTalk(source: .spacebar)
+        await releaseTask.value
+        #expect(!voice.isPushToTalkActive)
+        #expect(mock.audioSubmissions.count == 1)
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    @Test func providerDiedAfterAgentSpeechStartedPressRecoversTheFloor() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        let mock = try #require(box.mock)
+
+        // The A1 limitation, reproduced: the provider emitted
+        // agentSpeechStarted and then died — no audio, no agentSpeechEnded,
+        // no turnFinished. The floor sits in `.agent`.
+        mock.dieAfterSpeechStart = true
+        await voice.beginPushToTalk(source: .spacebar)
+        for _ in 0..<40 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        clock.advance(byMilliseconds: 400)
+        let releaseTask = Task { await voice.endPushToTalk(source: .spacebar) }
+        let stuck = await yieldUntil { voice.floorBadge == .speaking && mock.userAudioInFlight }
+        #expect(stuck, "the floor is stuck in .agent with the dead turn in flight")
+
+        // A press recovers it: the dead turn is cancelled (turnFinished
+        // exactly once), the utterance is truncated and flushed, the floor is
+        // the user's.
+        await voice.beginPushToTalk(source: .spacebar)
+        #expect(mock.turnCancellationCount == 2, "the dead turn was cancelled by the press")
+        #expect(voice.floorBadge == .listening)
+        let finished = await yieldUntil { mock.turnFinishedUtterances.count == 1 }
+        #expect(finished)
+        #expect(mock.truncatedUtterances.contains(UtteranceID("spoken-1")))
+
+        await voice.endPushToTalk(source: .spacebar)
+        await releaseTask.value
+        #expect(!voice.isPushToTalkActive)
+        #expect(mock.audioSubmissions.count == 1)
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    // MARK: The capture tail after key-up
+
+    /// A gate the injected tail waiter parks on: the tail is open until the
+    /// test releases it, with zero wall-clock dependence (review nit 5).
+    private final class TailGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        var isParked: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return !waiters.isEmpty
+        }
+
+        func park() async {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                waiters.append(continuation)
+                lock.unlock()
+            }
+        }
+
+        func open() {
+            lock.lock()
+            let parked = waiters
+            waiters.removeAll()
+            lock.unlock()
+            for waiter in parked { waiter.resume() }
+        }
+    }
+
+    @Test func releaseKeepsCapturingTheTailBeforeCollect() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        let mock = try #require(box.mock)
+
+        // A real-length tail, but driven through an injected waiter: the
+        // gate provably stays open until the test says the tail is over.
+        let tailGate = TailGate()
+        voice.pushToTalkTailMilliseconds = 150
+        voice.pushToTalkTailWaiter = { _ in await tailGate.park() }
+        await voice.beginPushToTalk(source: .spacebar)
+        var heldFrames: [[Int16]] = []
+        for _ in 0..<40 {
+            let frame = speechFrame(0.05)
+            heldFrames.append(frame)
+            wiring.pipeline.ingestCapturedFrame(frame)
+        }
+        clock.advance(byMilliseconds: 400)
+
+        // The release parks in the tail; frames landing after key-up (the
+        // final syllable) are still captured — the gate closes only after
+        // the tail.
+        let releaseTask = Task { await voice.endPushToTalk(source: .spacebar) }
+        let parked = await yieldUntil { tailGate.isParked }
+        #expect(parked, "the release is parked in the capture tail")
+        for _ in 0..<15 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        tailGate.open()
+        await releaseTask.value
+
+        #expect(!voice.isPushToTalkActive)
+        #expect(mock.audioSubmissions.count == 1)
+        #expect(mock.audioSubmissions.first?.count == 55 * 240 * 2,
+                "held + tail audio was submitted")
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    // MARK: The energy check tolerates clipped audio (review blocker)
+
+    @Test func hasSpeechEnergyToleratesFullScaleNegativeSamples() {
+        // A clipped mic produces Int16.min (-32768): full-scale energy, never
+        // an Int16 overflow trap (issue #34 review blocker).
+        let clipped = withUnsafeBytes(of: Int16.min.littleEndian) { Data($0) }
+        #expect(clipped.count == 2)
+        #expect(VoiceModeController.hasSpeechEnergy(clipped))
+
+        var loud = Data()
+        for _ in 0..<240 {
+            loud.append(contentsOf: withUnsafeBytes(of: Int16(-30_000).littleEndian) { Data($0) })
+        }
+        #expect(VoiceModeController.hasSpeechEnergy(loud))
+
+        // Pure near-silence still fails the check.
+        var quiet = Data()
+        for _ in 0..<240 {
+            quiet.append(contentsOf: withUnsafeBytes(of: Int16(8).littleEndian) { Data($0) })
+        }
+        #expect(!VoiceModeController.hasSpeechEnergy(quiet))
+    }
+
     // MARK: Hands-free unchanged
 
     @Test func handsFreeStillForwardsAutomaticVADEvents() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box) = makeController(daemon: daemon, wiring: wiring, inputMode: .handsFree)
+        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring, inputMode: .handsFree)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -543,6 +1007,28 @@ struct PushToTalkControllerTests {
         #expect(f(.playbackDrained(utteranceID: UtteranceID("u1")), .handsFree))
         #expect(f(.routeChanged, .handsFree))
     }
+
+}
+
+/// Cooperative yielding (no wall-clock sleeps, issue #34): the main actor is
+/// drained until `condition` holds — the deterministic wait for work the
+/// controller itself scheduled (the hold-cap hop, provider cancellations).
+@MainActor
+@discardableResult
+func yieldUntil(
+    limit: Int = 2_000,
+    _ condition: @escaping @MainActor () -> Bool
+) async -> Bool {
+    for _ in 0..<limit {
+        if await condition() { return true }
+        await Task.yield()
+    }
+    return await condition()
+}
+
+/// Mic-buffer bounds mirrored for the cap test (60 s at 24 kHz mono PCM16).
+enum MicCapTests {
+    static let sampleLimitBytes = 1_440_000 * 2
 }
 
 // MARK: - Spacebar monitor

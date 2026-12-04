@@ -150,7 +150,10 @@ private func attachScript(
         #expect(error == .helloTimeout)
     }
     let elapsed = Date().timeIntervalSince(started)
-    #expect(elapsed < 1.5, "connect() took \(elapsed)s to time out; the bound is 0.5s")
+    // This bound guards against a HANG (the old bug: a cancelled continuation
+    // never resumed), not timer precision: the CI pool's parallel test load
+    // can delay the 0.5 s timeout well past itself, so the margin is generous.
+    #expect(elapsed < 5.0, "connect() took \(elapsed)s to time out; the bound is 0.5s")
 
     await client.disconnect()
 }

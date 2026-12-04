@@ -311,6 +311,19 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
     private var spokenUtteranceIDs: [UtteranceID] = []
     private static let spokenUtteranceLimit = 64
 
+    // MARK: Turn arbitration (issue #34)
+
+    /// The in-flight user turn, if any: its utterance id, its generation, and
+    /// its cancellable task. One turn at a time — a new utterance or a
+    /// `cancelCurrentTurn` / `truncate` of its id cancels the task and asks
+    /// the server to cancel the turn's response.
+    private var currentTurn: (utteranceID: UtteranceID, generation: Int, task: Task<Void, Error>)?
+    /// Bumped on every new turn and every cancel: a turn body that observes a
+    /// mismatch after one of its awaits stops at once. (The realtime waits
+    /// are timeout-bounded, not cancellation-throwing, so a cancelled body
+    /// exits at its next check or bounded timeout — never later.)
+    private var turnGeneration = 0
+
     // MARK: Event observation
 
     private var eventBuffer: [RealtimeEvent] = []
@@ -451,6 +464,7 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
     }
 
     public func stop() async {
+        await cancelCurrentTurn()
         localCloseExpected = true
         await tearDownTransport(emitEvents: false)
         sessionReady = false
@@ -510,15 +524,24 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
     /// Barge-in (I3): cancels the in-flight response and truncates its audio
     /// item at the exact played position. `playedMilliseconds` is exact when the
     /// playback side reports it via `updatePlayedMilliseconds`; otherwise the
-    /// received-audio estimate is used.
+    /// received-audio estimate is used. Truncating the in-flight turn's id
+    /// cancels the whole turn task (issue #34).
     public func truncate(utteranceID: UtteranceID) async throws {
         try requireSession()
+        var cancelledTheTurn = false
+        if currentTurn?.utteranceID == utteranceID {
+            await cancelCurrentTurn()
+            cancelledTheTurn = true
+        }
         guard let responseID = responseIDByUtterance[utteranceID] else { return }
 
         // Cancel first, then truncate the audio item at the played position
         // (S2 check 4 order). Cancelling with nothing in flight would only draw
         // the benign `response_cancel_not_active` soft error, so skip it then.
-        if responseID == activeResponseID {
+        // The turn cancel above already sent it (the server's `response.done`
+        // has not been pumped yet, so the active-response check alone would
+        // send it twice — issue #34 review nit 4).
+        if responseID == activeResponseID, !cancelledTheTurn {
             try await send(.object(["type": .string("response.cancel")]))
         }
         guard let audioItem = audioItemByResponse[responseID] else { return }
@@ -546,12 +569,20 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         spokenUtteranceCount += 1
         let utteranceID = UtteranceID("spoken_\(spokenUtteranceCount)")
         onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: ""))
+        try await runAsCurrentTurn(utteranceID: utteranceID, input: .spokenAudio(pcm24k))
+        return utteranceID
+    }
 
+    /// The spoken-turn body (issue #34): upload, commit, the attributed
+    /// response, and its completion — with a generation check after every
+    /// await so a superseded turn sends nothing further to the server.
+    private func performSpokenTurn(generation: Int, utteranceID: UtteranceID, pcm24k: Data) async throws {
         do {
             try await send(.object([
                 "type": .string("input_audio_buffer.append"),
                 "audio": .string(pcm24k.base64EncodedString()),
             ]))
+            guard turnGeneration == generation else { return }
 
             // Commit, then wait for the committed ack before creating the response.
             let commitWaiterID = registerWaiter { $0.kind == .inputAudioBufferCommitted || $0.kind == .error }
@@ -569,22 +600,31 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
                     committed.errorMessage ?? committed.errorCode ?? "input_audio_buffer.commit rejected"
                 )
             }
+            guard turnGeneration == generation else { return }
 
             try await createResponse(utteranceID: utteranceID, kind: .smallTalk, response: .object([:]))
+            guard turnGeneration == generation else { return }
             try await awaitDone(utteranceID: utteranceID)
+            // A cancel may have landed while the response was in flight (its
+            // `response.done` arriving from the server-side cancel): the
+            // terminal event belongs to the cancel, not this stale body.
+            guard turnGeneration == generation else { return }
         } catch {
-            // Exactly one terminal event per turn, success or throw (issue #34).
-            onEvent(.turnFinished(
-                utteranceID: utteranceID,
-                spoke: spokenUtteranceIDs.contains(utteranceID)
-            ))
+            // Exactly one terminal event per turn, success, throw, or
+            // cancellation (issue #34): a cancelled turn's event was
+            // already emitted by the cancel itself.
+            if turnGeneration == generation {
+                onEvent(.turnFinished(
+                    utteranceID: utteranceID,
+                    spoke: spokenUtteranceIDs.contains(utteranceID)
+                ))
+            }
             throw error
         }
         onEvent(.turnFinished(
             utteranceID: utteranceID,
             spoke: spokenUtteranceIDs.contains(utteranceID)
         ))
-        return utteranceID
     }
 
     /// Typed-as-speech input (the same seam the T1 provider implements): the
@@ -596,24 +636,116 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         typedUtteranceCount += 1
         let utteranceID = UtteranceID("typed_\(typedUtteranceCount)")
         onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: text))
+        try await runAsCurrentTurn(utteranceID: utteranceID, input: .typedText(text))
+        return utteranceID
+    }
+
+    /// The typed-turn body (issue #34): the user item, the attributed
+    /// response, and its completion — with a generation check after every
+    /// await so a superseded turn sends nothing further to the server.
+    private func performTypedTurn(generation: Int, utteranceID: UtteranceID, text: String) async throws {
         do {
             try await sendUserSpeech(utteranceID: utteranceID, transcript: text)
             // The typed turn is complete only when the attributed response
             // finished; its terminal event follows the same contract as the
             // spoken path (issue #34).
+            guard turnGeneration == generation else { return }
             try await awaitDone(utteranceID: utteranceID)
+            // A cancel may have landed while the response was in flight: the
+            // terminal event belongs to the cancel, not this stale body.
+            guard turnGeneration == generation else { return }
         } catch {
-            onEvent(.turnFinished(
-                utteranceID: utteranceID,
-                spoke: spokenUtteranceIDs.contains(utteranceID)
-            ))
+            // Exactly one terminal event per turn, success, throw, or
+            // cancellation (issue #34): a cancelled turn's event was
+            // already emitted by the cancel itself.
+            if turnGeneration == generation {
+                onEvent(.turnFinished(
+                    utteranceID: utteranceID,
+                    spoke: spokenUtteranceIDs.contains(utteranceID)
+                ))
+            }
             throw error
         }
         onEvent(.turnFinished(
             utteranceID: utteranceID,
             spoke: spokenUtteranceIDs.contains(utteranceID)
         ))
-        return utteranceID
+    }
+
+    // MARK: Turn arbitration (issue #34)
+
+    /// Cancels the in-flight user turn outright (issue #34, the
+    /// press-cancels rule): the turn task is cancelled, the server is asked
+    /// to cancel the turn's response (so the body's bounded waits return at
+    /// once instead of at their timeouts), and the turn's `turnFinished` is
+    /// emitted exactly once, here. The realtime conversation lives
+    /// server-side, so there is no client history to close. A no-op when no
+    /// turn is in flight.
+    public func cancelCurrentTurn() async {
+        guard let turn = currentTurn else { return }
+        currentTurn = nil
+        turnGeneration &+= 1
+        turn.task.cancel()
+        if let responseID = responseIDByUtterance[turn.utteranceID], responseID == activeResponseID {
+            // Cancelling with nothing in flight would only draw the benign
+            // `response_cancel_not_active` soft error; skip it then.
+            try? await send(.object(["type": .string("response.cancel")]))
+        }
+        onEvent(.turnFinished(
+            utteranceID: turn.utteranceID,
+            spoke: spokenUtteranceIDs.contains(turn.utteranceID)
+        ))
+    }
+
+    /// One user turn's input (issue #34): captured mic audio or typed text.
+    private enum TurnInput {
+        case spokenAudio(Data)
+        case typedText(String)
+    }
+
+    /// Runs one user turn as the segment's ONE in-flight turn (issue #34):
+    /// any previous turn is cancelled first, then the turn executes inside a
+    /// cancellable task tagged with a fresh generation. The turn checks the
+    /// generation after each await and stops at once when it was superseded;
+    /// the realtime waits themselves are timeout-bounded, so a cancelled turn
+    /// always exits. A cancelled turn's error is swallowed — its terminal
+    /// `turnFinished` was emitted by the cancel itself; every other error
+    /// surfaces to the caller as before.
+    private func runAsCurrentTurn(utteranceID: UtteranceID, input: TurnInput) async throws {
+        await cancelCurrentTurn()
+        turnGeneration &+= 1
+        let generation = turnGeneration
+        let task = Task {
+            // The body leaves the turn slot itself, synchronously with its
+            // own completion: a cancel that lands between the body's final
+            // event and this defer cannot run (no await in between), so the
+            // exactly-once terminal event is unconditional — the cancel finds
+            // an empty slot and stays silent.
+            defer {
+                if currentTurn?.generation == generation {
+                    currentTurn = nil
+                }
+            }
+            try await performTurn(generation: generation, utteranceID: utteranceID, input: input)
+        }
+        currentTurn = (utteranceID, generation, task)
+        do {
+            _ = try await task.value
+        } catch {
+            // A cancelled or superseded turn reports nothing further to the
+            // caller: its terminal event was emitted by the cancel.
+            if !task.isCancelled { throw error }
+        }
+    }
+
+    /// Dispatches one turn body by input kind (issue #34).
+    private func performTurn(generation: Int, utteranceID: UtteranceID, input: TurnInput) async throws {
+        switch input {
+        case .spokenAudio(let pcm24k):
+            try await performSpokenTurn(generation: generation, utteranceID: utteranceID, pcm24k: pcm24k)
+        case .typedText(let text):
+            try await performTypedTurn(generation: generation, utteranceID: utteranceID, text: text)
+        }
     }
 
     // MARK: DigesterProtocol
@@ -891,6 +1023,11 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
             let responseID = event.responseID ?? ""
             if let pending = pendingUtterance {
                 utteranceByResponseID[responseID] = (pending.utteranceID, pending.kind)
+                // Record the reverse mapping in the same synchronous block as
+                // the attribution (issue #34): `agentSpeechStarted` observers
+                // (a truncate or turn cancel from the coordinator) can act
+                // before `sendCreate`'s caller resumes to record it itself.
+                responseIDByUtterance[pending.utteranceID] = responseID
                 pendingUtterance = nil
                 if !spokenUtteranceIDs.contains(pending.utteranceID) {
                     spokenUtteranceIDs.append(pending.utteranceID)
