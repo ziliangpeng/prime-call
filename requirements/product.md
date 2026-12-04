@@ -52,6 +52,10 @@ Prime Call is a native macOS app for talking and typing with a Prime Agent sessi
 - **Eligible sessions**: any root session (`rlmDepth == 0`) may enter Voice Mode. For any session NOT
   created by Prime Call, entering Voice Mode for the first time shows a one-time confirmation prompt so
   voice input does not accidentally steer an unrelated standing session.
+- **Launch**: the app connects and lists sessions but never auto-attaches one. A connected window with no
+  session shows a centered **New Session** button (⌘N, mirrored in the header next to the switcher) plus
+  an "open existing session" entry into the ⌘K switcher; the composer stays disabled until a session is
+  attached.
 - Only one active Voice Mode segment is allowed app-wide at a time.
 
 ## P5. Voice Entry, Exit & Safety Controls — CONFIRMED

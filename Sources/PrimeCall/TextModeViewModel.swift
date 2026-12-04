@@ -64,6 +64,9 @@ public final class TextModeViewModel {
     /// Live delegated child subagents of the attached session (A4).
     public private(set) var activeChildren: [ChildID] = []
     public private(set) var isStopping = false
+    /// True while a `createSession()` create/attach cycle is in flight; gates the
+    /// New Session buttons so a double-click never creates two sessions.
+    public private(set) var isCreatingSession = false
     public private(set) var lastError: String?
     /// Sessions this app run created itself; everything else is external (P4).
     public private(set) var createdSessionIDs: Set<String> = []
@@ -123,8 +126,10 @@ public final class TextModeViewModel {
 
     // MARK: - Lifecycle
 
-    /// Connects, loads the session list, and attaches (preferred session, else the
-    /// first listed session). Idempotent: the window's `.task` may re-run (for
+    /// Connects and loads the session list, attaching only a preferred session.
+    /// With no preferred id nothing is attached: Prime Call never jumps into an
+    /// existing session uninvited (the window shows the no-session state until the
+    /// user creates or opens one). Idempotent: the window's `.task` may re-run (for
     /// example when the view re-appears), and only the first call connects.
     public func start(preferredSessionID: String? = nil) async {
         guard !started else { return }
@@ -138,8 +143,6 @@ public final class TextModeViewModel {
             await refreshSessions()
             if let preferredSessionID {
                 await switchSession(to: preferredSessionID)
-            } else if let first = sessions.first?.activeSessionId {
-                await switchSession(to: first)
             }
         } catch {
             connection = .offline
@@ -182,8 +185,12 @@ public final class TextModeViewModel {
         }
     }
 
-    /// Creates a new session and switches to it.
+    /// Creates a new session and switches to it. A call while a create is already
+    /// in flight is a no-op, so rapid double-clicks create exactly one session.
     public func createSession(cwd: String? = nil, provider: String? = nil, model: String? = nil) async {
+        guard !isCreatingSession else { return }
+        isCreatingSession = true
+        defer { isCreatingSession = false }
         let created: DaemonClient.CreatedSession
         do {
             created = try await service.createSession(cwd: cwd, provider: provider, model: model)

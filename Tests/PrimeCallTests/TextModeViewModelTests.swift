@@ -32,22 +32,24 @@ private func startedModel(
 
 // MARK: - Lifecycle and session listing
 
-@Test @MainActor func startConnectsListsAndAttachesFirstSession() async throws {
+@Test @MainActor func startConnectsAndListsWithoutAttaching() async throws {
     let sessions = [
         DaemonClient.SessionSummary(activeSessionId: "session-alpha", sessionName: "alpha"),
         DaemonClient.SessionSummary(activeSessionId: "session-beta", sessionName: "beta"),
     ]
-    let snapshot = [fixtureMessage(id: "s1", seq: -1, role: .assistant, text: "Hello from a fake session.")]
-    let (model, fake) = try await startedModel(sessions: sessions, snapshot: snapshot)
+    let (model, fake) = try await startedModel(
+        sessions: sessions,
+        snapshot: [fixtureMessage(id: "s1", seq: -1, role: .assistant, text: "Hello from a fake session.")]
+    )
 
     #expect(await fake.connectCount == 1)
     #expect(model.connection == .connected)
-    #expect(model.currentSessionID == "session-alpha")
+    // No auto-attach at launch: an existing session is never jumped into uninvited.
+    #expect(model.currentSessionID == nil)
+    #expect(await fake.attachCalls.isEmpty)
     #expect(model.sessions.count == 2)
-    #expect(model.currentSessionTitle == "alpha")
-    let seeded = await waitUntil { model.transcript.count == 1 }
-    #expect(seeded, "attach snapshot should seed the transcript")
-    #expect(model.transcript.first?.text == "Hello from a fake session.")
+    #expect(model.currentSessionTitle == "No session")
+    #expect(model.transcript.isEmpty, "no attach means no snapshot seeds the transcript")
 }
 
 @Test @MainActor func startIsIdempotent() async throws {
@@ -65,8 +67,8 @@ private func startedModel(
     await model.start(preferredSessionID: "session-beta")
 
     #expect(await fake.connectCount == 1)
-    #expect(await fake.attachCalls == ["session-alpha"])
-    #expect(model.currentSessionID == "session-alpha")
+    #expect(await fake.attachCalls.isEmpty)
+    #expect(model.currentSessionID == nil)
 }
 
 @Test @MainActor func startWithPreferredSessionAttachesIt() async throws {
@@ -137,6 +139,8 @@ private func startedModel(
         sessions: sessions,
         snapshot: [fixtureMessage(id: "s1", seq: -1, role: .user, text: "old session content")]
     )
+    // Launch attaches nothing; enter alpha explicitly so the switch below detaches it.
+    await model.switchSession(to: "session-alpha")
     _ = await waitUntil { !model.transcript.isEmpty }
     // Only the first attach carries a snapshot; beta attaches empty.
     await fake.setSnapshotMessages([])
@@ -158,14 +162,37 @@ private func startedModel(
     let sessions = [DaemonClient.SessionSummary(activeSessionId: "session-alpha", sessionName: "alpha")]
     let (model, fake) = try await startedModel(sessions: sessions)
 
+    // From the no-session state: attach the new session directly, no detach.
     await model.createSession(cwd: "/tmp", provider: nil, model: nil)
 
     #expect(await fake.createCalls == [.init(cwd: "/tmp", provider: nil, model: nil)])
     #expect(model.currentSessionID == "session-created-1")
     #expect(model.currentSessionTitle == "created-1")
     #expect(model.sessions.contains { $0.activeSessionId == "session-created-1" })
-    // Creating while attached detaches the old session first.
-    #expect(await fake.detachCount == 1)
+    #expect(await fake.attachCalls == ["session-created-1"])
+    #expect(await fake.detachCount == 0)
+    #expect(model.isCreatingSession == false, "the in-flight flag must clear once settled")
+
+    // Creating while attached detaches the old session first (the switch to alpha
+    // above detached created-1, this create detaches alpha: 2 detaches total).
+    await model.switchSession(to: "session-alpha")
+    await model.createSession()
+    #expect(await fake.detachCount == 2)
+    #expect(model.currentSessionID == "session-created-2")
+    #expect(model.isCurrentSessionExternal == false, "created sessions are never external (P4)")
+}
+
+@Test @MainActor func concurrentCreateSessionCallsCreateOnlyOne() async throws {
+    let (model, fake) = try await startedModel(sessions: [])
+
+    // Two creates racing (double-click) must create exactly one session.
+    async let first: Void = model.createSession()
+    async let second: Void = model.createSession()
+    _ = await (first, second)
+
+    #expect(await fake.createCalls.count == 1, "a create in flight must gate later creates")
+    #expect(model.currentSessionID == "session-created-1")
+    #expect(model.isCreatingSession == false)
 }
 
 // MARK: - Streaming transcript assembly

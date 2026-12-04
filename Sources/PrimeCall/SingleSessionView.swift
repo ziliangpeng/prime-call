@@ -37,7 +37,11 @@ struct SingleSessionView: View {
             header
             Divider()
             ZStack(alignment: .top) {
-                TranscriptView(model: model, speechMarks: voice.speechMarks)
+                if model.currentSessionID == nil, model.connection == .connected {
+                    NoSessionView(model: model, onOpenSwitcher: { showingSwitcher = true })
+                } else {
+                    TranscriptView(model: model, speechMarks: voice.speechMarks)
+                }
                 if let banner = model.statusBanner {
                     StatusBannerView(banner: banner)
                 }
@@ -57,6 +61,9 @@ struct SingleSessionView: View {
                 Divider()
             }
             ComposerView(model: model, voice: voice)
+                // No session attached: nothing to send to, so the composer stays
+                // read-only until a session is created or opened.
+                .disabled(model.currentSessionID == nil)
         }
         .sheet(isPresented: $showingSwitcher) {
             SessionSwitcherView(model: model)
@@ -143,6 +150,17 @@ struct SingleSessionView: View {
                     .help("Live delegated subagents")
             }
             Spacer()
+            Button {
+                Task { await model.createSession() }
+            } label: {
+                Label("New Session", systemImage: "plus")
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut("n", modifiers: .command)
+            .disabled(voice.isVoiceActive || model.isCreatingSession)
+            .help(voice.isVoiceActive
+                ? "Locked while in Voice Mode (P3)"
+                : model.isCreatingSession ? "Creating a new session…" : "Create a new session (⌘N)")
             Button("Sessions") {
                 showingSwitcher = true
             }
@@ -255,6 +273,44 @@ struct SingleSessionView: View {
                 if !shown { voice.cancelVoiceModeEntry() }
             }
         )
+    }
+}
+
+/// The no-session state: launch attaches nothing (no auto-attach), so a connected
+/// window without a session shows a centered prompt to create the first session or
+/// open an existing one from the ⌘K switcher.
+struct NoSessionView: View {
+    let model: TextModeViewModel
+    let onOpenSwitcher: () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "plus.circle")
+                .font(.system(size: 40))
+                .foregroundStyle(.secondary)
+            Text("No session")
+                .font(.title2.weight(.semibold))
+            Text("Create a new session, or open an existing one.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+                Button {
+                    Task { await model.createSession() }
+                } label: {
+                    Label("New Session", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(model.isCreatingSession)
+                .help(model.isCreatingSession ? "Creating a new session…" : "Create a new session (⌘N)")
+                Button("Open existing session…", action: onOpenSwitcher)
+                    .controlSize(.large)
+                    .help("Quick session switcher (⌘K)")
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
