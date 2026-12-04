@@ -16,16 +16,28 @@ import Foundation
 ///   `/audio/transcriptions` POST (STT), emits `userSpeechFinal`, then runs the
 ///   model turn with the five user-intent tools (A3) and speaks the reply.
 /// - A model turn is ONE Chat Completions request identical to T1 (issue #35:
-///   no chat round 2): tool calls are answered immediately with
-///   `{"status": "dispatched"}` (I9) and appended synchronously, and the spoken
-///   acknowledgement is the reply's own content — or a local canned line in
-///   the transcript's language when the model called tools without speaking.
+///   no chat round 2) — but streamed (issue #35 part 2, `stream: true` SSE):
+///   content and `tool_calls` deltas are parsed as they arrive, the first
+///   chunk stamps `chatFirstToken`, and the reply is merged into the same
+///   shape the materialized parse produces. Tool calls are answered
+///   immediately with `{"status": "dispatched"}` (I9) and appended
+///   synchronously, and the spoken acknowledgement is the reply's own
+///   content — or a local canned line in the transcript's language when the
+///   model called tools without speaking.
+/// - The first complete sentence is cut mid-stream and sent to TTS while the
+///   model is still generating (issue #35 part 2); the rest follows as ONE
+///   second request when the chat ends — at most two TTS requests in flight,
+///   ordered, under one utterance id with one `agentSpeechStarted` and one
+///   `agentSpeechEnded`.
 /// - Speech is a `/audio/speech` POST (`response_format: "pcm"`, 24 kHz) whose
-///   returned PCM16 body is streamed to the audio sink in fixed-size frames
-///   alongside the `agentSpeechStarted` / `agentSpeechDelta` / `agentSpeechEnded`
-///   triplet. (The `HTTPTransport` seam materializes one response per request, so
-///   "streaming" here means frame-by-frame handoff of the response body — the
-///   production transport can chunk `URLSession` delivery the same way.)
+///   PCM16 body is streamed to the audio sink in fixed-size frames AS THE
+///   BYTES ARRIVE (issue #35 part 2), alongside the `agentSpeechStarted` /
+///   `agentSpeechDelta` / `agentSpeechEnded` triplet; `agentSpeechStarted`
+///   fires on the first audio chunk, so first audio no longer waits for the
+///   full body. An odd trailing byte is carried between chunks.
+/// - On a barge-in / cancel, the interrupted turn's assistant history is
+///   trimmed to the heard prefix: only whole sentences whose audio finished
+///   playing stay, followed by an "[interrupted]" marker (issue #35 part 2).
 /// - `speak` (announcements, I7) posts `/audio/speech` directly with the exact
 ///   text: zero LLM calls, no tools array anywhere in the request, and the text
 ///   never touches the conversation history.
@@ -306,6 +318,73 @@ enum F2TextToSpeech {
     }
 }
 
+// MARK: - Sentence-1 cut (issue #35 part 2)
+
+/// The sentence-1 cut of a streaming reply: the first complete sentence goes
+/// to TTS as soon as it is complete; the remainder follows as ONE second
+/// request when the chat ends. A sentence ends at a CJK or Latin terminator
+/// (。！？.!?). An ASCII `.` never cuts inside a number (`3.14`): it is
+/// rejected while the preceding character is a digit or a digit immediately
+/// follows; at the end of the streamed text the next character is unknown,
+/// so the cut fires there whenever the preceding character is not a digit.
+/// The cut needs a minimum weighted length so a trivial "Ok." alone never
+/// fires a request (CJK characters count double — eight of them carry more
+/// information than twelve Latin ones).
+enum F2SentenceCut {
+    static let minimumWeightedLength = 12
+    static let terminators: Set<Character> = ["。", "！", "？", ".", "!", "?"]
+    /// Characters that may directly follow a terminator and still belong to
+    /// the same sentence (quotes, brackets, closing punctuation).
+    static let closers: Set<Character> = [
+        "\"", "'", "\u{201D}", "\u{2019}", "」", "』", "）", ")", "】", "]", "》", "〉",
+    ]
+
+    /// The earliest valid cut of `text`: the first sentence (including its
+    /// terminator and closers) and the rest. `nil` while no complete sentence
+    /// of at least `minimumWeightedLength` has arrived.
+    static func firstCut(of text: String) -> (sentence: String, rest: String)? {
+        let characters = Array(text)
+        var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            if terminators.contains(character) {
+                if character == "." {
+                    // A period inside a number never cuts: `3.14` has a digit
+                    // before the period, `.5` a digit after it. At the end of
+                    // the streamed text there is no next character — the
+                    // stream may continue with a fraction — but waiting would
+                    // delay every sentence that completes exactly at a chunk
+                    // boundary, so the cut fires there whenever the previous
+                    // character is not a digit.
+                    let previous = index > 0 ? characters[index - 1] : nil
+                    let next = index + 1 < characters.count ? characters[index + 1] : nil
+                    if previous?.isNumber == true || next?.isNumber == true {
+                        index += 1
+                        continue
+                    }
+                }
+                var end = index + 1
+                while end < characters.count, closers.contains(characters[end]) {
+                    end += 1
+                }
+                let sentence = String(characters[0..<end])
+                if weightedLength(of: sentence) >= minimumWeightedLength {
+                    return (sentence: sentence, rest: String(characters[end...]))
+                }
+            }
+            index += 1
+        }
+        return nil
+    }
+
+    /// Rough information weight: CJK and fullwidth characters count double.
+    static func weightedLength(of text: String) -> Int {
+        text.unicodeScalars.reduce(0) { sum, scalar in
+            sum + (scalar.value > 0x2E7F ? 2 : 1)
+        }
+    }
+}
+
 // MARK: - Provider
 
 public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
@@ -315,6 +394,11 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     private let transport: HTTPTransport
     private let onEvent: @Sendable (ForegroundEvent) -> Void
     private let onAudioDelta: (@Sendable (F2AudioDelta) -> Void)?
+    /// Exact played position of one utterance's audio, in milliseconds,
+    /// queried from the playback side at truncate/cancel time (issue #35
+    /// part 2: the heard-prefix trim). `nil` when there is no live playback
+    /// side — then audio whose stream completed counts as heard.
+    private let playedAudioMilliseconds: (@Sendable (UtteranceID) -> Double)?
 
     /// Conversation history for the live segment: `[0]` is the system message
     /// (PR1 instructions + catch-up board); user/assistant/tool messages follow.
@@ -349,18 +433,69 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// acknowledgement played did speak.
     private var currentTurnSpoke = false
 
+    // MARK: Streaming speech (issue #35 part 2)
+
+    /// The sentence-1 TTS stream of the in-flight turn, launched while the
+    /// chat is still generating. Cancelled on every cancel path, so a
+    /// superseded turn never emits its speech.
+    private var speechInFlight: (utteranceID: UtteranceID, task: Task<SpeechPieceOutcome, Error>)?
+
+    /// One streamed TTS piece of a turn: its text and — once its audio stream
+    /// fully arrived — its audio duration in milliseconds, the unit the
+    /// heard-prefix trim counts whole sentences in.
+    private struct TurnSpeechPiece {
+        let text: String
+        var audioMilliseconds: Int?
+    }
+
+    /// The speech bookkeeping of the most recent user turn (issue #35 part 2):
+    /// the streamed pieces (sentence 1, then the remainder) and where the
+    /// turn's assistant message sits in the conversation. Kept past the turn's
+    /// end — a barge-in during playback still trims the history — and reset by
+    /// the next turn, a trim, or `stop`.
+    private struct TurnSpeech {
+        let utteranceID: UtteranceID
+        var pieces: [TurnSpeechPiece] = []
+        /// The first complete sentence already left for TTS.
+        var cutFired = false
+        var assistantMessageIndex: Int?
+        /// Speech events were emitted for this turn (PR #41 review nit 1:
+        /// every exit path after this point must end the utterance exactly
+        /// once, or the Floor stays `.agent` with a cancelled watchdog).
+        var speechStarted = false
+        /// The turn's one `agentSpeechEnded` was emitted.
+        var endedEmitted = false
+    }
+
+    private var turnSpeech: TurnSpeech?
+
+    /// The outcome of one streamed TTS piece.
+    private enum SpeechPieceOutcome {
+        /// No speech events were emitted (truncated or superseded before the
+        /// first chunk arrived).
+        case suppressed
+        /// The piece's audio was handed off; `completed` is false when a
+        /// truncation stopped the stream mid-body.
+        case delivered(completed: Bool)
+        /// The owning turn was cancelled or superseded mid-stream: nothing
+        /// further may be emitted for it.
+        case superseded
+    }
+
     private static let truncatedUtteranceLimit = 64
 
     public init(
         configuration: F2HTTPConfiguration,
         transport: HTTPTransport = URLSessionHTTPTransport(),
         onEvent: @escaping @Sendable (ForegroundEvent) -> Void = { _ in },
-        onAudioDelta: (@Sendable (F2AudioDelta) -> Void)? = nil
+        onAudioDelta: (@Sendable (F2AudioDelta) -> Void)? = nil,
+        playedAudioMilliseconds: (@Sendable (UtteranceID) -> Double)? = nil
     ) {
         self.configuration = configuration
         self.transport = transport
         self.onEvent = onEvent
         self.onAudioDelta = onAudioDelta
+        self.playedAudioMilliseconds = playedAudioMilliseconds
     }
 
     public nonisolated var providerID: String { Self.providerIdentifier }
@@ -394,6 +529,8 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// its history is closed synchronously — so nothing dangles past the
     /// segment (issue #34).
     public func stop() async {
+        cancelSpeechInFlight()
+        turnSpeech = nil
         cancelCurrentTurn()
         guard sessionReady else { return }
         sessionReady = false
@@ -412,10 +549,26 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
 
     /// Announcement speech (I7: zero LLM calls). Posts `/audio/speech` directly
     /// with the exact text — no tools array, no conversation history — and
-    /// streams the returned PCM frames.
+    /// streams the returned PCM frames as the bytes arrive (issue #35 part 2).
     public func speak(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async throws {
         try requireSession()
-        try await synthesize(utteranceID: utteranceID, kind: kind, text: text)
+        let outcome = try await streamSpeech(
+            utteranceID: utteranceID,
+            kind: kind,
+            cumulativeText: text,
+            generation: nil,
+            pieceIndex: nil,
+            emitStart: true,
+            body: transport.stream(F2TextToSpeech.request(
+                endpoint: configuration.tts,
+                apiKey: configuration.apiKey,
+                voice: configuration.ttsVoice,
+                text: text
+            ))
+        )
+        if case .delivered = outcome {
+            onEvent(.agentSpeechEnded(utteranceID: utteranceID))
+        }
     }
 
     /// Barge-in (I3): cancels the active TTS stream of `utteranceID` cleanly —
@@ -428,6 +581,11 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         try requireSession()
         if currentTurn?.utteranceID == utteranceID {
             cancelCurrentTurn()
+        } else if turnSpeech?.utteranceID == utteranceID {
+            // Barge-in during playback: the turn itself already finished, but
+            // its history still carries unheard text — trim it to the heard
+            // prefix (issue #35 part 2).
+            trimHeardPrefixAndCloseSpeech()
         }
         if !truncatedUtterances.contains(utteranceID) {
             truncatedUtterances.append(utteranceID)
@@ -447,12 +605,16 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// cancel time; a late reply is suppressed. A no-op when no turn is in
     /// flight.
     public func cancelCurrentTurn() {
+        cancelSpeechInFlight()
         guard let turn = currentTurn else { return }
         currentTurn = nil
         turnGeneration &+= 1
         // Close the history synchronously, BEFORE the cancelled task can
-        // resume: every unanswered tool call gets its result message.
+        // resume: every unanswered tool call gets its result message, and the
+        // assistant message keeps only what the user actually heard (issue
+        // #35 part 2).
         appendMissingToolResults()
+        trimHeardPrefixAndCloseSpeech()
         turn.task.cancel()
         // The cancelled turn's terminal event, emitted exactly once and at
         // once (issue #34): the turn task's own exit path stays silent for a
@@ -637,43 +799,110 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// cancel the emission belongs to `cancelCurrentTurn` (immediate); this
     /// body stays silent for a superseded generation. `spoke` is true when the
     /// agent produced any speech for this turn.
+    /// Drives one user turn (issue #35: no chat round 2; part 2: streamed):
+    /// ONE Chat Completions request with the five intent tools, `stream: true`
+    /// — content and `tool_calls` deltas parse as they arrive, the first chunk
+    /// stamps `chatFirstToken`, and the first complete sentence leaves for TTS
+    /// while the model is still generating. Tool calls are answered
+    /// immediately with `{"status": "dispatched"}` (I9) and appended to the
+    /// history synchronously with the assistant message, then the turn stops.
+    /// The spoken acknowledgement is the reply's own content — sentence 1,
+    /// then the remainder as ONE second TTS request when the chat ends (at
+    /// most two TTS requests in flight, ordered) — or a local canned line in
+    /// the transcript's language when the model called tools without speaking.
+    ///
+    /// Emits `turnFinished(utteranceID, spoke:)` exactly once on every exit —
+    /// success, throw, or cancellation (issue #34) — so a failed, silent, or
+    /// cancelled turn can never leave the Floor stuck in `.thinking`. On a
+    /// cancel the emission belongs to `cancelCurrentTurn` (immediate); this
+    /// body stays silent for a superseded generation. `spoke` is true when the
+    /// agent produced any speech for this turn.
     private func runTurn(utteranceID: UtteranceID, kind: UtteranceKind, transcript: String, generation: Int) async throws {
         var spoke = false
+        turnSpeech = TurnSpeech(utteranceID: utteranceID)
+        // The sentence-1 TTS stream, stopped on every exit path so a
+        // superseded or failed turn never emits its speech (issue #35 part 2).
+        defer { cancelSpeechInFlight() }
         do {
-            let reply = try await chatExchange(messages: conversation, tools: ChatIntentTools.schemas())
+            // ---- Streamed chat (issue #35 part 2) ----
+            let request = ChatCompletions.request(
+                endpoint: configuration.chatEndpoint,
+                messages: conversation,
+                tools: ChatIntentTools.schemas(),
+                toolChoiceNone: false,
+                stream: true
+            )
+            let body = transport.stream(request)
+            var parser = ChatCompletionsStream.SSEParser()
+            var accumulator = ChatCompletions.Reply.StreamAccumulator()
+            var rawBody = Data()
+            var sawFirstToken = false
+            do {
+                for try await chunk in body {
+                    if !sawFirstToken {
+                        sawFirstToken = true
+                        if turnGeneration == generation {
+                            onEvent(.chatFirstToken(utteranceID: utteranceID))
+                        }
+                    }
+                    rawBody.append(chunk)
+                    for payload in parser.feed(chunk) {
+                        try applyChatPayload(
+                            payload,
+                            accumulator: &accumulator,
+                            utteranceID: utteranceID,
+                            kind: kind,
+                            generation: generation
+                        )
+                    }
+                }
+                // A trailing event without its blank line still counts.
+                for payload in parser.finish() {
+                    try applyChatPayload(
+                        payload,
+                        accumulator: &accumulator,
+                        utteranceID: utteranceID,
+                        kind: kind,
+                        generation: generation
+                    )
+                }
+                try Task.checkCancellation()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                throw emitChatError(error)
+            }
             guard turnGeneration == generation else { return }
+            let reply: ChatCompletions.Reply
+            do {
+                if parser.sawDataEvent {
+                    reply = try accumulator.reply()
+                } else if !rawBody.isEmpty {
+                    // The endpoint ignored `stream: true` and answered with one
+                    // complete body: the shared materialized parse (same
+                    // request shape, same rejection rules, no drift).
+                    reply = try ChatCompletions.parse(HTTPResponse(statusCode: 200, body: rawBody))
+                } else {
+                    throw TextForegroundError.malformedResponse("no choices[0].message in response body")
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw emitChatError(error)
+            }
             onEvent(.chatCompleted(utteranceID: utteranceID))
             conversation.append(reply.assistantMessage)
-            // The results for these calls are appended only after the
-            // content synthesis below — the one await-spanning window of
-            // the turn. A cancel or throw inside it is closed with
-            // `{"status":"cancelled"}` results (issue #34).
+            turnSpeech?.assistantMessageIndex = conversation.count - 1
             unansweredToolCalls = reply.toolCalls
-            // The spoken text: the reply's own content, or the local canned
-            // acknowledgement for a silent tool dispatch (issue #35, zero LLM).
-            let spokenText: String?
-            if let content = reply.content, !content.isEmpty {
-                spokenText = content
-            } else if !reply.toolCalls.isEmpty {
-                spokenText = LocalSpokenText.acknowledgement(forTranscript: transcript)
-            } else {
-                spokenText = nil
-            }
-            if let text = spokenText {
-                if try await synthesize(utteranceID: utteranceID, kind: kind, text: text, generation: generation) {
-                    spoke = true
-                    currentTurnSpoke = true
-                }
-            }
-            guard turnGeneration == generation else { return }
+            // Tool calls are answered at once, synchronously with the
+            // assistant message (issue #35 part 2): no await separates the
+            // appends, so no `tool_calls` message can ever be left dangling
+            // (issue #34) — and the worker receives its task while the
+            // acknowledgement still streams.
             for call in reply.toolCalls {
                 onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
                 onEvent(.toolResult(name: call.name, status: "dispatched"))
-                // The results are appended synchronously with the
-                // assistant message: this whole loop iteration has no
-                // await between append and append, so an
-                // `assistant(tool_calls) -> user -> tool` history can
-                // never form, even mid-cancel (issue #34).
                 conversation.append(.object([
                     "role": .string("tool"),
                     "tool_call_id": .string(call.id),
@@ -681,49 +910,136 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                 ]))
             }
             unansweredToolCalls = []
+
+            // ---- Streamed speech (issue #35 part 2) ----
+            // The spoken text: the reply's own content, or the local canned
+            // acknowledgement for a silent tool dispatch (issue #35, zero LLM).
+            let content = reply.content
+            let spokenText: String?
+            if let content, !content.isEmpty {
+                spokenText = content
+            } else if !reply.toolCalls.isEmpty {
+                spokenText = LocalSpokenText.acknowledgement(forTranscript: transcript)
+            } else {
+                spokenText = nil
+            }
+            // The remainder of a cut reply: fired NOW, while sentence 1's
+            // audio may still be streaming (issue #35: at most two TTS
+            // requests in flight), but consumed only after sentence 1's
+            // audio fully left, so the playback order never swaps.
+            var restBody: (text: String, body: AsyncThrowingStream<Data, Error>)?
+            if turnSpeech?.cutFired == true, let content, !content.isEmpty,
+               let sentence = turnSpeech?.pieces.first?.text,
+               content.hasPrefix(sentence) {
+                var rest = String(content.dropFirst(sentence.count))
+                while let first = rest.first, first.isWhitespace {
+                    rest.removeFirst()
+                }
+                if !rest.isEmpty {
+                    restBody = (text: rest, body: transport.stream(F2TextToSpeech.request(
+                        endpoint: configuration.tts,
+                        apiKey: configuration.apiKey,
+                        voice: configuration.ttsVoice,
+                        text: rest
+                    )))
+                }
+            }
+            // Sentence 1's stream finishes first (ordered handoff).
+            if let inFlight = speechInFlight {
+                let outcome = try await inFlight.task.value
+                speechInFlight = nil
+                if case .delivered = outcome { spoke = true }
+                guard turnGeneration == generation else { return }
+            }
+            if let restBody {
+                turnSpeech?.pieces.append(TurnSpeechPiece(text: restBody.text))
+                // The caption shows the whole reply so far (the piece texts
+                // are the TTS inputs; the content keeps the original spacing).
+                let cumulative = content ?? turnSpeech?.pieces.map(\.text).joined() ?? restBody.text
+                let outcome = try await streamSpeech(
+                    utteranceID: utteranceID,
+                    kind: kind,
+                    cumulativeText: cumulative,
+                    generation: generation,
+                    pieceIndex: (turnSpeech?.pieces.count ?? 1) - 1,
+                    emitStart: false,
+                    body: restBody.body
+                )
+                if case .delivered = outcome { spoke = true }
+            } else if turnSpeech?.cutFired != true, let text = spokenText {
+                turnSpeech?.pieces.append(TurnSpeechPiece(text: text))
+                let outcome = try await streamSpeech(
+                    utteranceID: utteranceID,
+                    kind: kind,
+                    cumulativeText: text,
+                    generation: generation,
+                    pieceIndex: (turnSpeech?.pieces.count ?? 1) - 1,
+                    emitStart: true,
+                    body: transport.stream(F2TextToSpeech.request(
+                        endpoint: configuration.tts,
+                        apiKey: configuration.apiKey,
+                        voice: configuration.ttsVoice,
+                        text: text
+                    ))
+                )
+                if case .delivered = outcome { spoke = true }
+            }
+            guard turnGeneration == generation else { return }
+            // One end-of-stream for the whole reply, whatever the piece count.
+            emitEndOfSpeechIfNeeded(utteranceID: utteranceID)
         } catch is CancellationError {
             // A cancelled task: the cancel already emitted the terminal
             // event and closed the history (the generation check keeps this
             // exactly-once even when the cancellation raced a real failure).
             appendMissingToolResults()
             if turnGeneration == generation {
-                onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
+                emitEndOfSpeechIfNeeded(utteranceID: utteranceID)
+                onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke || turnSpeechDidStart()))
             }
             throw CancellationError()
         } catch {
+            // A failed turn whose speech already started still ends the
+            // utterance (PR #41 review nit 1): without the end-of-stream the
+            // FIFO never drains and the Floor stays `.agent` — a silent
+            // "Speaking" pill until the user interrupts.
             appendMissingToolResults()
             if turnGeneration == generation {
-                onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
+                emitEndOfSpeechIfNeeded(utteranceID: utteranceID)
+                onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke || turnSpeechDidStart()))
             }
             throw error
         }
         onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
     }
 
-    /// One Chat Completions exchange (shared shape with T1). Failures emit an
-    /// `error` event and throw.
-    private func chatExchange(
-        messages: [RealtimeJSON],
-        tools: [RealtimeJSON]?
-    ) async throws -> ChatCompletions.Reply {
-        let request = ChatCompletions.request(
-            endpoint: configuration.chatEndpoint,
-            messages: messages,
-            tools: tools,
-            toolChoiceNone: false
+    /// Applies one streamed chat payload (issue #35 part 2): accumulate the
+    /// delta, and fire the sentence-1 cut as soon as the first complete
+    /// sentence has arrived.
+    private func applyChatPayload(
+        _ payload: Data,
+        accumulator: inout ChatCompletions.Reply.StreamAccumulator,
+        utteranceID: UtteranceID,
+        kind: UtteranceKind,
+        generation: Int
+    ) throws {
+        guard let delta = try ChatCompletionsStream.parsePayload(payload) else { return }
+        accumulator.apply(delta)
+        fireSentenceCutIfNeeded(
+            utteranceID: utteranceID,
+            kind: kind,
+            generation: generation,
+            content: accumulator.content
         )
-        let response: HTTPResponse
-        do {
-            response = try await transport.send(request)
-        } catch {
-            let error = F2HTTPVoiceError.transportFailed(stage: "chat", why: "\(error)")
-            onEvent(.error(message: "\(error)"))
-            throw error
-        }
-        do {
-            return try ChatCompletions.parse(response)
-        } catch let error as TextForegroundError {
-            let mapped: F2HTTPVoiceError
+    }
+
+    /// Maps one chat-stage error to its F2 shape, emitting the `error` event
+    /// (so the normalized event stream stays complete).
+    private func emitChatError(_ error: any Error) -> F2HTTPVoiceError {
+        let mapped: F2HTTPVoiceError
+        switch error {
+        case let failure as HTTPStreamFailure:
+            mapped = .httpFailure(stage: "chat", status: failure.status, detail: failure.detail)
+        case let error as TextForegroundError:
             switch error {
             case .httpFailure(let status, let detail):
                 mapped = .httpFailure(stage: "chat", status: status, detail: detail)
@@ -732,79 +1048,251 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             default:
                 mapped = .malformedResponse(stage: "chat", why: "\(error)")
             }
-            onEvent(.error(message: "\(mapped)"))
-            throw mapped
+        default:
+            mapped = .transportFailed(stage: "chat", why: "\(error)")
         }
+        onEvent(.error(message: "\(mapped)"))
+        return mapped
     }
 
-    /// One TTS exchange: POST `/audio/speech` with the exact text (no LLM, no
-    /// tools — I7) and stream the returned PCM16 body as frames. A truncation
-    /// that landed before or during the stream suppresses everything not yet
-    /// emitted and stops the stream at the next frame boundary; so does a
-    /// cancel of the turn the synthesis belongs to (`generation`, issue #34 —
-    /// a cancelled turn never emits its speech). Returns true when the
-    /// agent-speech triplet was emitted (issue #34 `turnFinished`).
-    @discardableResult
-    private func synthesize(
+    /// Fires the sentence-1 cut (issue #35 part 2): the first complete
+    /// sentence leaves for TTS while the chat is still generating, as the
+    /// turn's one concurrent speech task.
+    private func fireSentenceCutIfNeeded(
         utteranceID: UtteranceID,
         kind: UtteranceKind,
-        text: String,
-        generation: Int? = nil
-    ) async throws -> Bool {
-        if let index = truncatedUtterances.firstIndex(of: utteranceID) {
-            truncatedUtterances.remove(at: index)
-            return false
-        }
+        generation: Int,
+        content: String
+    ) {
+        guard turnSpeech?.cutFired != true, speechInFlight == nil,
+              let speech = turnSpeech, speech.utteranceID == utteranceID,
+              let cut = F2SentenceCut.firstCut(of: content) else { return }
+        turnSpeech?.cutFired = true
+        turnSpeech?.pieces.append(TurnSpeechPiece(text: cut.sentence))
+        let pieceIndex = (turnSpeech?.pieces.count ?? 1) - 1
         let request = F2TextToSpeech.request(
             endpoint: configuration.tts,
             apiKey: configuration.apiKey,
             voice: configuration.ttsVoice,
-            text: text
+            text: cut.sentence
         )
-        let response: HTTPResponse
-        do {
-            response = try await transport.send(request)
-        } catch {
-            let error = F2HTTPVoiceError.transportFailed(stage: "tts", why: "\(error)")
-            onEvent(.error(message: "\(error)"))
-            throw error
-        }
-        let pcm: Data
-        do {
-            pcm = try F2TextToSpeech.parse(response)
-        } catch {
-            onEvent(.error(message: "\(error)"))
-            throw error
-        }
-        // The truncation may have landed while the request was in flight.
+        speechInFlight = (utteranceID, Task {
+            do {
+                return try await self.streamSpeech(
+                    utteranceID: utteranceID,
+                    kind: kind,
+                    cumulativeText: cut.sentence,
+                    generation: generation,
+                    pieceIndex: pieceIndex,
+                    emitStart: true,
+                    body: self.transport.stream(request)
+                )
+            } catch is CancellationError {
+                return .superseded
+            }
+        })
+    }
+
+    /// Cancels the in-flight sentence-1 TTS stream (issue #35 part 2): every
+    /// cancel path stops it, so a superseded turn never emits its speech.
+    private func cancelSpeechInFlight() {
+        speechInFlight?.task.cancel()
+        speechInFlight = nil
+    }
+
+    /// Streams ONE TTS piece into the playback sink as the bytes arrive
+    /// (issue #35 part 2): fixed-size frames flow to `onAudioDelta` while the
+    /// body is still downloading, `agentSpeechStarted` fires on the FIRST
+    /// chunk — the real tts-first-byte moment — and an odd trailing byte is
+    /// carried between chunks inside the frame buffer. A truncation stops the
+    /// stream at the next chunk boundary; a cancel of the owning turn stops
+    /// it at once. The piece's total audio duration is recorded for the
+    /// heard-prefix trim. `emitStart` is true only for the FIRST piece of a
+    /// reply — one `agentSpeechStarted` per utterance, however many pieces.
+    private func streamSpeech(
+        utteranceID: UtteranceID,
+        kind: UtteranceKind,
+        cumulativeText: String,
+        generation: Int?,
+        pieceIndex: Int?,
+        emitStart: Bool,
+        body: AsyncThrowingStream<Data, Error>
+    ) async throws -> SpeechPieceOutcome {
         if let index = truncatedUtterances.firstIndex(of: utteranceID) {
             truncatedUtterances.remove(at: index)
-            return false
+            return .suppressed
         }
-        // So may a cancel of the owning turn (issue #34): a transport that
-        // ignores task cancellation still returns here — a superseded turn
-        // never emits its speech.
-        if let generation, turnGeneration != generation {
-            return false
-        }
-        onEvent(.agentSpeechStarted(utteranceID: utteranceID, kind: kind))
-        onEvent(.agentSpeechDelta(utteranceID: utteranceID, text: text))
-        var offset = 0
+        var started = false
+        var frameBuffer = Data()
+        var receivedBytes = 0
         let frameBytes = F2TextToSpeech.frameBytes
-        while offset < pcm.count {
-            if truncatedUtterances.contains(utteranceID) {
-                // Clean cancel mid-stream: stop at this frame boundary.
-                break
+        do {
+            for try await chunk in body {
+                if let generation, turnGeneration != generation {
+                    return .superseded
+                }
+                if truncatedUtterances.contains(utteranceID) {
+                    break
+                }
+                if !started {
+                    started = true
+                    if generation != nil {
+                        currentTurnSpoke = true
+                        if turnSpeech?.utteranceID == utteranceID {
+                            turnSpeech?.speechStarted = true
+                        }
+                    }
+                    if emitStart {
+                        onEvent(.agentSpeechStarted(utteranceID: utteranceID, kind: kind))
+                    }
+                    onEvent(.agentSpeechDelta(utteranceID: utteranceID, text: cumulativeText))
+                }
+                frameBuffer.append(chunk)
+                while frameBuffer.count >= frameBytes {
+                    receivedBytes += frameBytes
+                    onAudioDelta?(F2AudioDelta(
+                        utteranceID: utteranceID,
+                        pcm16: Data(frameBuffer.prefix(frameBytes)),
+                        milliseconds: frameBytes * 1_000 / F2SpeechToText.bytesPerSecond
+                    ))
+                    frameBuffer.removeFirst(frameBytes)
+                }
             }
-            let end = min(offset + frameBytes, pcm.count)
+            // A cancelled consumer can end iteration gracefully instead of
+            // throwing; that is a supersession, not a completed body.
+            if Task.isCancelled {
+                return .superseded
+            }
+        } catch is CancellationError {
+            return .superseded
+        } catch {
+            if Task.isCancelled { return .superseded }
+            if started, generation == nil {
+                // An announcement whose body failed mid-stream: end the
+                // utterance so the playback FIFO drains (PR #41 review nit
+                // 1); the coordinator's `speakFailed` recovers the grant
+                // (issue #34). Turn pieces leave this to `runTurn`, which
+                // owns the reply's one end-of-stream.
+                onEvent(.agentSpeechEnded(utteranceID: utteranceID))
+            }
+            let error = Self.ttsStreamError(error)
+            onEvent(.error(message: "\(error)"))
+            throw error
+        }
+        guard started else {
+            // No chunk ever arrived: truncated or superseded in flight, or an
+            // empty body — the same rejection the materialized path applies.
+            if truncatedUtterances.contains(utteranceID) { return .suppressed }
+            if let generation, turnGeneration != generation { return .superseded }
+            throw F2HTTPVoiceError.malformedResponse(stage: "tts", why: "empty pcm body")
+        }
+        if truncatedUtterances.contains(utteranceID) {
+            // Clean stop mid-body at a chunk boundary: the audio already
+            // handed off stays; this piece did not complete.
+            return .delivered(completed: false)
+        }
+        if let generation, turnGeneration != generation {
+            return .superseded
+        }
+        if !frameBuffer.isEmpty {
+            receivedBytes += frameBuffer.count
             onAudioDelta?(F2AudioDelta(
                 utteranceID: utteranceID,
-                pcm16: pcm.subdata(in: offset..<end),
-                milliseconds: (end - offset) * 1_000 / F2SpeechToText.bytesPerSecond
+                pcm16: frameBuffer,
+                milliseconds: frameBuffer.count * 1_000 / F2SpeechToText.bytesPerSecond
             ))
-            offset = end
         }
+        // The piece's audio duration, in whole milliseconds — the unit the
+        // heard-prefix trim counts finished sentences in (issue #35 part 2).
+        if let pieceIndex, turnSpeech?.utteranceID == utteranceID,
+           turnSpeech?.pieces.indices.contains(pieceIndex) == true {
+            turnSpeech?.pieces[pieceIndex].audioMilliseconds =
+                receivedBytes * 1_000 / F2SpeechToText.bytesPerSecond
+        }
+        return .delivered(completed: true)
+    }
+
+    /// Maps one TTS-stream error to its F2 shape.
+    private static func ttsStreamError(_ error: any Error) -> F2HTTPVoiceError {
+        if let failure = error as? HTTPStreamFailure {
+            return .httpFailure(stage: "tts", status: failure.status, detail: failure.detail)
+        }
+        return .transportFailed(stage: "tts", why: "\(error)")
+    }
+
+    /// The turn's one `agentSpeechEnded`, emitted on EVERY exit path once
+    /// speech started (PR #41 review nit 1): a chat or TTS stream failure
+    /// after the first audio chunk would otherwise leave the Floor in
+    /// `.agent` with the watchdog already cancelled and the playback FIFO
+    /// never draining. Exactly once per utterance via `endedEmitted`.
+    private func emitEndOfSpeechIfNeeded(utteranceID: UtteranceID) {
+        guard turnSpeech?.utteranceID == utteranceID,
+              turnSpeech?.speechStarted == true,
+              turnSpeech?.endedEmitted != true else { return }
+        turnSpeech?.endedEmitted = true
         onEvent(.agentSpeechEnded(utteranceID: utteranceID))
-        return true
+    }
+
+    /// Whether the current turn's speech events were emitted (for the
+    /// `turnFinished(spoke:)` of the error exits).
+    private func turnSpeechDidStart() -> Bool {
+        turnSpeech?.speechStarted == true
+    }
+
+    /// Trims the interrupted turn's assistant history to the heard prefix
+    /// (issue #35 part 2): only whole sentences whose audio FINISHED PLAYING
+    /// stay — sentence 1 once its audio fully played, the remainder once all
+    /// of it played — followed by an "[interrupted]" marker. Milliseconds are
+    /// never mapped to characters: the sentence boundaries are the TTS cut
+    /// boundaries, and the played position only decides whether a whole
+    /// piece's audio made it to the speaker. With no live playback side
+    /// (typed runs), audio whose stream completed counts as heard.
+    private func trimHeardPrefixAndCloseSpeech() {
+        guard let speech = turnSpeech else { return }
+        turnSpeech = nil
+        let played: Double
+        if let playedAudioMilliseconds {
+            played = playedAudioMilliseconds(speech.utteranceID)
+        } else {
+            played = Double(speech.pieces.compactMap(\.audioMilliseconds).reduce(0, +))
+        }
+        var heardText = ""
+        var totalMilliseconds = 0.0
+        var allPiecesComplete = !speech.pieces.isEmpty
+        for piece in speech.pieces {
+            guard let milliseconds = piece.audioMilliseconds else {
+                allPiecesComplete = false
+                break
+            }
+            totalMilliseconds += Double(milliseconds)
+            if played + 0.5 < totalMilliseconds {
+                break
+            }
+            heardText += piece.text
+        }
+        if speech.assistantMessageIndex != nil, allPiecesComplete, played + 0.5 >= totalMilliseconds {
+            // The user heard the whole reply and it is already in the
+            // history: it stays as is.
+            return
+        }
+        let trimmed = heardText.isEmpty
+            ? "[interrupted]"
+            : heardText + " [interrupted]"
+        if let index = speech.assistantMessageIndex,
+           conversation.indices.contains(index),
+           case .object(let pairs) = conversation[index],
+           pairs["role"] == .string("assistant") {
+            var updated = pairs
+            updated["content"] = .string(trimmed)
+            conversation[index] = .object(updated)
+        } else if !heardText.isEmpty {
+            // The chat was still streaming when the turn was cancelled, but
+            // sentence 1 already played: the model keeps exactly what was
+            // heard, never text it did not say aloud.
+            conversation.append(.object([
+                "role": .string("assistant"),
+                "content": .string(trimmed),
+            ]))
+        }
     }
 }

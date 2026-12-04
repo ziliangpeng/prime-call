@@ -16,17 +16,49 @@ import VoiceProviders
 final class EventLog: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [ForegroundEvent] = []
+    private var waiters: [(
+        minimum: Int,
+        predicate: @Sendable (ForegroundEvent) -> Bool,
+        continuation: CheckedContinuation<Int, Never>
+    )] = []
 
     func append(_ event: ForegroundEvent) {
         lock.lock()
-        defer { lock.unlock() }
         items.append(event)
+        let ready = waiters.filter { $0.minimum <= items.filter($0.predicate).count }
+        waiters.removeAll { $0.minimum <= items.filter($0.predicate).count }
+        let count = items.count
+        lock.unlock()
+        for waiter in ready {
+            waiter.continuation.resume(returning: count)
+        }
     }
 
     var all: [ForegroundEvent] {
         lock.lock()
         defer { lock.unlock() }
         return items
+    }
+
+    /// Deterministically waits until at least `minimum` events matching
+    /// `predicate` were appended (no polling, no wall clock); returns the
+    /// total number appended so far.
+    func awaitCount(
+        minimum: Int,
+        where predicate: @escaping @Sendable (ForegroundEvent) -> Bool
+    ) async -> Int {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Int, Never>) in
+            lock.lock()
+            let matching = items.filter(predicate).count
+            if matching >= minimum {
+                let total = items.count
+                lock.unlock()
+                continuation.resume(returning: total)
+            } else {
+                waiters.append((minimum, predicate, continuation))
+                lock.unlock()
+            }
+        }
     }
 }
 

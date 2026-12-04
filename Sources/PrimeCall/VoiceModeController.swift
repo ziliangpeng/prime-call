@@ -323,10 +323,12 @@ public final class VoiceModeController {
     /// terminal events were lost.
     private static let turnLatencyCapacity = 8
 
-    /// The per-stage timestamps of one user turn (issue #35).
+    /// The per-stage timestamps of one user turn (issue #35; part 2 adds the
+    /// real chat-first-token stage).
     private struct TurnLatencyMeasurements {
         var speechEndAt: Timestamp?
         var sttDoneAt: Timestamp?
+        var chatFirstTokenAt: Timestamp?
         var chatDoneAt: Timestamp?
         var ttsFirstByteAt: Timestamp?
         var firstFrameRenderedAt: Timestamp?
@@ -899,6 +901,10 @@ public final class VoiceModeController {
                 pendingSpeechEndAt = nil
             case .agentSpeechDelta(_, let text):
                 lastAgentCaption = text
+            case .chatFirstToken(let utteranceID):
+                // Latency only (issue #35 part 2): the first streamed chunk of
+                // the chat reply.
+                noteTurnStage(utteranceID: utteranceID) { $0.chatFirstTokenAt = timestamped.at }
             case .chatCompleted(let utteranceID):
                 // Latency only (issue #35): the chat reply is complete.
                 noteTurnStage(utteranceID: utteranceID) { $0.chatDoneAt = timestamped.at }
@@ -908,8 +914,9 @@ public final class VoiceModeController {
                 if case .voice = state.session.mode {
                     activeAgentUtteranceID = utteranceID
                 }
-                // Latency only (issue #35): until streaming lands this is the
-                // full TTS body's arrival — the ttsFirstByte placeholder.
+                // Latency only (issue #35 part 2): the provider emits this on
+                // the FIRST streamed TTS chunk, so this is the real
+                // tts-first-byte stamp.
                 noteTurnStage(utteranceID: utteranceID) { $0.ttsFirstByteAt = timestamped.at }
             case .turnFinished(let utteranceID, let spoke):
                 // No transcript or speech will follow for this turn: drop any
@@ -1030,6 +1037,7 @@ public final class VoiceModeController {
             )))
         }
         stage(speechEnd, entry.sttDoneAt, .speechEndToSTTDone)
+        stage(entry.sttDoneAt, entry.chatFirstTokenAt, .sttDoneToChatFirstToken)
         stage(entry.sttDoneAt, entry.chatDoneAt, .sttDoneToChatDone)
         stage(entry.chatDoneAt, entry.ttsFirstByteAt, .chatDoneToTTSFirstByte)
         stage(entry.ttsFirstByteAt, entry.firstFrameRenderedAt, .ttsFirstByteToFirstFrame)
@@ -1042,6 +1050,7 @@ public final class VoiceModeController {
         latencyLog.info("""
         turn \(utteranceID.rawValue, privacy: .public): \
         speechEnd→stt \(milliseconds(speechEnd, entry.sttDoneAt), privacy: .public) · \
+        stt→token \(milliseconds(entry.sttDoneAt, entry.chatFirstTokenAt), privacy: .public) · \
         stt→chat \(milliseconds(entry.sttDoneAt, entry.chatDoneAt), privacy: .public) · \
         chat→tts \(milliseconds(entry.chatDoneAt, entry.ttsFirstByteAt), privacy: .public) · \
         tts→frame \(milliseconds(entry.ttsFirstByteAt, entry.firstFrameRenderedAt), privacy: .public) · \

@@ -89,6 +89,208 @@ final class MockHTTPTransport: HTTPTransport, @unchecked Sendable {
         lock.unlock()
     }
 
+    // MARK: Streaming (issue #35 part 2)
+
+    private enum StreamOutcome {
+        /// Chunks in delivery order; `gated` chunks wait for the gate.
+        case chunks([(data: Data, gated: Bool)])
+        /// Delivers the chunks, then fails the stream with the error (a
+        /// mid-body transport/HTTP failure).
+        case chunksThenFailure([(data: Data, gated: Bool)], error: any Error)
+        /// Suspends until the producing task is cancelled, then ends the
+        /// stream without delivering anything.
+        case hangUntilCancelled
+    }
+
+    /// One parked gate waiter: resumed with `true` on release, `false` when
+    /// the parked producing task was cancelled.
+    private final class GateWaiter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Never>?
+        private var resolved = false
+
+        func park(_ continuation: CheckedContinuation<Bool, Never>) {
+            lock.lock()
+            if resolved {
+                lock.unlock()
+                continuation.resume(returning: true)
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
+
+        func resume(_ released: Bool) {
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            resolved = true
+            lock.unlock()
+            continuation?.resume(returning: released)
+        }
+
+        /// Resolves without a parked continuation yet (the gate was already
+        /// open when the waiter registered).
+        func markResolved() {
+            lock.lock()
+            resolved = true
+            lock.unlock()
+        }
+    }
+
+    private var streamOutcomes: [StreamOutcome] = []
+    private var gateWaiters: [GateWaiter] = []
+    private var gateOpen = false
+    private var deliveredChunkCount = 0
+    private var deliveredWaiters: [(Int, CheckedContinuation<Int, Never>)] = []
+    private var cancelledStreamWaiters: [(Int, CheckedContinuation<Int, Never>)] = []
+    private var cancelledStreams = 0
+
+    public func stream(_ request: HTTPRequest) -> AsyncThrowingStream<Data, Error> {
+        // No scripted stream outcome: materialize through the `send` queue —
+        // the same fallback the protocol's default implementation provides,
+        // so send-scripted tests stream for free.
+        guard let outcome = takeStreamOutcome(request) else {
+            return AsyncThrowingStream { continuation in
+                let sendTask = Task {
+                    do {
+                        let response = try await self.send(request)
+                        guard (200..<300).contains(response.statusCode) else {
+                            throw HTTPStreamFailure(
+                                status: response.statusCode,
+                                detail: String(decoding: response.body.prefix(200), as: UTF8.self)
+                            )
+                        }
+                        if !response.body.isEmpty {
+                            continuation.yield(response.body)
+                        }
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in
+                    sendTask.cancel()
+                }
+            }
+        }
+        return AsyncThrowingStream { continuation in
+            let streamTask = Task {
+                switch outcome {
+                case .chunks(let chunks):
+                    for chunk in chunks {
+                        if chunk.gated {
+                            guard await self.awaitGate(), !Task.isCancelled else {
+                                self.recordCancelledStream()
+                                break
+                            }
+                        } else if Task.isCancelled {
+                            self.recordCancelledStream()
+                            break
+                        }
+                        continuation.yield(chunk.data)
+                        self.signalDeliveredChunk()
+                    }
+                    continuation.finish()
+                case .chunksThenFailure(let chunks, let error):
+                    for chunk in chunks {
+                        if chunk.gated {
+                            guard await self.awaitGate(), !Task.isCancelled else {
+                                self.recordCancelledStream()
+                                break
+                            }
+                        } else if Task.isCancelled {
+                            self.recordCancelledStream()
+                            break
+                        }
+                        continuation.yield(chunk.data)
+                        self.signalDeliveredChunk()
+                    }
+                    continuation.finish(throwing: error)
+                case .hangUntilCancelled:
+                    await self.parkStreamHang()
+                    self.recordCancelledStream()
+                    continuation.finish()
+                }
+            }
+            continuation.onTermination = { _ in
+                streamTask.cancel()
+            }
+        }
+    }
+
+    /// Pops the next scripted stream outcome, recording the request (sync,
+    /// async-context-safe locking).
+    private func takeStreamOutcome(_ request: HTTPRequest) -> StreamOutcome? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !streamOutcomes.isEmpty else { return nil }
+        recorded.append(request)
+        return streamOutcomes.removeFirst()
+    }
+
+    /// Registers a gate waiter (sync, lock-scoped).
+    private func parkGate() -> GateWaiter {
+        let waiter = GateWaiter()
+        lock.lock()
+        if gateOpen {
+            lock.unlock()
+            waiter.markResolved()
+            return waiter
+        }
+        gateWaiters.append(waiter)
+        lock.unlock()
+        return waiter
+    }
+
+    /// Waits for the gate; `false` when the producing task was cancelled.
+    private func awaitGate() async -> Bool {
+        let waiter = parkGate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                waiter.park(continuation)
+            }
+        } onCancel: {
+            waiter.resume(false)
+        }
+    }
+
+    /// Parks one hanging stream (suspends until the producing task is
+    /// cancelled), on the same waiters `isHanging` reports.
+    private func parkStreamHang() async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                parkHang(continuation)
+            }
+        } onCancel: {
+            releaseHangs()
+        }
+    }
+
+    private func recordCancelledStream() {
+        lock.lock()
+        cancelledStreams += 1
+        let ready = cancelledStreamWaiters.filter { $0.0 <= cancelledStreams }
+        cancelledStreamWaiters.removeAll { $0.0 <= cancelledStreams }
+        let count = cancelledStreams
+        lock.unlock()
+        for (_, continuation) in ready {
+            continuation.resume(returning: count)
+        }
+    }
+
+    private func signalDeliveredChunk() {
+        lock.lock()
+        deliveredChunkCount += 1
+        let ready = deliveredWaiters.filter { $0.0 <= deliveredChunkCount }
+        deliveredWaiters.removeAll { $0.0 <= deliveredChunkCount }
+        let count = deliveredChunkCount
+        lock.unlock()
+        for (_, continuation) in ready {
+            continuation.resume(returning: count)
+        }
+    }
+
     // MARK: Test surface
 
     func enqueue(_ response: HTTPResponse, delay: TimeInterval = 0) {
@@ -133,6 +335,95 @@ final class MockHTTPTransport: HTTPTransport, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return activeSends
+    }
+
+    /// The next `stream` exchange delivers these chunks in order. Chunks from
+    /// `gatingFromIndex` on wait for `releaseGatedChunk()` (deterministic
+    /// pacing, no wall-clock sleeps).
+    func enqueueStreamChunks(_ chunks: [Data], gatingFromIndex: Int = Int.max) {
+        lock.lock()
+        streamOutcomes.append(.chunks(chunks.enumerated().map { index, data in
+            (data: data, gated: index >= gatingFromIndex)
+        }))
+        lock.unlock()
+    }
+
+    /// The next `stream` exchange delivers these chunks, then fails with the
+    /// error (a mid-body failure after partial delivery). Chunks from
+    /// `gatingFromIndex` on wait for `releaseGatedChunk()`.
+    func enqueueStreamChunksThenFailure(
+        _ chunks: [Data],
+        error: any Error,
+        gatingFromIndex: Int = Int.max
+    ) {
+        lock.lock()
+        streamOutcomes.append(.chunksThenFailure(
+            chunks.enumerated().map { index, data in
+                (data: data, gated: index >= gatingFromIndex)
+            },
+            error: error
+        ))
+        lock.unlock()
+    }
+
+    /// The next `stream` exchange delivers nothing until its producing task
+    /// is cancelled (a cancelled in-flight request).
+    func enqueueStreamHangUntilCancelled() {
+        lock.lock()
+        streamOutcomes.append(.hangUntilCancelled)
+        lock.unlock()
+    }
+
+    /// Opens the gate: every gated chunk (of this stream and later ones)
+    /// flows. 
+    func releaseGatedChunk() {
+        lock.lock()
+        gateOpen = true
+        let waiters = gateWaiters
+        gateWaiters.removeAll()
+        lock.unlock()
+        for waiter in waiters {
+            waiter.resume(true)
+        }
+    }
+
+    /// Waits until at least `minimum` scripted stream chunks have been
+    /// delivered; returns the delivered count.
+    func awaitDeliveredStreamChunks(_ minimum: Int) async -> Int {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Int, Never>) in
+            lock.lock()
+            if deliveredChunkCount >= minimum {
+                let value = deliveredChunkCount
+                lock.unlock()
+                continuation.resume(returning: value)
+            } else {
+                deliveredWaiters.append((minimum, continuation))
+                lock.unlock()
+            }
+        }
+    }
+
+    /// Streams whose producing task observed cancellation.
+    var cancelledStreamCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelledStreams
+    }
+
+    /// Deterministically waits until at least `minimum` streams were
+    /// cancelled.
+    func awaitCancelledStreams(_ minimum: Int) async -> Int {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Int, Never>) in
+            lock.lock()
+            if cancelledStreams >= minimum {
+                let value = cancelledStreams
+                lock.unlock()
+                continuation.resume(returning: value)
+            } else {
+                cancelledStreamWaiters.append((minimum, continuation))
+                lock.unlock()
+            }
+        }
     }
 }
 

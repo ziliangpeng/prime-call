@@ -383,9 +383,15 @@ struct M6PillAndHotkeysTests {
         // Default mock style: started → delta → ended → (simulated) drained, all in
         // order. The utterance must arm on start and disarm on the drained audio
         // event — not on `agentSpeechEnded`, whose tail is still playing (I4).
+        // The wait needs a condition that is FALSE before the turn's speech
+        // events and STABLE after the drain: "not speaking" alone is also the
+        // pre-turn state, and sampling it there races the started event (the
+        // pump may arm the utterance right after the poll). The agent caption
+        // arrives with the delta — after the start, before the drain.
         await voice.submitSimulatedSpeech("say something")
-        _ = await waitUntil { voice.lastUserCaption == "say something" }
-        let settled = await waitUntil { voice.floorBadge != .speaking }
+        let settled = await waitUntil {
+            voice.lastAgentCaption == "On it." && voice.floorBadge != .speaking
+        }
         #expect(settled)
         #expect(voice.activeAgentUtteranceID == nil)
 

@@ -224,12 +224,19 @@ public enum VoiceRuntime {
 
         case .f2HTTP:
             var onAudioDelta: (@Sendable (F2AudioDelta) -> Void)?
+            var playedAudioMilliseconds: (@Sendable (UtteranceID) -> Double)?
             if let audio {
                 onAudioDelta = { delta in
                     audio.enqueue(
                         utteranceID: delta.utteranceID,
                         pcm: Self.pcm16Samples(delta.pcm16)
                     )
+                }
+                // The heard-prefix trim (issue #35 part 2) asks for the exact
+                // played position at truncate/cancel time; the wiring keeps
+                // the last position of a flushed utterance.
+                playedAudioMilliseconds = { utteranceID in
+                    audio.playedMilliseconds(utteranceID: utteranceID)
                 }
             }
             return F2HTTPVoiceProvider(
@@ -254,7 +261,8 @@ public enum VoiceRuntime {
                     instructions: instructions
                 ),
                 onEvent: { channel.send($0) },
-                onAudioDelta: onAudioDelta
+                onAudioDelta: onAudioDelta,
+                playedAudioMilliseconds: playedAudioMilliseconds
             )
         }
     }
@@ -457,6 +465,13 @@ open class VoiceAudioWiring: @unchecked Sendable {
     /// the coordinator consumes the mark and reports the playback as
     /// truncated instead of delivered (I4).
     private let overflowedIDs = Mutex<[UtteranceID]>([])
+    /// Last played position of flushed/dropped utterances, snapshotted before
+    /// the flush clears the epoch (issue #35 part 2: the heard-prefix trim
+    /// asks for the played position AT truncate time, after the barge-in
+    /// flush already ran). Evicted in insertion order (PR #41 review nit 6:
+    /// the oldest snapshot goes, not the lexicographically smallest id).
+    private let lastPlayed = Mutex<(positions: [UtteranceID: Double], order: [UtteranceID])>(([:], []))
+    private static let lastPlayedLimit = 64
     private static let droppedLimit = 64
 
     /// Serializes feeder passes so exactly one pusher moves FIFO samples into
@@ -629,6 +644,7 @@ open class VoiceAudioWiring: @unchecked Sendable {
 
     /// Drops buffered frames for `utteranceID` and flushes the player (I3).
     public func flushPlayback(utteranceID: UtteranceID) async {
+        rememberLastPlayed(utteranceID: utteranceID)
         clearFIFO(utteranceID: utteranceID)
         await pipeline.flushPlayback(utteranceID: utteranceID)
     }
@@ -637,6 +653,7 @@ open class VoiceAudioWiring: @unchecked Sendable {
     /// and remembers the id as truncated/rejected so late provider frames for
     /// it are ignored until a fresh `setPlaybackEpoch` (issue #34).
     public func dropPlayback(utteranceID: UtteranceID) async {
+        rememberLastPlayed(utteranceID: utteranceID)
         dropped.withLock { ids in
             if !ids.contains(utteranceID) {
                 ids.append(utteranceID)
@@ -808,7 +825,27 @@ open class VoiceAudioWiring: @unchecked Sendable {
         await pipeline.duckPlayback(decibels: decibels)
     }
 
+    /// Exact played time of `utteranceID` in milliseconds: the live epoch's
+    /// position, or the position snapshotted when a flush/drop ended it
+    /// (issue #35 part 2) — 0 when neither exists.
     public func playedMilliseconds(utteranceID: UtteranceID) -> Double {
-        pipeline.playedMilliseconds(utteranceID: utteranceID)
+        let live = pipeline.playedMilliseconds(utteranceID: utteranceID)
+        if live > 0 { return live }
+        return lastPlayed.withLock { $0.positions[utteranceID] ?? 0 }
+    }
+
+    /// Snapshots the played position before the epoch is flushed away.
+    private func rememberLastPlayed(utteranceID: UtteranceID) {
+        let played = pipeline.playedMilliseconds(utteranceID: utteranceID)
+        guard played > 0 else { return }
+        lastPlayed.withLock { state in
+            if state.positions[utteranceID] == nil {
+                state.order.append(utteranceID)
+            }
+            state.positions[utteranceID] = played
+            while state.order.count > Self.lastPlayedLimit {
+                state.positions.removeValue(forKey: state.order.removeFirst())
+            }
+        }
     }
 }

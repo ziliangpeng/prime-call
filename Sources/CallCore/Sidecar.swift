@@ -150,11 +150,14 @@ public enum VoiceSidecarRecord: Equatable, Sendable, Codable {
             /// Per-stage turn latency (issue #35): speech end (push-to-talk
             /// release / VAD end) to the finalized STT transcript.
             case speechEndToSTTDone
-            /// STT transcript to the completed chat reply (the chat first-token
-            /// placeholder until streaming lands).
+            /// STT transcript to the first streamed chat chunk (issue #35
+            /// part 2: the real chat-first-token stamp).
+            case sttDoneToChatFirstToken
+            /// STT transcript to the completed chat reply.
             case sttDoneToChatDone
-            /// Completed chat reply to the first TTS audio (the full synthesis
-            /// body until streaming lands).
+            /// Completed chat reply to the first TTS audio. With the
+            /// sentence-1 cut (issue #35 part 2) TTS can start before the chat
+            /// completes — the stamp is negative then and measures the overlap.
             case chatDoneToTTSFirstByte
             /// First TTS audio to the first sample actually rendered.
             case ttsFirstByteToFirstFrame
