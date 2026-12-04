@@ -399,6 +399,9 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// part 2: the heard-prefix trim). `nil` when there is no live playback
     /// side — then audio whose stream completed counts as heard.
     private let playedAudioMilliseconds: (@Sendable (UtteranceID) -> Double)?
+    /// Flight recorder (A7): STT / chat / TTS request lines into the
+    /// session's `debug.jsonl`. `nil` in tests that do not inject one.
+    private let debugLog: DebugLog?
 
     /// Conversation history for the live segment: `[0]` is the system message
     /// (PR1 instructions + catch-up board); user/assistant/tool messages follow.
@@ -493,13 +496,15 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         transport: HTTPTransport = URLSessionHTTPTransport(),
         onEvent: @escaping @Sendable (ForegroundEvent) -> Void = { _ in },
         onAudioDelta: (@Sendable (F2AudioDelta) -> Void)? = nil,
-        playedAudioMilliseconds: (@Sendable (UtteranceID) -> Double)? = nil
+        playedAudioMilliseconds: (@Sendable (UtteranceID) -> Double)? = nil,
+        debugLog: DebugLog? = nil
     ) {
         self.configuration = configuration
         self.transport = transport
         self.onEvent = onEvent
         self.onAudioDelta = onAudioDelta
         self.playedAudioMilliseconds = playedAudioMilliseconds
+        self.debugLog = debugLog
     }
 
     public nonisolated var providerID: String { Self.providerIdentifier }
@@ -749,8 +754,11 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         let transcript: String
         switch input {
         case .spokenAudio(let pcm24k):
+            // Optional utterance capture (Settings toggle): the exact PCM
+            // this turn sends to STT, as a WAV next to the logs.
+            debugLog?.saveUtteranceAudio(utteranceID: utteranceID, pcm16: pcm24k)
             do {
-                transcript = try await transcribe(pcm24k: pcm24k)
+                transcript = try await transcribe(pcm24k: pcm24k, utteranceID: utteranceID)
             } catch {
                 // STT failure (or empty transcript — every noise-triggered
                 // utterance on some models) ends the turn without speech at
@@ -789,24 +797,50 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     }
 
     /// One STT exchange through the transport seam. Failures emit an `error`
-    /// event (so the normalized event stream stays complete) and throw.
-    private func transcribe(pcm24k: Data) async throws -> String {
+    /// event (so the normalized event stream stays complete) and throw. The
+    /// request, its result, and its duration land in the debug log (host as
+    /// configured; never the key or the headers).
+    private func transcribe(pcm24k: Data, utteranceID: UtteranceID) async throws -> String {
         let request = F2SpeechToText.request(
             endpoint: configuration.stt,
             apiKey: configuration.apiKey,
             pcm24k: pcm24k
         )
+        debugLog?.log("stt.request", [
+            "utteranceID": utteranceID.rawValue,
+            "host": request.url.host ?? "",
+            "path": request.url.path,
+            "model": configuration.stt.model,
+            "bytes": "\(pcm24k.count)",
+        ])
+        let started = Date()
         let response: HTTPResponse
         do {
             response = try await transport.send(request)
         } catch {
             let error = F2HTTPVoiceError.transportFailed(stage: "stt", why: "\(error)")
+            debugLog?.log("stt.error", [
+                "utteranceID": utteranceID.rawValue,
+                "error": "\(error)",
+                "durationMs": "\(Int(Date().timeIntervalSince(started) * 1000))",
+            ])
             onEvent(.error(message: "\(error)"))
             throw error
         }
         do {
-            return try F2SpeechToText.parse(response)
+            let text = try F2SpeechToText.parse(response)
+            debugLog?.log("stt.result", [
+                "utteranceID": utteranceID.rawValue,
+                "text": text,
+                "durationMs": "\(Int(Date().timeIntervalSince(started) * 1000))",
+            ])
+            return text
         } catch {
+            debugLog?.log("stt.error", [
+                "utteranceID": utteranceID.rawValue,
+                "error": "\(error)",
+                "durationMs": "\(Int(Date().timeIntervalSince(started) * 1000))",
+            ])
             onEvent(.error(message: "\(error)"))
             throw error
         }
@@ -861,6 +895,16 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                 toolChoiceNone: false,
                 stream: true
             )
+            debugLog?.log("chat.request", [
+                "utteranceID": utteranceID.rawValue,
+                "host": request.url.host ?? "",
+                "path": request.url.path,
+                "model": configuration.chat.model,
+                "messages": "\(conversation.count)",
+                "promptVersion": "\(CallPrompts.foregroundVoicePromptVersion)",
+                "userText": transcript,
+                "stream": "true",
+            ])
             let body = transport.stream(request)
             var parser = ChatCompletionsStream.SSEParser()
             var accumulator = ChatCompletions.Reply.StreamAccumulator()
@@ -921,6 +965,12 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                 throw emitChatError(error)
             }
             onEvent(.chatCompleted(utteranceID: utteranceID))
+            debugLog?.log("chat.completed", [
+                "utteranceID": utteranceID.rawValue,
+                "finish": reply.toolCalls.isEmpty ? "stop" : "tool_calls",
+                "content": reply.content ?? "",
+                "toolCallCount": "\(reply.toolCalls.count)",
+            ])
             conversation.append(reply.assistantMessage)
             turnSpeech?.assistantMessageIndex = conversation.count - 1
             unansweredToolCalls = reply.toolCalls
@@ -930,6 +980,11 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             // (issue #34) — and the worker receives its task while the
             // acknowledgement still streams.
             for call in reply.toolCalls {
+                debugLog?.log("chat.toolCall", [
+                    "utteranceID": utteranceID.rawValue,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                ])
                 onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
                 onEvent(.toolResult(name: call.name, status: "dispatched"))
                 conversation.append(.object([
@@ -949,6 +1004,10 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                 spokenText = content
             } else if !reply.toolCalls.isEmpty {
                 spokenText = LocalSpokenText.acknowledgement(forTranscript: transcript)
+                debugLog?.log("chat.cannedAck", [
+                    "utteranceID": utteranceID.rawValue,
+                    "text": spokenText ?? "",
+                ])
             } else {
                 spokenText = nil
             }
@@ -1080,6 +1139,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         default:
             mapped = .transportFailed(stage: "chat", why: "\(error)")
         }
+        debugLog?.log("chat.error", ["error": "\(mapped)"])
         onEvent(.error(message: "\(mapped)"))
         return mapped
     }
@@ -1098,6 +1158,10 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
               let cut = F2SentenceCut.firstCut(of: content) else { return }
         turnSpeech?.cutFired = true
         turnSpeech?.pieces.append(TurnSpeechPiece(text: cut.sentence))
+        debugLog?.log("tts.sentenceCut", [
+            "utteranceID": utteranceID.rawValue,
+            "sentence": cut.sentence,
+        ])
         let pieceIndex = (turnSpeech?.pieces.count ?? 1) - 1
         let request = F2TextToSpeech.request(
             endpoint: configuration.tts,
@@ -1151,6 +1215,15 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             truncatedUtterances.remove(at: index)
             return .suppressed
         }
+        debugLog?.log("tts.request", [
+            "utteranceID": utteranceID.rawValue,
+            "text": cumulativeText,
+            "voice": configuration.ttsVoice,
+            "host": configuration.tts.baseURL.host ?? "",
+            "model": configuration.tts.model,
+            "piece": pieceIndex.map(String.init) ?? "announcement",
+        ])
+        let requestStarted = Date()
         var started = false
         var frameBuffer = Data()
         var receivedBytes = 0
@@ -1205,6 +1278,11 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                 onEvent(.agentSpeechEnded(utteranceID: utteranceID))
             }
             let error = Self.ttsStreamError(error)
+            debugLog?.log("tts.error", [
+                "utteranceID": utteranceID.rawValue,
+                "error": "\(error)",
+                "durationMs": "\(Int(Date().timeIntervalSince(requestStarted) * 1000))",
+            ])
             onEvent(.error(message: "\(error)"))
             throw error
         }
@@ -1238,6 +1316,12 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             turnSpeech?.pieces[pieceIndex].audioMilliseconds =
                 receivedBytes * 1_000 / F2SpeechToText.bytesPerSecond
         }
+        debugLog?.log("tts.done", [
+            "utteranceID": utteranceID.rawValue,
+            "bytes": "\(receivedBytes)",
+            "durationMs": "\(receivedBytes * 1_000 / F2SpeechToText.bytesPerSecond)",
+            "requestMs": "\(Int(Date().timeIntervalSince(requestStarted) * 1000))",
+        ])
         return .delivered(completed: true)
     }
 

@@ -7,6 +7,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Keep the on-disk flight recorder out of the developer's real Application
+# Support during tests: point the log root at a throwaway directory unless a
+# test already exported one.
+if [[ -z "${PRIME_CALL_LOG_DIR:-}" ]]; then
+    export PRIME_CALL_LOG_DIR="$(mktemp -d)"
+fi
+
 normalize_filter() {
     local value="$1"
     if [[ "$value" == */* ]]; then

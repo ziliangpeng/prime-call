@@ -478,6 +478,9 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
     private let configuration: Configuration
     private let transport: HTTPTransport
     private let onEvent: @Sendable (ForegroundEvent) -> Void
+    /// Flight recorder (A7): chat request/reply lines into the session's
+    /// `debug.jsonl`. `nil` in tests that do not inject one.
+    private let debugLog: DebugLog?
 
     /// Conversation history for the live segment: `[0]` is the system message
     /// (PR1 instructions + catch-up board); user/assistant/tool messages follow.
@@ -517,11 +520,13 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
     public init(
         configuration: Configuration,
         transport: HTTPTransport = URLSessionHTTPTransport(),
-        onEvent: @escaping @Sendable (ForegroundEvent) -> Void = { _ in }
+        onEvent: @escaping @Sendable (ForegroundEvent) -> Void = { _ in },
+        debugLog: DebugLog? = nil
     ) {
         self.configuration = configuration
         self.transport = transport
         self.onEvent = onEvent
+        self.debugLog = debugLog
     }
 
     public nonisolated var providerID: String { Self.providerIdentifier }
@@ -616,7 +621,8 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
                 ]),
             ],
             tools: nil,
-            toolChoiceNone: true
+            toolChoiceNone: true,
+            purpose: "announcement"
         )
         guard let content = reply.content, !content.isEmpty else {
             let error = TextForegroundError.malformedResponse("announcement reply without content")
@@ -780,10 +786,21 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
             let reply = try await exchange(
                 messages: conversation,
                 tools: ChatIntentTools.schemas(),
-                toolChoiceNone: false
+                toolChoiceNone: false,
+                extraLogFields: [
+                    "utteranceID": utteranceID.rawValue,
+                    "promptVersion": "\(CallPrompts.foregroundVoicePromptVersion)",
+                    "userText": transcript,
+                ]
             )
             guard turnGeneration == generation else { return }
             onEvent(.chatCompleted(utteranceID: utteranceID))
+            debugLog?.log("chat.completed", [
+                "utteranceID": utteranceID.rawValue,
+                "finish": reply.toolCalls.isEmpty ? "stop" : "tool_calls",
+                "content": reply.content ?? "",
+                "toolCallCount": "\(reply.toolCalls.count)",
+            ])
             conversation.append(reply.assistantMessage)
             // T1 emits speech synchronously, so the results append in
             // the same actor turn as the assistant message today; the
@@ -797,6 +814,10 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
                 spokenText = content
             } else if !reply.toolCalls.isEmpty {
                 spokenText = LocalSpokenText.acknowledgement(forTranscript: transcript)
+                debugLog?.log("chat.cannedAck", [
+                    "utteranceID": utteranceID.rawValue,
+                    "text": spokenText ?? "",
+                ])
             } else {
                 spokenText = nil
             }
@@ -806,6 +827,11 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
             }
             guard turnGeneration == generation else { return }
             for call in reply.toolCalls {
+                debugLog?.log("chat.toolCall", [
+                    "utteranceID": utteranceID.rawValue,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                ])
                 onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
                 onEvent(.toolResult(name: call.name, status: "dispatched"))
                 conversation.append(.object([
@@ -838,7 +864,9 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
     private func exchange(
         messages: [RealtimeJSON],
         tools: [RealtimeJSON]?,
-        toolChoiceNone: Bool
+        toolChoiceNone: Bool,
+        purpose: String = "turn",
+        extraLogFields: [String: String] = [:]
     ) async throws -> ChatCompletions.Reply {
         let request = ChatCompletions.request(
             endpoint: configuration.endpoint,
@@ -846,17 +874,30 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
             tools: tools,
             toolChoiceNone: toolChoiceNone
         )
+        var requestFields: [String: String] = [
+            "host": request.url.host ?? "",
+            "path": request.url.path,
+            "model": configuration.endpoint.model,
+            "messages": "\(messages.count)",
+            "purpose": purpose,
+        ]
+        for (key, value) in extraLogFields {
+            requestFields[key] = value
+        }
+        debugLog?.log("chat.request", requestFields)
         let response: HTTPResponse
         do {
             response = try await transport.send(request)
         } catch {
             let error = TextForegroundError.transportFailed("\(error)")
+            debugLog?.log("chat.error", ["purpose": purpose, "error": "\(error)"])
             onEvent(.error(message: "\(error)"))
             throw error
         }
         do {
             return try ChatCompletions.parse(response)
         } catch {
+            debugLog?.log("chat.error", ["purpose": purpose, "error": "\(error)"])
             onEvent(.error(message: "\(error)"))
             throw error
         }

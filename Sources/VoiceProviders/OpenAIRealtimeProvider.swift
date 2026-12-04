@@ -250,6 +250,9 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
     private let transportFactory: @Sendable () -> RealtimeTransport
     private let onEvent: @Sendable (ForegroundEvent) -> Void
     private let onAudioFrame: (@Sendable (RealtimeAudioFrame) -> Void)?
+    /// Flight recorder (A7): connection / audio-in lines into the session's
+    /// `debug.jsonl`. `nil` in tests that do not inject one.
+    private let debugLog: DebugLog?
 
     // MARK: Connection state
 
@@ -342,13 +345,15 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         configuration: OpenAIRealtimeConfiguration,
         transportFactory: (@Sendable () -> RealtimeTransport)? = nil,
         onEvent: @escaping @Sendable (ForegroundEvent) -> Void = { _ in },
-        onAudioFrame: (@Sendable (RealtimeAudioFrame) -> Void)? = nil
+        onAudioFrame: (@Sendable (RealtimeAudioFrame) -> Void)? = nil,
+        debugLog: DebugLog? = nil
     ) {
         self.configuration = configuration
         self.transportFactory = transportFactory
             ?? { URLSessionRealtimeTransport(endpoint: configuration.resolvedEndpoint, bearerToken: configuration.apiKey) }
         self.onEvent = onEvent
         self.onAudioFrame = onAudioFrame
+        self.debugLog = debugLog
     }
 
     // MARK: ForegroundVoiceProtocol
@@ -456,6 +461,12 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         }
 
         sessionReady = true
+        debugLog?.log("f1.connect", [
+            "host": configuration.resolvedEndpoint.host ?? "",
+            "model": configuration.model ?? "",
+            "voice": configuration.voice,
+            "promptVersion": "\(CallPrompts.foregroundVoicePromptVersion)",
+        ])
         onEvent(.connected(providerID: Self.providerIdentifier))
     }
 
@@ -464,6 +475,7 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         localCloseExpected = true
         await tearDownTransport(emitEvents: false)
         sessionReady = false
+        debugLog?.log("f1.disconnect", ["reason": "stop"])
     }
 
     /// The live TaskBoard changed (issue #36): the board context item is
@@ -619,6 +631,13 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         guard !pcm24k.isEmpty else { throw OpenAIRealtimeProviderError.emptyAudioInput }
         spokenUtteranceCount += 1
         let utteranceID = UtteranceID("spoken_\(spokenUtteranceCount)")
+        debugLog?.log("f1.audioIn", [
+            "utteranceID": utteranceID.rawValue,
+            "bytes": "\(pcm24k.count)",
+        ])
+        // Optional utterance capture (Settings toggle): the exact PCM this
+        // turn uploads to the realtime endpoint, as a WAV next to the logs.
+        debugLog?.saveUtteranceAudio(utteranceID: utteranceID, pcm16: pcm24k)
         onEvent(.userSpeechFinal(utteranceID: utteranceID, transcript: ""))
         try await runAsCurrentTurn(utteranceID: utteranceID, input: .spokenAudio(pcm24k))
         return utteranceID
@@ -1010,6 +1029,7 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         else if case RealtimeTransportError.failed(let why) = error { reason = why }
         else if case RealtimeTransportError.invalidState(let why) = error { reason = why }
         else { reason = "\(error)" }
+        debugLog?.log("f1.error", ["reason": reason ?? ""])
         await tearDownTransport(emitEvents: !localCloseExpected, reason: reason)
     }
 

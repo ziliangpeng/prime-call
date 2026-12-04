@@ -1,4 +1,7 @@
+import AppKit
 import SwiftUI
+
+import CallCore
 
 /// Settings sheet (issue #17 Part 1): provider picker, generic base URL, model,
 /// and TTS voice, API key, soft-gate mode, and the Audio Check status button.
@@ -30,6 +33,7 @@ public struct SettingsView: View {
             apiKeySection
             voiceInputSection
             softGateSection
+            debugSection
             audioCheckSection
         }
         .formStyle(.grouped)
@@ -131,6 +135,20 @@ public struct SettingsView: View {
                     Text(mode.displayName).tag(mode)
                 }
             }
+        }
+    }
+
+    private var debugSection: some View {
+        Section {
+            Toggle("Debug log", isOn: $store.debugLogEnabled)
+            Toggle("Save utterance audio", isOn: $store.saveUtteranceAudio)
+            Button("Reveal Logs in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([DebugLog.resolvedRoot()])
+            }
+        } header: {
+            Text("Debug")
+        } footer: {
+            Text("Voice sessions write a voice.jsonl sidecar and a debug.jsonl event log under ~/Library/Application Support/PrimeCall/sessions (set PRIME_CALL_LOG_DIR to move the log root; folders older than 14 days are deleted at launch). No API keys, auth headers, or audio bytes are ever logged. Save utterance audio keeps each spoken utterance as a WAV next to the logs. Both toggles apply from the next Voice segment.")
         }
     }
 

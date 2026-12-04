@@ -19,6 +19,9 @@ struct PrimeCallApp: App {
         // One settings store shared by the window, the Settings sheet, and the
         // Voice Mode coordinator (config file → legacy defaults → environment).
         let settings = SettingsStore()
+        // Flight-recorder retention (A7): session log folders older than the
+        // retention window are deleted at app start.
+        DebugLog.pruneSessions(root: DebugLog.resolvedRoot())
         _model = State(initialValue: TextModeViewModel(service: service))
         _settings = State(initialValue: settings)
         // Rebound to the real session id as soon as the model attaches.

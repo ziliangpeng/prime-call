@@ -256,6 +256,10 @@ public final class VoiceModeController {
     /// The live audio loop (mic capture + playback); nil in typed-only setups.
     private let audio: VoiceAudioWiring?
     private let makeForeground: @MainActor (_ instructions: String, _ channel: ForegroundEventChannel) throws -> any TypedSpeechForegroundVoice
+    /// Flight recorder (A7): appends the voice sidecar and the debug event
+    /// log to the session's folder under the log root. `nil` in tests that
+    /// inject their own foreground factory without one.
+    private let debugLog: DebugLog?
 
     private var state = CallState()
     private var reducer: CallReducer
@@ -367,6 +371,7 @@ public final class VoiceModeController {
         audio: VoiceAudioWiring? = nil,
         ackTick: (() -> Void)? = nil,
         connectionWarmer: (@Sendable (URL) async -> Void)? = nil,
+        debugLog: DebugLog? = nil,
         makeForeground: @escaping @MainActor (_ instructions: String, _ channel: ForegroundEventChannel) throws -> any TypedSpeechForegroundVoice
     ) {
         self.sessionID = sessionID
@@ -377,6 +382,7 @@ public final class VoiceModeController {
         self.audio = audio
         self.ackTick = ackTick
         self.connectionWarmer = connectionWarmer
+        self.debugLog = debugLog
         self.makeForeground = makeForeground
         self.reducer = CallReducer(sessionID: sessionID)
         // The soft gate follows the settings on startup (P5): "Full" disables
@@ -390,6 +396,7 @@ public final class VoiceModeController {
         // Property observers do not fire during init (issue #35): sync the
         // settle window to the input mode explicitly.
         syncSettleWindowToInputMode()
+        debugLog?.bind(sessionID: sessionID)
     }
 
     deinit {
@@ -454,6 +461,7 @@ public final class VoiceModeController {
                     // marking it delivered.
                     if case .playbackDrained(let utteranceID) = event,
                        audio.consumeOverflow(utteranceID: utteranceID) {
+                        self.debugLog?.log("playback.overflow", ["utteranceID": utteranceID.rawValue])
                         await self.process(.audio(.playbackOverflowed(utteranceID: utteranceID)))
                         continue
                     }
@@ -510,6 +518,7 @@ public final class VoiceModeController {
         guard case .text = state.session.mode else { return }
         guard newSessionID != sessionID.rawValue else { return }
         sessionID = SessionID(newSessionID)
+        debugLog?.bind(sessionID: sessionID)
         state = CallState()
         reducer = CallReducer(sessionID: sessionID)
         syncSettleWindowToInputMode()
@@ -617,6 +626,7 @@ public final class VoiceModeController {
         do {
             try await foreground.submitTypedUtterance(text)
         } catch {
+            debugLog?.log("error", ["stage": "submitTypedUtterance", "error": Self.describe(error)])
             pendingSpeechEndAt = nil
             lastError = Self.describe(error)
         }
@@ -640,12 +650,14 @@ public final class VoiceModeController {
         // Speech ended and will reach the provider: immediate tick and
         // "Thinking" (issue #35) — the badge override holds until the
         // transcript lands.
+        debugLog?.log("ackTick", ["bytes": "\(pcm.count)"])
         ackTick?()
         isAwaitingTranscription = true
         await syncBoardToForeground()
         do {
             try await provider.sendUserAudio(pcm)
         } catch {
+            debugLog?.log("error", ["stage": "sendUserAudio", "error": Self.describe(error)])
             pendingSpeechEndAt = nil
             isAwaitingTranscription = false
             lastError = Self.describe(error)
@@ -749,6 +761,7 @@ public final class VoiceModeController {
               !heldSources.contains(source) else {
             return
         }
+        debugLog?.log("ptt.press", ["source": source.rawValue])
         if heldSources.isEmpty {
             holdToken &+= 1
             holdStartedAt = clock.now()
@@ -776,6 +789,7 @@ public final class VoiceModeController {
     /// release closes its own press.
     public func endPushToTalk(source: PushToTalkSource) async {
         guard heldSources.contains(source) else { return }
+        debugLog?.log("ptt.release", ["source": source.rawValue])
         heldSources.remove(source)
         guard heldSources.isEmpty else { return }
         await finishHold(token: holdToken, tail: true)
@@ -801,6 +815,7 @@ public final class VoiceModeController {
             clock.now().millisecondsSinceEpoch - $0.millisecondsSinceEpoch
         } ?? 0
         if tail, heldMs < Self.pushToTalkMinimumHoldMilliseconds {
+            debugLog?.log("ptt.tapDiscarded", ["heldMs": "\(heldMs)"])
             audio?.micBuffer.setCaptureGate(false)
             // Discard the tap's audio but keep the pre-roll rolling for the
             // next press.
@@ -832,6 +847,7 @@ public final class VoiceModeController {
     /// releases find an empty hold and are no-ops.
     private func handleHoldCapReached() async {
         guard isVoiceActive, isPushToTalkActive else { return }
+        debugLog?.log("ptt.cap", [:])
         await finishHold(token: holdToken, tail: false)
     }
 
@@ -852,6 +868,10 @@ public final class VoiceModeController {
             return
         }
         guard pcm.count >= Self.pushToTalkMinimumPCMBytes, Self.hasSpeechEnergy(pcm) else {
+            debugLog?.log("ptt.discarded", [
+                "bytes": "\(pcm.count)",
+                "reason": pcm.count < Self.pushToTalkMinimumPCMBytes ? "too-short" : "no-speech-energy",
+            ])
             pendingSpeechEndAt = nil
             return
         }
@@ -865,6 +885,7 @@ public final class VoiceModeController {
         }
         // The hold will reach the provider: the local "got it" tick and the
         // "Thinking" badge land NOW, not after the STT round trip (issue #35).
+        debugLog?.log("ackTick", ["bytes": "\(pcm.count)"])
         ackTick?()
         isAwaitingTranscription = true
         floorBadge = .thinking
@@ -872,6 +893,7 @@ public final class VoiceModeController {
         do {
             try await provider.sendUserAudio(pcm)
         } catch {
+            debugLog?.log("error", ["stage": "sendUserAudio", "error": Self.describe(error)])
             pendingSpeechEndAt = nil
             isAwaitingTranscription = false
             lastError = Self.describe(error)
@@ -924,6 +946,16 @@ public final class VoiceModeController {
         reducer = nextReducer
         deferredEvents.removeAll()
 
+        // Flight recorder (A7): every reducer step — the event and the
+        // effects it produced — plus the Floor transition when one happened.
+        debugLog?.logReducerStep(event: timestamped.event, effects: effects)
+        if previous.voice?.floor != nextState.voice?.floor {
+            debugLog?.log("floor", [
+                "from": Self.describeFloor(previous.voice?.floor),
+                "to": Self.describeFloor(nextState.voice?.floor),
+            ])
+        }
+
         // Runtime contract (A4): the coordinator arms the FIRST liveness beat when a
         // worker turn starts inside Voice Mode; the reducer re-arms the ramp itself.
         if case .worker(.turnStarted) = timestamped.event,
@@ -966,6 +998,7 @@ public final class VoiceModeController {
                 // Latency only (issue #35): the chat reply is complete.
                 noteTurnStage(utteranceID: utteranceID) { $0.chatDoneAt = timestamped.at }
             case .agentSpeechStarted(let utteranceID, _):
+                debugLog?.log("playback.start", ["utteranceID": utteranceID.rawValue])
                 // A late-arriving start (for example racing the exit transition)
                 // must not re-arm an utterance in Text Mode.
                 if case .voice = state.session.mode {
@@ -1001,6 +1034,7 @@ public final class VoiceModeController {
         // The utterance stays armed (interrupt-able) while it streams or drains;
         // only the drained audio event (I4) disarms it here.
         if case .audio(.playbackDrained(let utteranceID)) = timestamped.event {
+            debugLog?.log("playback.end", ["utteranceID": utteranceID.rawValue])
             if activeAgentUtteranceID == utteranceID {
                 activeAgentUtteranceID = nil
             }
@@ -1100,11 +1134,25 @@ public final class VoiceModeController {
         stage(entry.ttsFirstByteAt, entry.firstFrameRenderedAt, .ttsFirstByteToFirstFrame)
         stage(speechEnd, entry.firstFrameRenderedAt, .speechEndToFirstFrame)
 
+        func millisecondsText(_ from: Timestamp?, _ to: Timestamp?) -> String {
+            guard let from, let to else { return "-" }
+            return "\(from.milliseconds(until: to))"
+        }
+        debugLog?.log("latency", [
+            "utteranceID": utteranceID.rawValue,
+            "speechEndToSTTDone": millisecondsText(speechEnd, entry.sttDoneAt),
+            "sttDoneToChatFirstToken": millisecondsText(entry.sttDoneAt, entry.chatFirstTokenAt),
+            "sttDoneToChatDone": millisecondsText(entry.sttDoneAt, entry.chatDoneAt),
+            "chatDoneToTTSFirstByte": millisecondsText(entry.chatDoneAt, entry.ttsFirstByteAt),
+            "ttsFirstByteToFirstFrame": millisecondsText(entry.ttsFirstByteAt, entry.firstFrameRenderedAt),
+            "speechEndToFirstFrame": millisecondsText(speechEnd, entry.firstFrameRenderedAt),
+        ])
+
         func milliseconds(_ from: Timestamp?, _ to: Timestamp?) -> String {
             guard let from, let to else { return "-" }
             return "\(from.milliseconds(until: to))ms"
         }
-        latencyLog.info("""
+        latencyLog.notice("""
         turn \(utteranceID.rawValue, privacy: .public): \
         speechEnd→stt \(milliseconds(speechEnd, entry.sttDoneAt), privacy: .public) · \
         stt→token \(milliseconds(entry.sttDoneAt, entry.chatFirstTokenAt), privacy: .public) · \
@@ -1124,6 +1172,11 @@ public final class VoiceModeController {
                 await sendDaemonCommand(command)
 
             case .foregroundStart(_, let segmentID, let board):
+                // The debug toggles apply per segment (Settings footer says so).
+                if let settings {
+                    debugLog?.isEnabled = settings.debugLogEnabled
+                    debugLog?.savesUtteranceAudio = settings.saveUtteranceAudio
+                }
                 do {
                     let provider = try makeForeground(foregroundInstructions(), channel)
                     foreground = provider
@@ -1135,6 +1188,7 @@ public final class VoiceModeController {
                     warmConnection()
                 } catch {
                     let description = Self.describe(error)
+                    debugLog?.log("error", ["stage": "foregroundStart", "error": description])
                     lastError = description
                     foreground = nil
                     providerID = nil
@@ -1177,10 +1231,15 @@ public final class VoiceModeController {
 
             case .truncate(let utteranceID):
                 // Exact played position for F1's audio-item truncation (I3).
+                let playedMilliseconds = audio.map { Int($0.playedMilliseconds(utteranceID: utteranceID)) }
+                debugLog?.log("playback.interrupted", [
+                    "utteranceID": utteranceID.rawValue,
+                    "playedMs": playedMilliseconds.map(String.init) ?? "-",
+                ])
                 if let audio, let realtime = foreground as? OpenAIRealtimeProvider {
                     await realtime.updatePlayedMilliseconds(
                         utteranceID: utteranceID,
-                        playedMilliseconds: Int(audio.playedMilliseconds(utteranceID: utteranceID))
+                        playedMilliseconds: playedMilliseconds ?? 0
                     )
                 }
                 try? await foreground?.truncate(utteranceID: utteranceID)
@@ -1206,6 +1265,10 @@ public final class VoiceModeController {
                         // A dead microphone (denied permission, busy device)
                         // exits to Text Mode with a visible error instead of
                         // leaving a silent, stuck Voice segment (issue #34).
+                        debugLog?.log("error", [
+                            "stage": "startCapture",
+                            "error": Self.describe(error),
+                        ])
                         lastError = "Microphone unavailable: \(Self.describe(error))"
                         deferredEvents.append(.foreground(.error(
                             message: "Microphone unavailable: \(Self.describe(error))"
@@ -1307,6 +1370,47 @@ public final class VoiceModeController {
         sidecarRecordCount += 1
         sidecarRecords.append(record)
         speechMarks = SpeechMarkProjection.project(sidecarRecords)
+        debugLog?.appendSidecar(record)
+        logSidecarDebugLine(record)
+    }
+
+    /// One compact debug line per sidecar record (A7): segment boundaries
+    /// with their reason, deliveries, announcements, and utterance
+    /// dispositions — the scannable index of the sidecar file.
+    private func logSidecarDebugLine(_ record: VoiceSidecarRecord) {
+        guard let debugLog else { return }
+        switch record {
+        case .segmentStart(let start):
+            debugLog.log("segment.start", [
+                "segmentID": start.segmentID.rawValue,
+                "reason": start.reason.rawValue,
+            ])
+        case .segmentEnd(let end):
+            debugLog.log("segment.end", [
+                "segmentID": end.segmentID.rawValue,
+                "reason": end.reason.rawValue,
+            ])
+        case .messageDelivery(let delivery):
+            debugLog.log("delivery", [
+                "messageID": delivery.messageID.rawValue,
+                "utteranceID": delivery.utteranceID?.rawValue ?? "-",
+                "delivery": String(describing: delivery.delivery),
+            ])
+        case .voiceOnlyMessage(let message):
+            debugLog.log("announcement", [
+                "utteranceID": message.utteranceID.rawValue,
+                "kind": String(describing: message.kind),
+                "text": message.text,
+            ])
+        case .userUtterance(let utterance):
+            debugLog.log("userUtterance", [
+                "utteranceID": utterance.utteranceID.rawValue,
+                "disposition": String(describing: utterance.disposition),
+                "transcript": utterance.transcript,
+            ])
+        case .latencyStamp:
+            break  // the per-turn latency summary line covers the stages
+        }
     }
 
     /// Maps a reducer daemon command onto the typed daemon surface (A3: the
@@ -1314,6 +1418,7 @@ public final class VoiceModeController {
     /// `abort_and_clear_queue` plus `resume_queue` — which is exactly
     /// `TextDaemonService.stop()`.
     private func sendDaemonCommand(_ command: DaemonCommand) async {
+        debugLog?.log("worker.command", Self.daemonCommandLogFields(command))
         do {
             switch command {
             case .prompt(let text, let envelope):
@@ -1346,7 +1451,27 @@ public final class VoiceModeController {
             }
             lastError = nil
         } catch {
-            lastError = Self.describe(error)
+            let description = Self.describe(error)
+            debugLog?.log("error", [
+                "stage": "daemonCommand",
+                "error": description,
+            ])
+            lastError = description
+        }
+    }
+
+    /// The dispatch line's fields (A7): the command, its Heard text, and the
+    /// full hidden-context envelope the worker receives (issue #36).
+    private static func daemonCommandLogFields(_ command: DaemonCommand) -> [String: String] {
+        switch command {
+        case .prompt(let text, let envelope):
+            return ["command": "prompt", "text": text, "envelope": envelope ?? "none"]
+        case .followUp(let text, let envelope):
+            return ["command": "followUp", "text": text, "envelope": envelope ?? "none"]
+        case .steer(let text, let envelope):
+            return ["command": "steer", "text": text, "envelope": envelope ?? "none"]
+        case .abort:
+            return ["command": "abort"]
         }
     }
 
@@ -1385,10 +1510,30 @@ public final class VoiceModeController {
                 at: announcement.createdAt
             )
             spokenText = await activeDigester.speechText(for: message, board: voice.taskBoard)
+            debugLog?.log("digest", [
+                "utteranceID": utteranceID.rawValue,
+                "input": text,
+                "output": spokenText,
+            ])
+        } else {
+            let mode = needsDigest
+                ? "no-digester"
+                : (announcement?.isCannedText == true ? "canned" : "short-plain-prose")
+            debugLog?.log("digest", [
+                "utteranceID": utteranceID.rawValue,
+                "input": text,
+                "output": text,
+                "mode": mode,
+            ])
         }
         do {
             try await foreground.speak(utteranceID: utteranceID, text: spokenText, kind: kind)
         } catch {
+            debugLog?.log("error", [
+                "stage": "speak",
+                "utteranceID": utteranceID.rawValue,
+                "error": Self.describe(error),
+            ])
             // A failed announcement speak must not strand the grant or mute
             // every later announcement (issue #34): the reducer clears
             // `inFlight`, re-queues the durable item (bounded retries), and
@@ -1446,6 +1591,18 @@ public final class VoiceModeController {
         }
     }
 
+    /// Compact Floor description for the debug log's transition lines.
+    private static func describeFloor(_ floor: Floor?) -> String {
+        switch floor {
+        case nil: "none"
+        case .open: "open"
+        case .user: "user"
+        case .thinking: "thinking"
+        case .agent(let utteranceID, let kind): "agent(\(utteranceID.rawValue), \(kind))"
+        case .draining: "draining"
+        }
+    }
+
     private static func describe(_ error: Error) -> String {
         if let localized = error as? LocalizedError, let text = localized.errorDescription {
             return text
@@ -1470,6 +1627,12 @@ extension VoiceModeController {
         settings: SettingsStore = SettingsStore()
     ) -> VoiceModeController {
         let audio = VoiceAudioWiring.makeLive()
+        // Flight recorder (A7): one DebugLog per coordinator, rooted at
+        // `~/Library/Application Support/PrimeCall` (or `PRIME_CALL_LOG_DIR`),
+        // rebound whenever the user switches sessions.
+        let debugLog = DebugLog(root: DebugLog.resolvedRoot(), sessionID: sessionID)
+        debugLog.isEnabled = settings.debugLogEnabled
+        debugLog.savesUtteranceAudio = settings.saveUtteranceAudio
         return VoiceModeController(
             sessionID: sessionID,
             service: service,
@@ -1485,6 +1648,7 @@ extension VoiceModeController {
                 request.timeoutInterval = 5
                 _ = try? await URLSession.shared.data(for: request)
             },
+            debugLog: debugLog,
             makeForeground: { instructions, channel in
                 guard let configuration = VoiceRuntime.resolve(settings: settings) else {
                     throw VoiceModeError.missingConfiguration
@@ -1493,7 +1657,8 @@ extension VoiceModeController {
                     configuration: configuration,
                     instructions: instructions,
                     channel: channel,
-                    audio: audio
+                    audio: audio,
+                    debugLog: debugLog
                 )
             }
         )
