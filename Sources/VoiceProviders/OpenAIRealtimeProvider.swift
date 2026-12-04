@@ -1023,6 +1023,11 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
             let responseID = event.responseID ?? ""
             if let pending = pendingUtterance {
                 utteranceByResponseID[responseID] = (pending.utteranceID, pending.kind)
+                // Record the reverse mapping in the same synchronous block as
+                // the attribution (issue #34): `agentSpeechStarted` observers
+                // (a truncate or turn cancel from the coordinator) can act
+                // before `sendCreate`'s caller resumes to record it itself.
+                responseIDByUtterance[pending.utteranceID] = responseID
                 pendingUtterance = nil
                 if !spokenUtteranceIDs.contains(pending.utteranceID) {
                     spokenUtteranceIDs.append(pending.utteranceID)
