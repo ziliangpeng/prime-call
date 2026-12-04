@@ -53,15 +53,16 @@ between them with zero `CallCore` changes:
 - **T1 `t1-text-foreground`** (`TextForegroundProvider`) — Voice Mode without audio hardware:
   typed-as-speech over an OpenAI-compatible Chat Completions endpoint.
 - **F2 `f2-http`** (`F2HTTPVoiceProvider`) — pure HTTP for endpoints without a Realtime
-  dialect: WAV-wrapped multipart STT (`/audio/transcriptions`) → Chat Completions with the five
+  dialect: WAV-wrapped multipart STT (`/audio/transcriptions`) → Chat Completions with the three
   user-intent tools → `/audio/speech` (`response_format: "pcm"`, 24 kHz) streamed as PCM frames.
   `speak` announcements post TTS directly with zero LLM calls (I7).
 
 All endpoint, model, and voice values are user-supplied configuration; API keys live in the
 macOS Keychain in the app. Nothing is hardcoded in the package, and every provider is tested
-offline against a scripted mock transport. The five intent tools (`start_task`, `update_task`,
-`cancel_task`, `get_status`, `ask_about_result`) map onto daemon commands inside `CallCore` and
-always answer immediately with `{"status": "dispatched"}` (I9).
+offline against a scripted mock transport. The three intent tools (`start_task`, `update_task`,
+`cancel_task`) map onto daemon commands inside `CallCore` and always answer immediately with
+`{"status": "dispatched"}` (I9); status questions are answered from the live TaskBoard carried in the
+system message (issue #36).
 
 ## Invariants I1–I15
 

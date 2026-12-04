@@ -483,7 +483,7 @@ private func runScripted() -> Int32 {
     let dispatchCommands = run.daemonCommands
     let dispatchedAfterSettle = dispatchCommands.count == 1
     let dispatchedAsFollowUp: Bool
-    if case .followUp(let text)? = dispatchCommands.first?.command, text == speechText {
+    if case .followUp(let text, _)? = dispatchCommands.first?.command, text == speechText {
         dispatchedAsFollowUp = true
     } else {
         dispatchedAsFollowUp = false
@@ -521,7 +521,7 @@ private func runScripted() -> Int32 {
     let exitedCleanly: Bool
     if case .text = run.state.session.mode { exitedCleanly = true } else { exitedCleanly = false }
     let steerCommands = run.daemonCommands.filter { entry in
-        if case .steer(let text) = entry.command, text == updateText { return true }
+        if case .steer(let text, _) = entry.command, text == updateText { return true }
         return false
     }
     let foregroundStopsAfterExit = run.foreground.stops
@@ -545,7 +545,7 @@ private func runScripted() -> Int32 {
     let speaksBeforeTyped = run.foreground.speaks.count
     run.step(8_200, .ui(.composerSubmitted(text: typedText)))
     let typedCommands = run.daemonCommands.filter { entry in
-        if case .prompt(let text) = entry.command, text == typedText { return true }
+        if case .prompt(let text, _) = entry.command, text == typedText { return true }
         return false
     }
     let typedBypassedForeground =
@@ -795,11 +795,22 @@ private final class LiveVoiceSim: @unchecked Sendable {
             log("daemon  | -> \(describe(command))")
             do {
                 switch command {
-                case .prompt(let text):
-                    _ = try await client.prompt(text, asFollowUp: false, hiddenContext: nil)
-                case .followUp(let text):
-                    _ = try await client.prompt(text, asFollowUp: true, hiddenContext: nil)
-                case .steer(let text):
+                case .prompt(let text, let envelope):
+                    _ = try await client.prompt(
+                        text,
+                        asFollowUp: false,
+                        hiddenContext: envelope.map(DaemonClient.envelopeMessage)
+                    )
+                case .followUp(let text, let envelope):
+                    _ = try await client.prompt(
+                        text,
+                        asFollowUp: true,
+                        hiddenContext: envelope.map(DaemonClient.envelopeMessage)
+                    )
+                case .steer(let text, let envelope):
+                    if let envelope {
+                        try await client.appendCustomMessage(DaemonClient.envelopeMessage(envelope))
+                    }
                     _ = try await client.steer(text)
                 case .abort:
                     try await client.stop()
@@ -944,9 +955,12 @@ private final class LiveVoiceSim: @unchecked Sendable {
 
     private func describe(_ command: DaemonCommand) -> String {
         switch command {
-        case .prompt(let text): return "prompt \"\(String(text.prefix(120)))\""
-        case .followUp(let text): return "followUp \"\(String(text.prefix(120)))\""
-        case .steer(let text): return "steer \"\(String(text.prefix(120)))\""
+        case .prompt(let text, let envelope):
+            return "prompt \(envelope == nil ? "" : "(voice) ")\(String(text.prefix(120)))"
+        case .followUp(let text, let envelope):
+            return "followUp \(envelope == nil ? "" : "(voice) ")\(String(text.prefix(120)))"
+        case .steer(let text, let envelope):
+            return "steer \(envelope == nil ? "" : "(voice) ")\(String(text.prefix(120)))"
         case .abort: return "abort"
         }
     }

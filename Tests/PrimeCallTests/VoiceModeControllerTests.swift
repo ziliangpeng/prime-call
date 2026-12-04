@@ -47,11 +47,21 @@ final class MockTypedForeground: TypedSpeechForegroundVoice, @unchecked Sendable
         return body()
     }
 
+    struct SpokenAnnouncementRecord: Equatable {
+        let utteranceID: UtteranceID
+        let text: String
+        let kind: UtteranceKind
+    }
+
     private(set) var starts: [StartRecord] = []
     private(set) var stops = 0
     private(set) var submissions: [String] = []
     private(set) var speaks: [SpeakRecord] = []
     private(set) var truncates: [UtteranceID] = []
+    /// Live-context calls (issue #36): board pushes and delivered
+    /// announcements appended to the conversation.
+    private(set) var boardUpdates: [TaskBoard] = []
+    private(set) var spokenAnnouncements: [SpokenAnnouncementRecord] = []
 
     init(channel: ForegroundEventChannel, style: Style = .toolAndAck(tool: "start_task")) {
         self.channel = channel
@@ -92,6 +102,16 @@ final class MockTypedForeground: TypedSpeechForegroundVoice, @unchecked Sendable
 
     func truncate(utteranceID: UtteranceID) async throws {
         withLock { truncates.append(utteranceID) }
+    }
+
+    func boardUpdated(board: TaskBoard) async {
+        withLock { boardUpdates.append(board) }
+    }
+
+    func announcementSpoken(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async {
+        withLock {
+            spokenAnnouncements.append(SpokenAnnouncementRecord(utteranceID: utteranceID, text: text, kind: kind))
+        }
     }
 
     @discardableResult
@@ -152,6 +172,18 @@ final class MockTypedForeground: TypedSpeechForegroundVoice, @unchecked Sendable
         return speaks
     }
 
+    var boardUpdateBoards: [TaskBoard] {
+        lock.lock()
+        defer { lock.unlock() }
+        return boardUpdates
+    }
+
+    var spokenAnnouncementRecords: [SpokenAnnouncementRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return spokenAnnouncements
+    }
+
     var submissionTexts: [String] {
         lock.lock()
         defer { lock.unlock() }
@@ -168,6 +200,8 @@ final class MockTypedForeground: TypedSpeechForegroundVoice, @unchecked Sendable
         return json
     }
 }
+
+extension MockTypedForeground: LiveContextForegroundVoice {}
 
 /// Records every foreground provider the controller's factory built.
 final class MockForegroundFactory: @unchecked Sendable {
@@ -452,32 +486,63 @@ struct VoiceModeControllerTests {
 
     // MARK: Soft autonomy gate (P5)
 
-    @Test func softGateDefaultsOnAndReachesForegroundInstructions() async {
+    @Test func softGateRidesTheVoiceEnvelopeNotTheForegroundPrompt() async {
         let daemon = FakeTextDaemon()
         let factory = MockForegroundFactory()
         let voice = makeController(daemon: daemon, factory: factory)
+        voice.inputMode = .handsFree
         await voice.start()
         await daemon.emit(.connected)
 
         #expect(voice.askBeforeWrite)
 
+        // The gate hint no longer reaches the foreground instructions (issue
+        // #36): the prompt is the pinned PR1 system prompt, nothing appended.
         await enterVoice(voice)
         #expect(factory.instructions.count == 1)
-        #expect(factory.instructions[0].contains("Autonomy soft gate"))
-        #expect(factory.instructions[0].contains(CallPrompts.foregroundVoiceSystemPrompt))
+        #expect(factory.instructions[0] == CallPrompts.foregroundVoiceSystemPrompt)
 
+        // A voice-origin dispatch carries the envelope with the soft-gate
+        // hint and the verbatim Heard marker.
+        await voice.submitSimulatedSpeech("Refactor the login module")
+        let dispatched = await waitUntilAsync(timeout: 5) { await daemon.promptCalls.count == 1 }
+        #expect(dispatched)
+        let hidden = await daemon.promptHiddenContexts
+        #expect(hidden.count == 1)
+        #expect(hidden[0]?.customType == "prime_call_voice_envelope")
+        #expect(hidden[0]?.content.contains("ask before writing files") == true)
+        #expect(hidden[0]?.content.contains(#"Heard: "Refactor the login module""#) == true)
+
+        // Turning the gate off applies to the very next voice dispatch — no
+        // segment restart needed (the envelope is per-message).
         voice.setAskBeforeWrite(false)
         #expect(!voice.askBeforeWrite)
-        await voice.endVoiceMode()
-        await waitUntil {
-            if case .text = voice.mode { return true }
-            return false
-        }
+        await voice.submitSimulatedSpeech("Also lint everything")
+        let second = await waitUntilAsync(timeout: 5) { await daemon.promptCalls.count == 2 }
+        #expect(second)
+        let hiddenAfter = await daemon.promptHiddenContexts
+        #expect(hiddenAfter.count == 2)
+        #expect(hiddenAfter[1]?.content.contains("ask before") == false)
+        #expect(hiddenAfter[1]?.content.contains(#"Heard: "Also lint everything""#) == true)
+    }
 
-        // The changed gate applies from the next segment start.
+    @Test func typedComposerMessagesCarryNoEnvelope() async {
+        let daemon = FakeTextDaemon()
+        let factory = MockForegroundFactory()
+        let voice = makeController(daemon: daemon, factory: factory)
+        await voice.start()
+        await daemon.emit(.connected)
         await enterVoice(voice)
-        #expect(factory.instructions.count == 2)
-        #expect(factory.instructions[1].contains("no extra confirmation"))
+
+        // I12: a typed composer message inside Voice Mode is byte-identical
+        // to Text Mode — no voice envelope on its daemon command.
+        await voice.submitTypedComposer("Fix the login bug")
+        let dispatched = await waitUntilAsync(timeout: 5) { await daemon.promptCalls.count == 1 }
+        #expect(dispatched)
+        let calls = await daemon.promptCalls
+        let hidden = await daemon.promptHiddenContexts
+        #expect(calls.map(\.text) == ["Fix the login bug"])
+        #expect(hidden == [nil])
     }
 
     // MARK: Announcement loop through the digester (A3, I4, I5)
@@ -517,6 +582,78 @@ struct VoiceModeControllerTests {
         #expect(reopened)
         let aborts = await daemon.stopCount
         #expect(aborts == 0)
+        #expect(voice.invariantViolations.isEmpty)
+    }
+
+    @Test func deliveredAnnouncementEntersContextAndSidecarWithTheSpokenText() async {
+        // Issue #36: the assistant message appended to the conversation and
+        // the sidecar voice-only record carry the text that was ACTUALLY
+        // spoken — the digest, not the raw worker text.
+        let daemon = FakeTextDaemon()
+        let factory = MockForegroundFactory()
+        let voice = makeController(daemon: daemon, factory: factory, digester: MockDigester())
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+
+        await voice.submitSimulatedSpeech("Summarize the deploy notes")
+        await waitUntilAsync { await daemon.promptCalls.count == 1 }
+        await daemon.emit(.turnStarted(turnID: TurnID("wturn-9"), wokenBy: .userTurn(turnID: TurnID("turn-9"))))
+        await daemon.emit(.turnEnded(turnID: TurnID("wturn-9"), finalText: "Summary: two fixes shipped today.\n```\nlet fixed = try parse(input)\n```"))
+
+        let spoken = await waitUntilAsync(timeout: 8) { factory.lastMock?.speakCount == 1 }
+        #expect(spoken)
+        let spokenRecords = factory.lastMock?.speakRecords ?? []
+        let announcementID = try! #require(spokenRecords.first?.utteranceID)
+        let drained = await waitUntil(timeout: 8) { voice.floorBadge == .open }
+        #expect(drained)
+
+        // The provider conversation gained exactly one assistant message with
+        // the digested text — and so did the sidecar's voice-only record: the
+        // actually-spoken text, not the raw distilled worker text.
+        let rawText = "Summary: two fixes shipped today.\n```\nlet fixed = try parse(input)\n```"
+        let spokenText = "Digested: \(rawText)"
+        let appended = factory.lastMock?.spokenAnnouncementRecords ?? []
+        #expect(appended == [
+            MockTypedForeground.SpokenAnnouncementRecord(
+                utteranceID: announcementID,
+                text: spokenText,
+                kind: .final
+            ),
+        ])
+        let voiceOnly = voice.recordedSidecarRecords.compactMap { record -> String? in
+            if case .voiceOnlyMessage(let message) = record { return message.text }
+            return nil
+        }
+        #expect(voiceOnly == [spokenText])
+        #expect(voice.invariantViolations.isEmpty)
+    }
+
+    @Test func boardIsPushedToTheForegroundBeforeEveryChatRequest() async {
+        // Issue #36: every chat request's system message is rebuilt from the
+        // live TaskBoard — the coordinator pushes the board right before each
+        // speech submission.
+        let daemon = FakeTextDaemon()
+        let factory = MockForegroundFactory()
+        let voice = makeController(daemon: daemon, factory: factory)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+
+        // First turn: the board is still empty (no tasks yet).
+        await voice.submitSimulatedSpeech("Run the test suite")
+        let boards = factory.lastMock?.boardUpdateBoards ?? []
+        #expect(boards.count == 1)
+        #expect(boards[0].entries.isEmpty)
+
+        // The start_task dispatch creates task-1; the second turn's board
+        // push must carry it.
+        await waitUntilAsync { await daemon.promptCalls.count == 1 }
+        await voice.submitSimulatedSpeech("What is running")
+        let boardsAfter = factory.lastMock?.boardUpdateBoards ?? []
+        #expect(boardsAfter.count == 2)
+        #expect(boardsAfter[1].entries.contains { $0.taskID == TaskID("task-1") })
+        #expect(boardsAfter[1].entries.first?.phase == .created)
         #expect(voice.invariantViolations.isEmpty)
     }
 

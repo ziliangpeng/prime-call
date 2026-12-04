@@ -47,6 +47,12 @@ public struct CallReducer: Equatable, Sendable, Codable {
     /// `userSpeechFinal` arms it, `turnFinished` for the same id clears it.
     /// A late `turnFinished` from an older turn must never act.
     public var activeTurnUtteranceID: UtteranceID?
+    /// The verbatim transcript of the in-flight user turn (issue #36): the
+    /// `Heard:` line of the voice envelope. It survives the I15 disposition
+    /// link — the foreground's spoken acknowledgement often starts before its
+    /// tool call arrives, which consumes `unprocessedUserUtterance` — and is
+    /// cleared wherever the turn id is.
+    public var activeTurnTranscript: String?
     /// The utterance whose agent audio has actually started (issue #34):
     /// set only by an ACCEPTED `agentSpeechStarted`, cleared on drain or
     /// interrupt. Distinguishes a silent `.agent` (watchdog-armed) from a
@@ -58,6 +64,20 @@ public struct CallReducer: Equatable, Sendable, Codable {
     /// moment it is freshly granted again (a reminder re-offer or a
     /// re-queued announcement is a new, intentional attempt).
     public var truncatedUtteranceIDs: [UtteranceID]
+    /// The autonomy soft gate (issue #36): the level the voice envelope carries
+    /// for voice-origin worker commands. Set by the runtime from settings; the
+    /// foreground prompt itself carries no write gate.
+    public var autonomyLevel: CallPrompts.AutonomyLevel = .askBeforeWrite
+    /// Dispatched daemon turns awaiting their `turnStarted` (issue #36), in
+    /// dispatch order: a FIFO of provenance turnID -> taskID. Popped by
+    /// `turnStarted(wokenBy: .userTurn)` to attribute the daemon's turn to its
+    /// task; unsolicited and child-wake turns never pop it, so a heartbeat can
+    /// never steal a queued task's slot.
+    public var dispatchedTurnTasks: [DispatchedTurnTask] = []
+
+    /// Bound on the dispatched-turn FIFO (issue #36): a backstop for replayed
+    /// or lost `turnStarted` events, so the queue never grows without limit.
+    private static let dispatchedTurnLimit = 32
 
     public init(sessionID: SessionID) {
         self.sessionID = sessionID
@@ -77,8 +97,11 @@ public struct CallReducer: Equatable, Sendable, Codable {
         self.seenTranscriptSeqs = []
         self.pendingAbortFromVoice = false
         self.activeTurnUtteranceID = nil
+        self.activeTurnTranscript = nil
         self.audioStartedUtteranceID = nil
         self.truncatedUtteranceIDs = []
+        self.autonomyLevel = .askBeforeWrite
+        self.dispatchedTurnTasks = []
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -88,7 +111,9 @@ public struct CallReducer: Equatable, Sendable, Codable {
         case hasHadVoiceSegment, activePlaybackUtteranceID, lastPlayedUtteranceID
         case seenTranscriptSeqs, pendingAbortFromVoice
         case activeTurnUtteranceID, audioStartedUtteranceID, truncatedUtteranceIDs
+        case activeTurnTranscript
         case unprocessedUtteranceID, unprocessedTranscript
+        case autonomyLevel, dispatchedTurnTasks
     }
 
     public init(from decoder: Decoder) throws {
@@ -109,8 +134,11 @@ public struct CallReducer: Equatable, Sendable, Codable {
         seenTranscriptSeqs = try c.decode(Set<Int64>.self, forKey: .seenTranscriptSeqs)
         pendingAbortFromVoice = try c.decode(Bool.self, forKey: .pendingAbortFromVoice)
         activeTurnUtteranceID = try c.decodeIfPresent(UtteranceID.self, forKey: .activeTurnUtteranceID)
+        activeTurnTranscript = try c.decodeIfPresent(String.self, forKey: .activeTurnTranscript)
         audioStartedUtteranceID = try c.decodeIfPresent(UtteranceID.self, forKey: .audioStartedUtteranceID)
         truncatedUtteranceIDs = try c.decodeIfPresent([UtteranceID].self, forKey: .truncatedUtteranceIDs) ?? []
+        autonomyLevel = try c.decodeIfPresent(CallPrompts.AutonomyLevel.self, forKey: .autonomyLevel) ?? .askBeforeWrite
+        dispatchedTurnTasks = try c.decodeIfPresent([DispatchedTurnTask].self, forKey: .dispatchedTurnTasks) ?? []
         if let uid = try c.decodeIfPresent(UtteranceID.self, forKey: .unprocessedUtteranceID),
            let txt = try c.decodeIfPresent(String.self, forKey: .unprocessedTranscript) {
             unprocessedUserUtterance = (uid, txt)
@@ -137,8 +165,11 @@ public struct CallReducer: Equatable, Sendable, Codable {
         try c.encode(seenTranscriptSeqs, forKey: .seenTranscriptSeqs)
         try c.encode(pendingAbortFromVoice, forKey: .pendingAbortFromVoice)
         try c.encodeIfPresent(activeTurnUtteranceID, forKey: .activeTurnUtteranceID)
+        try c.encodeIfPresent(activeTurnTranscript, forKey: .activeTurnTranscript)
         try c.encodeIfPresent(audioStartedUtteranceID, forKey: .audioStartedUtteranceID)
         try c.encode(truncatedUtteranceIDs, forKey: .truncatedUtteranceIDs)
+        try c.encode(autonomyLevel, forKey: .autonomyLevel)
+        try c.encode(dispatchedTurnTasks, forKey: .dispatchedTurnTasks)
         try c.encodeIfPresent(unprocessedUserUtterance?.utteranceID, forKey: .unprocessedUtteranceID)
         try c.encodeIfPresent(unprocessedUserUtterance?.transcript, forKey: .unprocessedTranscript)
     }
@@ -162,8 +193,11 @@ public struct CallReducer: Equatable, Sendable, Codable {
         lhs.seenTranscriptSeqs == rhs.seenTranscriptSeqs &&
         lhs.pendingAbortFromVoice == rhs.pendingAbortFromVoice &&
         lhs.activeTurnUtteranceID == rhs.activeTurnUtteranceID &&
+        lhs.activeTurnTranscript == rhs.activeTurnTranscript &&
         lhs.audioStartedUtteranceID == rhs.audioStartedUtteranceID &&
-        lhs.truncatedUtteranceIDs == rhs.truncatedUtteranceIDs
+        lhs.truncatedUtteranceIDs == rhs.truncatedUtteranceIDs &&
+        lhs.autonomyLevel == rhs.autonomyLevel &&
+        lhs.dispatchedTurnTasks == rhs.dispatchedTurnTasks
     }
 
     /// Pure functional wrapper over `reduce(state:event:)`.
@@ -287,12 +321,16 @@ public struct CallReducer: Equatable, Sendable, Codable {
             )
             state.session.tasks.append(task)
             state.session.needsUser = false
+            // I12: typed messages never carry the voice envelope, in either
+            // mode. The dispatch still enters the turn FIFO so its daemon
+            // turn attributes to this task (issue #36).
+            pushDispatchedTurn(turnID, taskID: taskID)
             if state.session.worker == .running || state.session.worker == .steerPending {
                 state.session.queueSteer.queuedFollowUps.append(trimmed)
-                effects.append(.daemonCommand(turnID: turnID, command: .followUp(text: trimmed)))
+                effects.append(.daemonCommand(turnID: turnID, command: .followUp(text: trimmed, envelope: nil)))
             } else {
                 state.session.worker = .running
-                effects.append(.daemonCommand(turnID: turnID, command: .prompt(text: trimmed)))
+                effects.append(.daemonCommand(turnID: turnID, command: .prompt(text: trimmed, envelope: nil)))
             }
 
         case .stopPressed:
@@ -308,7 +346,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
         case .pillTapped:
             break
 
-        case .pushToTalkPressed:
+        case .pushToTalkPressed(let interruptPlayedMilliseconds):
             // A push-to-talk press is first-class user input (issue #34): the
             // user takes the Floor, and everything the agent had in flight is
             // cancelled — decided from the Floor, so the silent digest/TTS
@@ -341,7 +379,14 @@ public struct CallReducer: Equatable, Sendable, Codable {
                 effects.append(.flushPlayback(utteranceID: uttID))
                 effects.append(.truncate(utteranceID: uttID))
                 if var q = state.voice?.speechQueue {
-                    _ = scheduler.interrupt(utteranceID: uttID, queue: &q)
+                    // An explicit press after >1 s of a durable announcement
+                    // played means the user heard enough: it is never
+                    // re-offered (issue #36).
+                    _ = scheduler.interrupt(
+                        utteranceID: uttID,
+                        queue: &q,
+                        playedMilliseconds: interruptPlayedMilliseconds
+                    )
                     state.voice?.speechQueue = q
                 }
                 activePlaybackUtteranceID = nil
@@ -359,6 +404,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
                     effects.append(.truncate(utteranceID: uttID))
                     rememberTruncated(uttID)
                     activeTurnUtteranceID = nil
+                    activeTurnTranscript = nil
                 }
             }
             // `.open` / `.user`: nothing of the agent's in flight from the
@@ -449,6 +495,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
         pendingSegmentID = nil
         pendingStartReason = nil
         activeTurnUtteranceID = nil
+        activeTurnTranscript = nil
         audioStartedUtteranceID = nil
         truncatedUtteranceIDs.removeAll()
     }
@@ -475,6 +522,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
         }
         activePlaybackUtteranceID = nil
         activeTurnUtteranceID = nil
+        activeTurnTranscript = nil
         audioStartedUtteranceID = nil
         truncatedUtteranceIDs.removeAll()
         effects.append(.cancelTimer(.openFloor))
@@ -517,6 +565,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
             pendingStartReason = nil
             // Per-segment utterance tracking starts clean (issue #34).
             activeTurnUtteranceID = nil
+            activeTurnTranscript = nil
             audioStartedUtteranceID = nil
             truncatedUtteranceIDs.removeAll()
 
@@ -563,6 +612,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
             guard case .voice = state.session.mode else { return }
             unprocessedUserUtterance = (uttID, transcript)
             activeTurnUtteranceID = uttID
+            activeTurnTranscript = transcript
             setFloor(.thinking, state: &state, now: now)
             armFloorStuck(utteranceID: uttID, now: now, effects: &effects)
 
@@ -601,6 +651,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
             // an older turn must not reopen the Floor for a newer one.
             guard activeTurnUtteranceID == uttID else { return }
             activeTurnUtteranceID = nil
+            activeTurnTranscript = nil
             effects.append(.cancelTimer(.floorStuck))
             // A turn that ended without any agent speech leaves `.thinking`
             // at once (STT error, empty STT, chat error, tool-loop error, a
@@ -667,14 +718,20 @@ public struct CallReducer: Equatable, Sendable, Codable {
         effects: inout [CallEffect]
     ) {
         let args = parseJSONObject(argumentsJSON)
+        // The verbatim transcript of the turn this tool call belongs to
+        // (issue #36): the in-flight turn's transcript outlives the I15
+        // disposition link, so the envelope's `Heard:` line survives a spoken
+        // acknowledgement that lands before the tool call.
+        let turnTranscript = activeTurnTranscript ?? unprocessedUserUtterance?.transcript ?? ""
         switch name {
         case "start_task":
-            let instruction = (args["instruction"] as? String) ?? unprocessedUserUtterance?.transcript ?? ""
+            let instruction = (args["instruction"] as? String) ?? turnTranscript
             let title = args["title"] as? String
             let turnID = allocTurnID()
             let held = HeldDispatch(
                 request: .startTask(instruction: instruction, title: title),
                 turnID: turnID,
+                transcript: turnTranscript,
                 heldAt: now,
                 settleWindowMilliseconds: settleWindowMilliseconds
             )
@@ -687,15 +744,19 @@ public struct CallReducer: Equatable, Sendable, Codable {
             )))
 
         case "update_task":
-            let instruction = (args["instruction"] as? String) ?? unprocessedUserUtterance?.transcript ?? ""
+            let instruction = (args["instruction"] as? String) ?? turnTranscript
             let explicitTaskID = (args["task_id"] as? String).map { TaskID($0) }
+            // No task id is allocated here (issue #36): a target exists only
+            // when the model named one or a running/created task does. The
+            // idle path creates its task at dispatch time, so a hold that is
+            // voided inside the settle window burns nothing.
             let targetTaskID = explicitTaskID
                 ?? state.session.tasks.last(where: { $0.phase == .running || $0.phase == .created })?.id
-                ?? allocTaskID()
             let turnID = allocTurnID()
             let held = HeldDispatch(
                 request: .updateTask(taskID: targetTaskID, instruction: instruction),
                 turnID: turnID,
+                transcript: turnTranscript,
                 heldAt: now,
                 settleWindowMilliseconds: settleWindowMilliseconds
             )
@@ -725,11 +786,11 @@ public struct CallReducer: Equatable, Sendable, Codable {
                 linkUnprocessed(disposition: .foregroundAnswered, segmentID: segmentID, state: &state, now: now, effects: &effects)
             }
 
-        case "get_status", "ask_about_result":
-            // Read-only from foreground; does not command worker.
-            linkUnprocessed(disposition: .foregroundAnswered, segmentID: segmentID, state: &state, now: now, effects: &effects)
-
         default:
+            // `get_status` and `ask_about_result` are gone (issue #36): status
+            // is answered from the live board in the system message, and the
+            // side-question tool returns when it is actually wired. A call to
+            // a removed tool changes nothing here.
             break
         }
     }
@@ -780,28 +841,85 @@ public struct CallReducer: Equatable, Sendable, Codable {
             )
             state.session.tasks.append(task)
             state.session.needsUser = false
+            let envelope = voiceEnvelope(for: held, instruction: instruction)
+            pushDispatchedTurn(held.turnID, taskID: taskID)
             if state.session.worker == .running || state.session.worker == .steerPending {
                 state.session.queueSteer.queuedFollowUps.append(instruction)
-                effects.append(.daemonCommand(turnID: held.turnID, command: .followUp(text: instruction)))
+                effects.append(.daemonCommand(turnID: held.turnID, command: .followUp(text: instruction, envelope: envelope)))
             } else {
                 state.session.worker = .running
-                effects.append(.daemonCommand(turnID: held.turnID, command: .prompt(text: instruction)))
+                effects.append(.daemonCommand(turnID: held.turnID, command: .prompt(text: instruction, envelope: envelope)))
             }
 
-        case .updateTask(_, let instruction):
+        case .updateTask(let explicitTaskID, let instruction):
             // A3: update_task -> steer (Running), follow_up (SteerPending), prompt (Idle).
             switch state.session.worker {
             case .running:
                 state.session.queueSteer.pendingSteer = instruction
                 state.session.worker = .steerPending
-                effects.append(.daemonCommand(turnID: held.turnID, command: .steer(text: instruction)))
+                effects.append(.daemonCommand(turnID: held.turnID, command: .steer(
+                    text: instruction,
+                    envelope: voiceEnvelope(for: held, instruction: instruction)
+                )))
             case .steerPending:
                 state.session.queueSteer.queuedFollowUps.append(instruction)
-                effects.append(.daemonCommand(turnID: held.turnID, command: .followUp(text: instruction)))
+                pushDispatchedTurn(held.turnID, taskID: nil)
+                effects.append(.daemonCommand(turnID: held.turnID, command: .followUp(
+                    text: instruction,
+                    envelope: voiceEnvelope(for: held, instruction: instruction)
+                )))
             default:
+                // Idle: an update IS new work (issue #36) — the task is
+                // created here, at dispatch time, never at hold time, so the
+                // idle path burns no task id. An explicit target that matches
+                // a still-queued task updates that task; anything else starts
+                // a fresh one.
+                let queued = explicitTaskID.flatMap { id in
+                    state.session.tasks.first { $0.id == id && $0.phase == .created }
+                }
+                let taskID: TaskID
+                if let queued {
+                    taskID = queued.id
+                } else {
+                    taskID = allocTaskID()
+                    state.session.tasks.append(AgentTask(
+                        id: taskID,
+                        title: String(instruction.prefix(48)),
+                        instruction: instruction,
+                        origin: .voice(segmentID: segmentID),
+                        phase: .created,
+                        createdAt: now
+                    ))
+                }
+                state.session.needsUser = false
                 state.session.worker = .running
-                effects.append(.daemonCommand(turnID: held.turnID, command: .prompt(text: instruction)))
+                pushDispatchedTurn(held.turnID, taskID: taskID)
+                effects.append(.daemonCommand(turnID: held.turnID, command: .prompt(
+                    text: instruction,
+                    envelope: voiceEnvelope(for: held, instruction: instruction)
+                )))
             }
+        }
+    }
+
+    /// The PR2 voice envelope for one held dispatch (issue #36): sent as hidden
+    /// context with the daemon command, carrying the autonomy soft gate and the
+    /// verbatim `Heard:` transcript. The clear instruction is included only when
+    /// it differs from what the user actually said.
+    private func voiceEnvelope(for held: HeldDispatch, instruction: String) -> String? {
+        CallPrompts.voiceEnvelope(
+            origin: .voice,
+            transcript: held.transcript,
+            autonomy: autonomyLevel,
+            instruction: instruction == held.transcript ? nil : instruction
+        )
+    }
+
+    /// Records one dispatched daemon turn in the attribution FIFO (issue #36).
+    private mutating func pushDispatchedTurn(_ turnID: TurnID, taskID: TaskID?) {
+        dispatchedTurnTasks.append(DispatchedTurnTask(turnID: turnID, taskID: taskID))
+        if dispatchedTurnTasks.count > Self.dispatchedTurnLimit {
+            dispatchedTurnTasks.removeFirst(dispatchedTurnTasks.count - Self.dispatchedTurnLimit)
         }
     }
 
@@ -986,21 +1104,89 @@ public struct CallReducer: Equatable, Sendable, Codable {
                 state.session.queueSteer.queuedFollowUps.removeAll()
             }
 
-        case .turnStarted:
+        case .turnStarted(let turnID, let wokenBy):
             state.session.worker = .running
             state.session.queueSteer.pendingSteer = nil
-            if let idx = state.session.tasks.lastIndex(where: { $0.phase == .created }) {
-                state.session.tasks[idx].phase = .running
+            // Task attribution (issue #36): only a user-woken turn claims a
+            // dispatched task — the FIFO pops in dispatch order — and only
+            // user-woken turns move a task to `.running`. Child-wake and
+            // unsolicited (heartbeat) turns never touch task phases, so a
+            // queued task cannot be started or completed by a heartbeat.
+            // A replayed turnStarted (reconnect, I8) is recognized by the
+            // wake reason the distiller already recorded and pops nothing.
+            let replayed = distiller.turnWakeReasons[turnID] != nil
+            if !replayed {
+                switch wokenBy {
+                case .userTurn:
+                    let attributed = dispatchedTurnTasks.isEmpty
+                        ? nil
+                        : dispatchedTurnTasks.removeFirst()
+                    if let taskID = attributed?.taskID {
+                        if let idx = state.session.tasks.lastIndex(where: { $0.id == taskID && $0.phase == .created }) {
+                            state.session.tasks[idx].phase = .running
+                        }
+                        distiller.attribute(turnID: turnID, taskID: taskID)
+                    } else if dispatchedTurnTasks.isEmpty,
+                              let idx = state.session.tasks.lastIndex(where: { $0.phase == .created }) {
+                        // No dispatched turn was pending: an external client
+                        // prompted the daemon. The newest queued task is the
+                        // best guess (the pre-attribution behavior).
+                        state.session.tasks[idx].phase = .running
+                    }
+                case .trackedChild(let childID):
+                    // The child's wake belongs to the task it was spawned for;
+                    // the task itself keeps its phase.
+                    if let taskID = state.session.trackedChildren.first(where: { $0.childID == childID })?.taskID {
+                        distiller.attribute(turnID: turnID, taskID: taskID)
+                    }
+                case .unsolicited:
+                    break
+                }
             }
 
-        case .turnEnded(_, let finalText):
+        case .turnEnded(let turnID, let finalText):
             let wasAborting = state.session.worker == .aborting
-            if let idx = state.session.tasks.lastIndex(where: { $0.phase == .running || $0.phase == .created }) {
-                state.session.tasks[idx].phase = wasAborting ? .aborted : .completed
+            // Task attribution (issue #36): the turn's task comes from the
+            // attribution recorded at its start (or learned from transcript
+            // messages). A replayed turnEnded (reconnect, I8) changes no
+            // phases — the original already did.
+            let replayed = distiller.endedTurns.contains(turnID)
+            let wake = distiller.turnWakeReasons[turnID]
+            let attributedTaskID = distiller.turnTaskIDs[turnID]
+            if !replayed {
+                switch wake {
+                case .unsolicited, .trackedChild:
+                    // A heartbeat or child-progress turn never completes a
+                    // task: the task's own dispatched turn does (issue #36).
+                    break
+                case .userTurn, nil:
+                    if let taskID = attributedTaskID {
+                        if let idx = state.session.tasks.lastIndex(where: {
+                            $0.id == taskID && ($0.phase == .running || $0.phase == .created)
+                        }) {
+                            state.session.tasks[idx].phase = wasAborting ? .aborted : .completed
+                        }
+                    } else if wake == nil,
+                              let idx = state.session.tasks.lastIndex(where: { $0.phase == .running || $0.phase == .created }) {
+                        // The turn's start was never seen (attach mid-turn):
+                        // the newest running/created task is the best guess
+                        // (the pre-attribution behavior).
+                        state.session.tasks[idx].phase = wasAborting ? .aborted : .completed
+                    }
+                    if wasAborting {
+                        // The abort cleared the daemon queue: every task still
+                        // queued or running will never run again.
+                        for idx in state.session.tasks.indices
+                        where state.session.tasks[idx].phase == .created || state.session.tasks[idx].phase == .running {
+                            state.session.tasks[idx].phase = .aborted
+                        }
+                    }
+                }
             }
             if wasAborting {
                 // I6: the abort has landed; retire any announcement left for an
-                // aborted or failed task.
+                // aborted or failed task — including the queued ones the
+                // cleared daemon queue will never run (issue #36).
                 voidAnnouncements(
                     for: Set(state.session.tasks.filter { $0.phase == .aborted || $0.phase == .failed }.map(\.id)),
                     state: &state
@@ -1170,6 +1356,7 @@ public struct CallReducer: Equatable, Sendable, Codable {
             // The stuck turn is dead from here on, whether or not its id is
             // known (a nil payload was armed before the turn id existed).
             activeTurnUtteranceID = nil
+            activeTurnTranscript = nil
             if let uttID {
                 effects.append(.truncate(utteranceID: uttID))
                 effects.append(.flushPlayback(utteranceID: uttID))

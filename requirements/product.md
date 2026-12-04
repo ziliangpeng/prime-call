@@ -78,5 +78,6 @@ Prime Call is a native macOS app for talking and typing with a Prime Agent sessi
 - After ANY abort variant, the daemon suspends queued session input; Prime Call sends `resume_queue`
   (a `success: false` reply still restores admission) so the next composer message is admitted.
 - `cancel_task` maps to no-op (Idle) or `abort_and_clear_queue` + `resume_queue` (Running).
-- `ask_about_result` maps to `start_side_question` (one per client+session at a time); the answer streams
-  back as `side_question_event` frames and never disturbs the running main turn.
+- The daemon's `start_side_question` seam (one per client+session at a time; the answer streams back as
+  `side_question_event` frames and never disturbs the running main turn) is available to future tooling;
+  the `ask_about_result` foreground tool is not wired yet and was removed from the tool set (issue #36).

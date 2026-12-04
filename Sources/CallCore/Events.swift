@@ -8,15 +8,19 @@
 
 // MARK: - Daemon command vocabulary
 
-/// Raw daemon verbs the coordinator may issue (A3 maps the five foreground tools onto
+/// Raw daemon verbs the coordinator may issue (A3 maps the three foreground tools onto
 /// these; the foreground never speaks raw verbs).
+///
+/// `envelope` is the PR2 voice envelope (issue #36): non-`nil` only for voice-origin
+/// commands, delivered as hidden daemon context so the Background Agent knows it is
+/// on a call. Typed messages always carry `nil` (I12).
 public enum DaemonCommand: Equatable, Sendable, Codable {
     /// Start a new task (`start_task` while Idle).
-    case prompt(text: String)
+    case prompt(text: String, envelope: String?)
     /// Queue work on a running worker (`start_task` while Running).
-    case followUp(text: String)
+    case followUp(text: String, envelope: String?)
     /// Redirect a running worker (`update_task` while Running).
-    case steer(text: String)
+    case steer(text: String, envelope: String?)
     /// Cancel the running task (`cancel_task` while Running).
     case abort
 }
@@ -144,8 +148,11 @@ public enum UIEvent: Equatable, Sendable, Codable {
     /// flight — a turn in `.thinking`, an announcement in its silent
     /// digest/TTS phase, or playing audio — is cancelled from the Floor
     /// state. In hands-free mode this event never occurs (VAD onset covers
-    /// it).
-    case pushToTalkPressed
+    /// it). `interruptPlayedMilliseconds` is how much of the interrupted
+    /// agent utterance's audio had actually played at press time (issue #36:
+    /// a final interrupted after >1 s of playback is not re-offered);
+    /// `nil` when there is no live playback side to ask (typed runs).
+    case pushToTalkPressed(interruptPlayedMilliseconds: Int64?)
     /// The last held push-to-talk source went up. If the hold produced
     /// submittable audio, the provider's `userSpeechFinal` follows; a tap
     /// below the minimum hold interrupted only and never submits.

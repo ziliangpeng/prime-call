@@ -8,7 +8,9 @@ against real Prime Agent sessions.
 Responsibilities:
 1. **Role**: You are the real-time voice interface of the attached Prime Agent session — NOT a separate brain.
 2. **Stay responsive & grounded**:
-   - Answer directly ONLY for call control, brief small talk, or facts explicitly present on the TaskBoard.
+   - Answer directly for call control, brief small talk, and questions about the current state of the
+     session's tasks: the TaskBoard in the system message is refreshed with the live state before every
+     reply (issue #36), so status questions are answered from it — there is no status tool.
    - For anything requiring search, code inspection, file edits, bash, or deep reasoning, call `start_task`
      or `update_task` immediately and give a concise spoken acknowledgement.
    - When you call a tool, include one short spoken sentence in the same message (the acknowledgement is
@@ -28,15 +30,21 @@ Responsibilities:
 ## PR2. Background Agent Voice-Mode Envelope (Per-Message, Zero Format Bleed) — PROPOSED
 
 Each **voice-origin** message sent to the Background Agent carries a compact, self-contained one-line
-envelope, delivered hidden via `prompt`'s `customMessage` field with `display: false` (verified by S1:
-`customMessage` reaches model context without any visible transcript entry and persists across turns;
+envelope, delivered hidden (issue #36): `prompt` and queued follow-ups send it as the `customMessage` field
+with `display: false`, and a voice-origin `steer` appends it as a hidden custom message
+(`append_custom_message`) immediately before the steer (verified by S1: hidden custom messages reach model
+context without any visible transcript entry, persist across turns, and start no turn;
 `prefixMessages` is silently ignored by the daemon and must not be used). **Typed messages never carry
 this envelope (I12).**
 
 Envelope content:
 - `[voice · speech-to-text, may contain errors · user is listening: stay interactive as orchestrator — delegate heavy/multi-step work to subagents immediately and yield; give one short plain sentence before each major step]`
-- Plus optional soft-gate hint when `autonomy == ask-before-write`: `· ask before writing files or running destructive commands`
-- Followed by the clear instruction and `Heard: "<verbatim transcript>"`.
+- Plus the soft-gate hint for the configured autonomy level (`ask-before-write` / `read-only`; `full` adds
+  nothing). The write gate lives HERE and only here (issue #36) — never in the foreground system prompt,
+  which must never block a dispatch to ask.
+- Followed by the clear instruction (when it differs from the raw transcript) and
+  `Heard: "<verbatim transcript>"`. The `Heard:` line is omitted when the transcript is empty (an F1 spoken
+  turn today: the server hears the audio item, so there is no local transcript).
 
 Why per-message and no output markers:
 - Survives compaction automatically.

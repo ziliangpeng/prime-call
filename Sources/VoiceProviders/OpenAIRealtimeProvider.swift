@@ -12,7 +12,7 @@ import Foundation
 /// this provider sends `response.create`:
 ///
 /// - `sendUserSpeech` adds the finalized user transcript as a conversation item
-///   and immediately creates the agent reply (session tools = the 5 user-intent
+///   and immediately creates the agent reply (session tools = the 3 user-intent
 ///   tools of A3).
 /// - `speak` creates an out-of-band announcement with `conversation: "none"`,
 ///   explicit input, and per-response `tools: []` (I7), so announcements never
@@ -135,19 +135,19 @@ public struct RealtimeAudioFrame: Sendable, Equatable {
 
 // MARK: - Intent tools
 
-/// The five foreground user-intent tools (requirements A3): the foreground
-/// voice never speaks raw daemon verbs. Every tool returns immediately with
+/// The three foreground user-intent tools (requirements A3, issue #36): the
+/// foreground voice never speaks raw daemon verbs. Status questions need no
+/// tool — the board context item carries the live TaskBoard, refreshed before
+/// every chat request. Every tool returns immediately with
 /// `{"status": "dispatched"}` (I9) — the provider answers function calls with
 /// that output itself, so tools never block on the Background Agent.
 public enum RealtimeIntentTools {
     public static let startTask = "start_task"
     public static let updateTask = "update_task"
     public static let cancelTask = "cancel_task"
-    public static let getStatus = "get_status"
-    public static let askAboutResult = "ask_about_result"
 
     public static var allNames: [String] {
-        [startTask, updateTask, cancelTask, getStatus, askAboutResult]
+        [startTask, updateTask, cancelTask]
     }
 
     /// JSON tool schemas for `session.update`.
@@ -203,25 +203,6 @@ public enum RealtimeIntentTools {
                 cancelTask,
                 "Cancel the current background task. Use when the user clearly asks to cancel the running task, not just to stop speaking. Returns immediately with a dispatched status.",
                 parameters: emptyObject
-            ),
-            tool(
-                getStatus,
-                "Ask for the current status of the attached session's tasks. Returns immediately with a dispatched status.",
-                parameters: emptyObject
-            ),
-            tool(
-                askAboutResult,
-                "Ask a quick question about a finished task's result without starting new work. Returns immediately with a dispatched status.",
-                parameters: .object([
-                    "type": .string("object"),
-                    "properties": .object([
-                        "question": .object([
-                            "type": .string("string"),
-                            "description": .string("The question about the finished task's result."),
-                        ]),
-                    ]),
-                    "required": .array([.string("question")]),
-                ])
             ),
         ]
     }
@@ -292,6 +273,10 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
     /// The utterance whose user item `conversation.item.create` is awaiting its ack.
     private var pendingUserUtterance: UtteranceID?
     private var itemIDByUtterance: [UtteranceID: String] = [:]
+    /// The board context item of the live session (issue #36): deleted and
+    /// re-created on every board update, so the conversation always carries the
+    /// live TaskBoard instead of a stale catch-up.
+    private var boardItemID: String?
     /// Audio item (id + content index) of each response, learned from its first
     /// audio delta — needed for `conversation.item.truncate` (S2 check 4).
     private var audioItemByResponse: [String: (itemID: String, contentIndex: Int)] = [:]
@@ -444,16 +429,27 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
 
             // Catch-up board as a silent system item: acknowledged, never
             // triggers a response with `turn_detection: null` (S2 check 3).
-            try await send(.object([
-                "type": .string("conversation.item.create"),
-                "item": .object([
-                    "type": .string("message"),
-                    "role": .string("system"),
-                    "content": .array([
-                        .object(["type": .string("input_text"), "text": .string(Self.boardContextText(board))]),
+            // The ack's item id is kept so a later board update can replace
+            // exactly this item (issue #36).
+            let boardWaiterID = registerWaiter { $0.kind == .conversationItemCreated && $0.itemRole == "system" }
+            do {
+                try await send(.object([
+                    "type": .string("conversation.item.create"),
+                    "item": .object([
+                        "type": .string("message"),
+                        "role": .string("system"),
+                        "content": .array([
+                            .object(["type": .string("input_text"), "text": .string(Self.boardContextText(board))]),
+                        ]),
                     ]),
-                ]),
-            ]))
+                ]))
+            } catch {
+                removeWaiter(boardWaiterID)
+                throw error
+            }
+            if let boardAck = await awaitWaiter(boardWaiterID, timeout: configuration.ackTimeout) {
+                boardItemID = boardAck.itemID
+            }
         } catch {
             await tearDownTransport(emitEvents: false)
             throw error
@@ -470,9 +466,64 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         sessionReady = false
     }
 
+    /// The live TaskBoard changed (issue #36): the board context item is
+    /// replaced — the stale one deleted, the fresh board added as a new silent
+    /// system item (the same shape `start` uses) — so every later chat request
+    /// answers status questions from the current state. A missing delete ack
+    /// or a rejected delete is non-fatal: the fresh item still lands.
+    public func boardUpdated(board: TaskBoard) async {
+        guard sessionReady else { return }
+        if let staleItemID = boardItemID {
+            boardItemID = nil
+            try? await send(.object([
+                "type": .string("conversation.item.delete"),
+                "item_id": .string(staleItemID),
+            ]))
+        }
+        let boardWaiterID = registerWaiter { $0.kind == .conversationItemCreated && $0.itemRole == "system" }
+        do {
+            try await send(.object([
+                "type": .string("conversation.item.create"),
+                "item": .object([
+                    "type": .string("message"),
+                    "role": .string("system"),
+                    "content": .array([
+                        .object(["type": .string("input_text"), "text": .string(Self.boardContextText(board))]),
+                    ]),
+                ]),
+            ]))
+        } catch {
+            removeWaiter(boardWaiterID)
+            return
+        }
+        if let boardAck = await awaitWaiter(boardWaiterID, timeout: configuration.ackTimeout) {
+            boardItemID = boardAck.itemID
+        }
+    }
+
+    /// A delivered announcement (issue #36): its actually-spoken text is added
+    /// to the conversation as an assistant message, so later turns can refer
+    /// to what the agent said aloud. The announcement itself ran out-of-band
+    /// (`conversation: "none"`, S2 check 7); this is the only way its text
+    /// enters the model's context. With `turn_detection: null` the item never
+    /// triggers a response (S2 check 3).
+    public func announcementSpoken(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async {
+        guard sessionReady, !text.isEmpty else { return }
+        try? await send(.object([
+            "type": .string("conversation.item.create"),
+            "item": .object([
+                "type": .string("message"),
+                "role": .string("assistant"),
+                "content": .array([
+                    .object(["type": .string("input_text"), "text": .string(text)]),
+                ]),
+            ]),
+        ]))
+    }
+
     /// Streams one finalized user utterance: adds it as a user conversation
     /// item, then — client arbitration — immediately creates the agent reply.
-    /// The reply runs with the session's five intent tools; announcement speech
+    /// The reply runs with the session's three intent tools; announcement speech
     /// never goes through this path (it is out-of-band with `tools: []`).
     public func sendUserSpeech(utteranceID: UtteranceID, transcript: String) async throws {
         try requireSession()
@@ -992,6 +1043,7 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         audioBytesByResponse = [:]
         playedMillisecondsByUtterance = [:]
         itemIDByUtterance = [:]
+        boardItemID = nil
         digestBuffers = [:]
         answeredCallKeys = []
         spokenUtteranceIDs = []
@@ -1238,3 +1290,5 @@ public actor OpenAIRealtimeProvider: ForegroundVoiceProtocol, DigesterProtocol {
         bytes * 1_000 / pcm16BytesPerSecond
     }
 }
+
+extension OpenAIRealtimeProvider: LiveContextForegroundVoice {}

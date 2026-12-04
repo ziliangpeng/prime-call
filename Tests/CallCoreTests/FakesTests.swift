@@ -97,12 +97,12 @@ private func ts(_ ms: Int64) -> Timestamp {
         }
 
         try await daemon.connect()
-        daemon.record(turnID: TurnID("turn-1"), command: .prompt(text: "run the tests"))
+        daemon.record(turnID: TurnID("turn-1"), command: .prompt(text: "run the tests", envelope: nil))
         daemon.record(turnID: TurnID("turn-2"), command: .abort)
 
         #expect(daemon.connectAttempts == 1)
         #expect(daemon.snapshotCommands() == [
-            RecordedDaemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "run the tests")),
+            RecordedDaemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "run the tests", envelope: nil)),
             RecordedDaemonCommand(turnID: TurnID("turn-2"), command: .abort),
         ])
 
@@ -134,11 +134,11 @@ private func ts(_ ms: Int64) -> Timestamp {
 
     @Test func fakeDaemonProtocolSendRecordsUnattributedProvenance() async throws {
         let daemon = FakeDaemon()
-        try await daemon.send(.steer(text: "only the core module"))
+        try await daemon.send(.steer(text: "only the core module", envelope: nil))
         let commands = daemon.snapshotCommands()
         #expect(commands.count == 1)
         #expect(commands[0].turnID == TurnID("protocol-send"))
-        #expect(commands[0].command == .steer(text: "only the core module"))
+        #expect(commands[0].command == .steer(text: "only the core module", envelope: nil))
     }
 
     @Test func fakeDaemonCanRefuseConnect() async {

@@ -273,7 +273,11 @@ private func soakScript() -> [SoakEntry] {
     // (8_000..9_000) so it lands on the worker as a follow-up.
     at(8_800, .ui(.composerSubmitted(text: "Also run the linter please.")))
     at(9_000, .worker(.turnEnded(turnID: TurnID("wturn-2"), finalText: "The subagent finished the first half of the compile.")))
-    at(12_500, .worker(.queueDepth(depth: 1)))
+    // The queued follow-up then runs as its own user-woken turn (issue #36:
+    // the dispatched-turn FIFO attributes it to the linter task).
+    at(10_000, .worker(.turnStarted(turnID: TurnID("wturn-2b"), wokenBy: .userTurn(turnID: TurnID("turn-2")))))
+    at(11_000, .worker(.turnEnded(turnID: TurnID("wturn-2b"), finalText: "The linter run is queued.")))
+    at(12_500, .worker(.queueDepth(depth: 0)))
 
     // ---- Act 4: tracked-child completion final, barge-in mid-announcement (I3) ----
     at(13_500, .worker(.childCompleted(childID: ChildID("child-1"))))
@@ -289,7 +293,8 @@ private func soakScript() -> [SoakEntry] {
         arguments: #"{"instruction":"Also include the lint report."}"#)
     at(21_500, .audio(.speechOnset))
     at(21_900, .foreground(.userSpeechFinal(utteranceID: UtteranceID("fg-void"), transcript: "Never mind, just the status.")))
-    at(22_000, .foreground(.toolCall(name: "get_status", argumentsJSON: #"{}"#)))
+    // The status question is answered directly from the live board in the
+    // system message (issue #36: no status tool).
     at(22_100, .foreground(.agentSpeechStarted(utteranceID: UtteranceID("fg-void-reply"), kind: .smallTalk)))
     at(22_400, .foreground(.agentSpeechEnded(utteranceID: UtteranceID("fg-void-reply"))))
     at(22_500, .audio(.playbackDrained(utteranceID: UtteranceID("fg-void-reply"))))
@@ -371,10 +376,17 @@ private func soakScript() -> [SoakEntry] {
     }
 
     // ---- Act 14: one last spoken exchange in the final segment ----
-    spokenIntent(3_670_000,
-        transcript: "Thanks, that's everything for today.",
-        tool: "get_status",
-        arguments: #"{}"#)
+    // A direct answer from the foreground itself (no tool call — the status
+    // tools are gone, issue #36).
+    fgCounter += 1
+    let lastUser = UtteranceID("fg-\(fgCounter)")
+    fgCounter += 1
+    let lastAck = UtteranceID("fg-\(fgCounter)")
+    at(3_670_000, .audio(.speechOnset))
+    at(3_670_400, .foreground(.userSpeechFinal(utteranceID: lastUser, transcript: "Thanks, that's everything for today.")))
+    at(3_670_600, .foreground(.agentSpeechStarted(utteranceID: lastAck, kind: .smallTalk)))
+    at(3_671_000, .foreground(.agentSpeechEnded(utteranceID: lastAck)))
+    at(3_671_100, .audio(.playbackDrained(utteranceID: lastAck)))
 
     return entries
 }
@@ -418,7 +430,7 @@ private func soakScript() -> [SoakEntry] {
         // still carries the soak task (unified start path, A2).
         let foregroundStarts = h.foreground.snapshotStarts()
         let rolloverBoard = try #require(foregroundStarts.count >= 3 ? foregroundStarts[2].board : nil)
-        #expect(rolloverBoard.entries.contains { $0.taskID == TaskID("task-4") })
+        #expect(rolloverBoard.entries.contains { $0.taskID == TaskID("task-3") })
 
         // Multiple daemon outages: each loss spoken exactly once, and the
         // replayed transcript/turn prefix produced zero duplicate announcements
@@ -447,13 +459,13 @@ private func soakScript() -> [SoakEntry] {
         }
         #expect(prompts.count == 2)
         #expect(commands.contains { pair in
-            pair.command == .prompt(text: "Start a long soak simulation run.")
+            pair.command == .prompt(text: "Start a long soak simulation run.", envelope: nil)
         })
 
         // I12: typed passthroughs ran byte-identical with zero foreground effects
         // (checked per step by the harness); the follow-up landed on the worker.
         #expect(commands.contains { pair in
-            pair.command == .followUp(text: "Also run the linter please.")
+            pair.command == .followUp(text: "Also run the linter please.", envelope: nil)
         })
 
         // Unsolicited heartbeats were suppressed from speech entirely.

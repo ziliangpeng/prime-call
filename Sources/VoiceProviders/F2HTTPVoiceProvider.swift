@@ -14,7 +14,7 @@ import Foundation
 ///
 /// - `sendUserAudio` WAV-wraps captured PCM16 (24 kHz mono) into a multipart
 ///   `/audio/transcriptions` POST (STT), emits `userSpeechFinal`, then runs the
-///   model turn with the five user-intent tools (A3) and speaks the reply.
+///   model turn with the three user-intent tools (A3) and speaks the reply.
 /// - A model turn is ONE Chat Completions request identical to T1 (issue #35:
 ///   no chat round 2) — but streamed (issue #35 part 2, `stream: true` SSE):
 ///   content and `tool_calls` deltas are parsed as they arrive, the first
@@ -403,6 +403,10 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// Conversation history for the live segment: `[0]` is the system message
     /// (PR1 instructions + catch-up board); user/assistant/tool messages follow.
     private var conversation: [RealtimeJSON] = []
+    /// The latest TaskBoard (issue #36): the system message is rebuilt from it
+    /// on every board update, so status questions are answered from the live
+    /// board.
+    private var currentBoard: TaskBoard = TaskBoard()
     private var sessionReady = false
     /// Utterances truncated while their speech was still in flight: pending
     /// speech and frames for them are suppressed, and an in-progress frame
@@ -512,6 +516,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// all take exactly this call. Resets the conversation to the system prompt
     /// with the fresh catch-up board injected and emits `connected`.
     public func start(sessionID: SessionID, segmentID: SegmentID, board: TaskBoard) async throws {
+        currentBoard = board
         conversation = [
             .object([
                 "role": .string("system"),
@@ -521,6 +526,30 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         truncatedUtterances.removeAll()
         sessionReady = true
         onEvent(.connected(providerID: Self.providerIdentifier))
+    }
+
+    /// The live TaskBoard changed (issue #36): the system message is rebuilt
+    /// from the fresh board, so every later chat request answers status
+    /// questions from the current state.
+    public func boardUpdated(board: TaskBoard) async {
+        currentBoard = board
+        guard sessionReady, !conversation.isEmpty else { return }
+        conversation[0] = .object([
+            "role": .string("system"),
+            "content": .string(systemPromptText(board: board)),
+        ])
+    }
+
+    /// A delivered announcement (issue #36): its actually-spoken text becomes
+    /// an assistant message in the conversation, so later turns can refer to
+    /// what the agent said aloud. The announcement itself never touches the
+    /// history (I7); only the delivered text does.
+    public func announcementSpoken(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async {
+        guard sessionReady, !text.isEmpty else { return }
+        conversation.append(.object([
+            "role": .string("assistant"),
+            "content": .string(text),
+        ]))
     }
 
     /// Ends the segment locally: clears the conversation and emits a clean
@@ -625,7 +654,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     // MARK: Spoken input (STT + model turn + TTS)
 
     /// One full spoken user turn (issue #18 pipeline): WAV-wrapped multipart STT
-    /// POST → `userSpeechFinal` → Chat Completions with the five intent tools →
+    /// POST → `userSpeechFinal` → Chat Completions with the three intent tools →
     /// `/audio/speech` for the spoken acknowledgement, streamed as PCM frames.
     /// Runs as the segment's one cancellable user turn (issue #34). Returns
     /// the generated utterance id.
@@ -784,7 +813,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     }
 
     /// Drives one user turn (issue #35: no chat round 2): ONE request with the
-    /// five intent tools (the exact T1 request/parse path, so the two engines
+    /// three intent tools (the exact T1 request/parse path, so the two engines
     /// cannot drift). Tool calls are answered immediately with
     /// `{"status": "dispatched"}` (I9) and appended to the history
     /// synchronously, then the turn stops. The spoken acknowledgement is the
@@ -800,7 +829,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// body stays silent for a superseded generation. `spoke` is true when the
     /// agent produced any speech for this turn.
     /// Drives one user turn (issue #35: no chat round 2; part 2: streamed):
-    /// ONE Chat Completions request with the five intent tools, `stream: true`
+    /// ONE Chat Completions request with the three intent tools, `stream: true`
     /// — content and `tool_calls` deltas parse as they arrive, the first chunk
     /// stamps `chatFirstToken`, and the first complete sentence leaves for TTS
     /// while the model is still generating. Tool calls are answered
@@ -1296,3 +1325,5 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         }
     }
 }
+
+extension F2HTTPVoiceProvider: LiveContextForegroundVoice {}

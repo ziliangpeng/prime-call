@@ -67,6 +67,10 @@ public enum InterruptOutcome: Equatable, Sendable, Codable {
     /// Durable announcement interrupted mid-playback: marked `partial`; a concise
     /// (at most one sentence) reminder is re-offered on the next open floor (A4).
     case reoffered(utteranceID: UtteranceID, reminderText: String)
+    /// Durable announcement interrupted after enough of it played (issue #36):
+    /// marked `partial` with NO re-offer — the user heard enough, so the
+    /// announcement stays as an audit record (I5) and is never re-granted.
+    case interruptedNoReoffer(utteranceID: UtteranceID)
     /// Non-durable announcement interrupted: marked `notSpoken` and dropped from the
     /// queue, still visible in the transcript (I5).
     case notSpoken(utteranceID: UtteranceID)
@@ -263,8 +267,12 @@ public struct SpeechQueueScheduler: Equatable, Sendable, Codable {
             guard now >= ackAt.adding(Self.postAckQuietWindowMilliseconds) else { return nil }
         }
 
-        // Interrupted durables re-offer first (A4).
-        if let index = queue.announcements.firstIndex(where: { $0.delivery == .partial }) {
+        // Interrupted durables re-offer first (A4) — but only those with a
+        // reminder: one interrupted after enough playback (issue #36) stays
+        // `partial` as an audit record and is never re-granted.
+        if let index = queue.announcements.firstIndex(where: {
+            $0.delivery == .partial && reminders[$0.id] != nil
+        }) {
             return grant(at: index, queue: &queue, now: now)
         }
 
@@ -321,13 +329,19 @@ public struct SpeechQueueScheduler: Equatable, Sendable, Codable {
         return announcement
     }
 
-    /// A confirmed barge-in interrupted playback of `utteranceID` (A4, I3). Durable
-    /// announcements become `partial` and re-offer a concise reminder on the next open
-    /// floor; non-durable ones become `notSpoken` and drop from the queue.
+    /// A confirmed barge-in or push-to-talk press interrupted playback of
+    /// `utteranceID` (A4, I3). Durable announcements become `partial` and re-offer
+    /// a concise reminder on the next open floor; non-durable ones become
+    /// `notSpoken` and drop from the queue. `playedMilliseconds` is how much of
+    /// the announcement's audio had actually played at interrupt time: an
+    /// explicit interrupt after more than `reofferPlayedThresholdMilliseconds`
+    /// of a durable announcement marks it `partial` with NO re-offer — the user
+    /// heard enough (issue #36).
     @discardableResult
     public mutating func interrupt(
         utteranceID: UtteranceID,
-        queue: inout SpeechQueue
+        queue: inout SpeechQueue,
+        playedMilliseconds: Int64? = nil
     ) -> InterruptOutcome {
         guard let index = queue.announcements.firstIndex(where: { $0.id == utteranceID }) else {
             if inFlight == utteranceID { inFlight = nil }
@@ -337,6 +351,13 @@ public struct SpeechQueueScheduler: Equatable, Sendable, Codable {
         var announcement = queue.announcements[index]
         if announcement.isDurable {
             announcement.delivery = .partial
+            if let playedMilliseconds, playedMilliseconds > Self.reofferPlayedThresholdMilliseconds {
+                // Enough played: no re-offer, ever (a stale reminder of an
+                // earlier interrupt goes too).
+                reminders[utteranceID] = nil
+                queue.announcements[index] = announcement
+                return .interruptedNoReoffer(utteranceID: utteranceID)
+            }
             let reminder = Self.firstSentence(of: reminders[utteranceID] ?? announcement.text)
             reminders[utteranceID] = reminder
             queue.announcements[index] = announcement
@@ -365,6 +386,13 @@ public struct SpeechQueueScheduler: Equatable, Sendable, Codable {
     /// Max attempts per durable announcement before `notSpoken` (issue #34:
     /// 1 initial + 2 retries).
     public static let maxSpeakAttempts = 3
+
+    /// Re-offer threshold for an interrupted durable announcement (issue #36):
+    /// an explicit push-to-talk interrupt that lands after more than this much
+    /// audio actually played means the user heard enough — the announcement is
+    /// marked `partial` and never re-offered. Below it (or with no playback
+    /// side to ask), the concise reminder is re-offered as before (A4).
+    public static let reofferPlayedThresholdMilliseconds: Int64 = 1_000
 
     /// A granted announcement's `speak` call failed (issue #34): clears the
     /// in-flight grant. A durable announcement goes back to `.pending`

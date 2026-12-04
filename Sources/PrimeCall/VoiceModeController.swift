@@ -168,7 +168,9 @@ public final class VoiceModeController {
     public private(set) var lastAgentCaption: String?
     /// A held dispatch is waiting out the 1.2 s settle window (A4).
     public private(set) var isHoldingDispatch = false
-    /// Soft autonomy gate (P5): prompt-level, default ask-before-write.
+    /// Soft autonomy gate (P5): default ask-before-write. The hint rides the
+    /// voice envelope of voice-origin worker commands (issue #36), not the
+    /// foreground prompt.
     public private(set) var askBeforeWrite = true
     /// One-time entry confirmation for an external session (P4).
     public private(set) var pendingEntryConfirmation = false
@@ -218,6 +220,14 @@ public final class VoiceModeController {
     /// Timeline speech marks projected from the in-memory sidecar (issue #17),
     /// rendered as badges in the transcript when present.
     public private(set) var speechMarks: [TimelineSpeechMark] = []
+    /// The text actually spoken per announcement utterance (issue #36): the
+    /// digested text handed to `speak` (a re-offer's reminder included), kept
+    /// until the announcement drains — the sidecar record and the assistant
+    /// message appended to the provider conversation carry this text, not the
+    /// raw distilled worker text.
+    @ObservationIgnored private var spokenAnnouncementText: [UtteranceID: String] = [:]
+    @ObservationIgnored private var spokenAnnouncementOrder: [UtteranceID] = []
+    private static let spokenAnnouncementCapacity = 32
 
     public var isVoiceActive: Bool {
         if case .voice = mode { return true }
@@ -365,10 +375,11 @@ public final class VoiceModeController {
         self.makeForeground = makeForeground
         self.reducer = CallReducer(sessionID: sessionID)
         // The soft gate follows the settings on startup (P5): "Full" disables
-        // the ask-before-write hint; ask-before-write and read-only both keep
-        // it on (the strictest prompt-level gate available).
+        // the gate hint; ask-before-write and read-only both keep it on. The
+        // hint rides the voice envelope (issue #36), so the level lands on
+        // the reducer, not the foreground prompt.
         if let settings {
-            askBeforeWrite = settings.softGateMode != .full
+            applySoftGateMode(settings.softGateMode)
             inputMode = settings.inputMode
         }
         // Property observers do not fire during init (issue #35): sync the
@@ -512,6 +523,8 @@ public final class VoiceModeController {
         taskBoardEntries = []
         speechMarks = []
         sidecarRecords = []
+        spokenAnnouncementText = [:]
+        spokenAnnouncementOrder = []
         turnLatencies = [:]
         turnLatencyOrder = []
         pendingSpeechEndAt = nil
@@ -540,10 +553,22 @@ public final class VoiceModeController {
         // The soft gate and the input mode follow the settings each time a
         // segment starts.
         if let settings {
-            askBeforeWrite = settings.softGateMode != .full
+            applySoftGateMode(settings.softGateMode)
             inputMode = settings.inputMode
         }
         await process(.ui(.voiceModeRequested))
+    }
+
+    /// The soft-gate level from settings (issue #36): the observable flag for
+    /// the UI, and the autonomy level the reducer stamps onto every
+    /// voice-origin worker command's envelope.
+    private func applySoftGateMode(_ mode: SoftGateMode) {
+        askBeforeWrite = mode != .full
+        reducer.autonomyLevel = switch mode {
+        case .askBeforeWrite: .askBeforeWrite
+        case .readOnly: .readOnly
+        case .full: .full
+        }
     }
 
     /// Clears the unconfigured notice once the UI has opened Settings.
@@ -578,6 +603,7 @@ public final class VoiceModeController {
     /// acknowledgement), without any microphone.
     public func submitSimulatedSpeech(_ text: String) async {
         guard !text.isEmpty, isVoiceActive, !isMicMuted, let foreground else { return }
+        await syncBoardToForeground()
         lastUserCaption = text
         // The typed equivalent of speech end (issue #35): the latency anchor
         // of the turn this submission starts.
@@ -610,6 +636,7 @@ public final class VoiceModeController {
         // transcript lands.
         ackTick?()
         isAwaitingTranscription = true
+        await syncBoardToForeground()
         do {
             try await provider.sendUserAudio(pcm)
         } catch {
@@ -617,6 +644,17 @@ public final class VoiceModeController {
             isAwaitingTranscription = false
             lastError = Self.describe(error)
         }
+    }
+
+    /// Pushes the live TaskBoard to the foreground provider (issue #36): every
+    /// chat request — typed-as-speech or captured audio — rebuilds its system
+    /// message from the current board first, so status questions are answered
+    /// from the live state. No-op for providers without live-context support.
+    private func syncBoardToForeground() async {
+        guard let live = foreground as? any LiveContextForegroundVoice else { return }
+        let board = state.voice?.taskBoard
+            ?? CallReducer.buildTaskBoard(from: state.session)
+        await live.boardUpdated(board: board)
     }
 
     /// A composer message submitted while Voice Mode is active. It enters the reducer
@@ -627,10 +665,12 @@ public final class VoiceModeController {
         await process(.ui(.composerSubmitted(text: text)))
     }
 
-    /// Toggles the soft autonomy gate (P5). The gate hint is baked into the
-    /// foreground instructions, so a change applies from the next segment start.
+    /// Toggles the soft autonomy gate (P5). The hint rides the voice envelope
+    /// (issue #36), so a change applies to the very next voice dispatch — no
+    /// segment restart needed.
     public func setAskBeforeWrite(_ enabled: Bool) {
         askBeforeWrite = enabled
+        reducer.autonomyLevel = enabled ? .askBeforeWrite : .full
     }
 
     /// Toggles the mic mute (issue #17): muted speech is refused, not queued.
@@ -709,7 +749,13 @@ public final class VoiceModeController {
             isPushToTalkActive = true
         }
         heldSources.insert(source)
-        await process(.ui(.pushToTalkPressed))
+        // How much of the interrupted utterance actually played (issue #36):
+        // a final interrupted after >1 s of playback is never re-offered.
+        // `nil` when there is no live playback side (typed runs).
+        let interruptPlayedMilliseconds = activeAgentUtteranceID.flatMap { utteranceID in
+            audio.map { Int64($0.playedMilliseconds(utteranceID: utteranceID)) }
+        }
+        await process(.ui(.pushToTalkPressed(interruptPlayedMilliseconds: interruptPlayedMilliseconds)))
     }
 
     /// Ends one source's hold (key up, button release, or a force-release
@@ -812,6 +858,7 @@ public final class VoiceModeController {
         ackTick?()
         isAwaitingTranscription = true
         floorBadge = .thinking
+        await syncBoardToForeground()
         do {
             try await provider.sendUserAudio(pcm)
         } catch {
@@ -1172,6 +1219,29 @@ public final class VoiceModeController {
             case .setPlaybackEpoch(let utteranceID):
                 await audio?.setPlaybackEpoch(utteranceID: utteranceID)
 
+            case .sidecarAppend(.voiceOnlyMessage(let record)):
+                // A delivered announcement (I4): the sidecar and the provider
+                // conversation record the text that was ACTUALLY spoken — the
+                // digested text (a re-offer's reminder included), not the raw
+                // distilled worker text (issue #36).
+                let spokenText = spokenAnnouncementText[record.utteranceID] ?? record.text
+                appendSidecarRecord(.voiceOnlyMessage(VoiceSidecarRecord.VoiceOnlyMessage(
+                    segmentID: record.segmentID,
+                    utteranceID: record.utteranceID,
+                    kind: record.kind,
+                    text: spokenText,
+                    at: record.at
+                )))
+                spokenAnnouncementText[record.utteranceID] = nil
+                spokenAnnouncementOrder.removeAll { $0 == record.utteranceID }
+                if let live = foreground as? any LiveContextForegroundVoice {
+                    await live.announcementSpoken(
+                        utteranceID: record.utteranceID,
+                        text: spokenText,
+                        kind: record.kind
+                    )
+                }
+
             case .sidecarAppend(let record):
                 appendSidecarRecord(record)
 
@@ -1203,6 +1273,19 @@ public final class VoiceModeController {
         connectionWarmupTask = nil
     }
 
+    /// Remembers the text actually spoken for one announcement (issue #36),
+    /// bounded: the entry lives until the announcement drains (or the capacity
+    /// backstop drops the oldest).
+    private func rememberSpokenAnnouncement(utteranceID: UtteranceID, text: String) {
+        if spokenAnnouncementText[utteranceID] == nil {
+            spokenAnnouncementOrder.append(utteranceID)
+        }
+        spokenAnnouncementText[utteranceID] = text
+        while spokenAnnouncementOrder.count > Self.spokenAnnouncementCapacity {
+            spokenAnnouncementText.removeValue(forKey: spokenAnnouncementOrder.removeFirst())
+        }
+    }
+
     /// Records one voice-sidecar line (flight recorder + speech marks). Used
     /// by the reducer's `.sidecarAppend` effects and the coordinator's own
     /// latency stamps (issue #35).
@@ -1219,11 +1302,26 @@ public final class VoiceModeController {
     private func sendDaemonCommand(_ command: DaemonCommand) async {
         do {
             switch command {
-            case .prompt(let text):
-                _ = try await service.prompt(text, asFollowUp: false, hiddenContext: nil)
-            case .followUp(let text):
-                _ = try await service.prompt(text, asFollowUp: true, hiddenContext: nil)
-            case .steer(let text):
+            case .prompt(let text, let envelope):
+                _ = try await service.prompt(
+                    text,
+                    asFollowUp: false,
+                    hiddenContext: envelope.map(DaemonClient.envelopeMessage)
+                )
+            case .followUp(let text, let envelope):
+                _ = try await service.prompt(
+                    text,
+                    asFollowUp: true,
+                    hiddenContext: envelope.map(DaemonClient.envelopeMessage)
+                )
+            case .steer(let text, let envelope):
+                // The steer command carries no customMessage field: a
+                // voice-origin steer appends its envelope as a hidden custom
+                // message first (issue #36; S1: it persists in model context
+                // and starts no turn).
+                if let envelope {
+                    try await service.appendCustomMessage(DaemonClient.envelopeMessage(envelope))
+                }
                 _ = try await service.steer(text)
             case .abort:
                 try await service.stop()
@@ -1240,6 +1338,7 @@ public final class VoiceModeController {
     private func speakAnnouncement(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async {
         guard let foreground else { return }
         var spokenText = text
+        defer { rememberSpokenAnnouncement(utteranceID: utteranceID, text: spokenText) }
         // Digester priority: the live F1 provider digests out-of-band over its
         // own realtime session, then an injected digester (tests), then the
         // HTTP digester resolved from settings (T1/F2).
@@ -1281,13 +1380,12 @@ public final class VoiceModeController {
         }
     }
 
-    /// PR1 instructions plus the soft-gate hint for the segment being started (P5:
-    /// prompt-level only — the daemon protocol has no hard permission intercept).
+    /// PR1 instructions for the segment being started (P5). The autonomy soft
+    /// gate no longer lives here (issue #36): it rides the per-message voice
+    /// envelope of voice-origin worker commands instead, so a typed message
+    /// never carries it and the foreground never blocks a dispatch to ask.
     private func foregroundInstructions() -> String {
-        let gateLine = askBeforeWrite
-            ? "Autonomy soft gate: ask the user before starting or updating any task that writes files or runs destructive commands; for anything else, dispatch immediately."
-            : "Autonomy soft gate: none — no extra confirmation is required before writes."
-        return CallPrompts.foregroundVoiceSystemPrompt + "\n\n" + gateLine
+        CallPrompts.foregroundVoiceSystemPrompt
     }
 
     // MARK: Timers

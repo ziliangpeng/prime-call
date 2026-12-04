@@ -4,7 +4,7 @@ import Testing
 // MARK: - PR1: Foreground Voice system prompt
 
 @Test func systemPromptVersionIsPinned() {
-    #expect(CallPrompts.foregroundVoicePromptVersion == 2)
+    #expect(CallPrompts.foregroundVoicePromptVersion == 3)
     #expect(!CallPrompts.foregroundVoiceSystemPrompt.isEmpty)
 }
 
@@ -26,12 +26,17 @@ import Testing
     #expect(prompt.contains("When you call a tool, include one short spoken sentence in the same message"))
     // Ambiguous stop.
     #expect(prompt.contains("Barge-in stops speech only"))
+    // Status is answered from the live board in the system message (issue
+    // #36: no status tool).
+    #expect(prompt.contains("refreshed with the live state"))
+    #expect(!prompt.contains("get_status"))
+    #expect(!prompt.contains("ask_about_result"))
 }
 
 // MARK: - PR2: Background Agent voice envelope
 
 @Test func envelopeVersionIsPinned() {
-    #expect(CallPrompts.envelopeVersion == 1)
+    #expect(CallPrompts.envelopeVersion == 2)
 }
 
 @Test func typedMessagesNeverReceiveAnEnvelope() {
@@ -96,6 +101,19 @@ import Testing
     #expect(envelope.contains("Fix the failing tests in the core module."))
     // The verbatim transcript is still quoted, errors and all (PR2).
     #expect(envelope.contains("Heard: \"fix the, uh, tests maybe\""))
+}
+
+@Test func emptyTranscriptOmitsTheHeardMarker() throws {
+    // F1 spoken turns today: no local transcript, so no Heard line (issue #36).
+    let envelope = try #require(CallPrompts.voiceEnvelope(
+        origin: .voice,
+        transcript: "",
+        autonomy: .askBeforeWrite,
+        instruction: "Compile the weekly report."
+    ))
+    #expect(!envelope.contains("Heard:"))
+    #expect(envelope == CallPrompts.envelopeLine(autonomy: .askBeforeWrite)
+        + "\n\n" + "Compile the weekly report." + "\n\n")
 }
 
 @Test func envelopeCoreIsOneLine() {

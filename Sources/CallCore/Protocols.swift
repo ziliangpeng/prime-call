@@ -74,6 +74,26 @@ public struct ForegroundCapabilities: Sendable, Equatable, Codable {
     }
 }
 
+/// A foreground voice whose model context tracks the live session (issue #36):
+/// the system message is rebuilt from the live TaskBoard before every chat
+/// request, and each delivered announcement is appended to the conversation as
+/// an assistant message carrying the text that was actually spoken — so later
+/// turns can refer to what the agent said aloud and answer status questions
+/// from the live board.
+public protocol LiveContextForegroundVoice: ForegroundVoiceProtocol {
+    /// The live TaskBoard changed: rebuild the system message (or its board
+    /// section) from it before the next model turn. Called by the coordinator
+    /// right before every user-speech submission, so every chat request sees
+    /// the current board.
+    func boardUpdated(board: TaskBoard) async
+
+    /// One announcement finished draining (I4: delivered): providers with a
+    /// conversation history append `text` — the digested, actually-spoken
+    /// text — as an assistant message. Out-of-band speech never touched the
+    /// history, so this is the only way it enters the model's context.
+    func announcementSpoken(utteranceID: UtteranceID, text: String, kind: UtteranceKind) async
+}
+
 /// The pluggable foreground voice engine (A3). `CallCoordinator` alone owns the
 /// Floor; the server never auto-creates a response.
 public protocol ForegroundVoiceProtocol: Sendable {

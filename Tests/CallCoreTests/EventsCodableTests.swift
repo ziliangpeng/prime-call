@@ -136,9 +136,9 @@ private func roundTrip<T: Codable & Equatable>(_ value: T) throws -> T {
         TaskBoardEntry(taskID: taskID("task-1"), title: "Run tests", summary: "running", phase: .running),
     ])
     let effects: [CallEffect] = [
-        .daemonCommand(turnID: turnID("turn-1"), command: .prompt(text: "run tests")),
-        .daemonCommand(turnID: turnID("turn-2"), command: .followUp(text: "also lint")),
-        .daemonCommand(turnID: turnID("turn-3"), command: .steer(text: "only the core module")),
+        .daemonCommand(turnID: turnID("turn-1"), command: .prompt(text: "run tests", envelope: "voice envelope text")),
+        .daemonCommand(turnID: turnID("turn-2"), command: .followUp(text: "also lint", envelope: nil)),
+        .daemonCommand(turnID: turnID("turn-3"), command: .steer(text: "only the core module", envelope: "voice envelope text")),
         .daemonCommand(turnID: turnID("turn-4"), command: .abort),
         .foregroundStart(sessionID: sessionID("session-alpha"), segmentID: segmentID("seg-1"), board: board),
         .foregroundStop,

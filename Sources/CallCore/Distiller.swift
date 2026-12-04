@@ -137,6 +137,15 @@ public struct WorkerDistiller: Equatable, Sendable, Codable {
         return !session.trackedChildren.isEmpty
     }
 
+    /// Records the reducer's task attribution for one worker turn (issue #36):
+    /// announcements distilled from that turn carry this task id. A `nil`
+    /// taskID clears nothing — an attribution already learned from transcript
+    /// messages wins.
+    public mutating func attribute(turnID: TurnID, taskID: TaskID?) {
+        guard let taskID else { return }
+        turnTaskIDs[turnID] = taskID
+    }
+
     /// Distills one worker event. `session` is the `SessionCore` state the event
     /// arrived into.
     @discardableResult
@@ -216,7 +225,20 @@ public struct WorkerDistiller: Equatable, Sendable, Codable {
         let taskID = turnTaskIDs.removeValue(forKey: turnID)
         let needsUser = Self.needsUserHint(finalText: finalText)
         let text = Self.trimmed(finalText)
-        let taskStillRunning = session.tasks.contains { $0.phase == .created || $0.phase == .running }
+        // Whether the attributed task is still open (issue #36): with an
+        // attribution, only THAT task's phase counts — a queued follow-up task
+        // must not demote the finished task's final to a milestone. Without
+        // one, any open task keeps the old "still running" heuristic.
+        let taskStillRunning: Bool
+        if let taskID {
+            if let phase = session.tasks.first(where: { $0.id == taskID })?.phase {
+                taskStillRunning = phase == .created || phase == .running
+            } else {
+                taskStillRunning = false
+            }
+        } else {
+            taskStillRunning = session.tasks.contains { $0.phase == .created || $0.phase == .running }
+        }
 
         switch wake {
         case .unsolicited(let trigger):

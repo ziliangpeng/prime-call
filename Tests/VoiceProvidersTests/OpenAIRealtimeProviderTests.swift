@@ -256,7 +256,7 @@ private func waitUntil(
     #expect(session["input_audio_format"] as? String == "pcm16")
     #expect(session["output_audio_format"] as? String == "pcm16")
     let tools = try #require(session["tools"] as? [[String: Any]])
-    #expect(tools.count == 5)
+    #expect(tools.count == 3)
     #expect(Set(tools.compactMap { $0["name"] as? String }) == Set(RealtimeIntentTools.allNames))
 
     // Catch-up board as a silent system item (S2 check 3, A2 unified start path).
@@ -419,6 +419,72 @@ private func waitUntil(
     #expect(events.all.contains(.agentSpeechEnded(utteranceID: utterance)))
 }
 
+// MARK: - Live context: board updates + delivered announcements (issue #36)
+
+@Test func boardUpdatedReplacesTheBoardContextItem() async throws {
+    let mock = MockRealtimeTransport()
+    scriptStandardServer(mock)
+    let events = EventLog()
+    let provider = makeProvider(transports: [mock], events: events)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeBoard(["Deploy the widget"])
+    )
+
+    var updated = makeBoard(["Deploy the widget"])
+    updated.entries[0] = TaskBoardEntry(
+        taskID: TaskID("task_0"),
+        title: "Deploy the widget",
+        summary: "Deployed to production.",
+        phase: .completed
+    )
+    await provider.boardUpdated(board: updated)
+
+    // The stale board item is deleted, then the fresh board added as a new
+    // silent system item (issue #36) — never a second stale board.
+    let deletes = mock.sentObjects(ofType: "conversation.item.delete")
+    #expect(deletes.count == 1)
+    #expect(deletes[0]["item_id"] as? String == "item_board")
+
+    let systemItems = mock.sentObjects(ofType: "conversation.item.create")
+        .filter { ($0["item"] as? [String: Any])?["role"] as? String == "system" }
+    #expect(systemItems.count == 2)
+    let freshText = try #require(
+        ((systemItems.last?["item"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String
+    )
+    #expect(freshText.contains("Deployed to production."))
+    #expect(!freshText.contains("Summary for Deploy the widget."))
+}
+
+@Test func announcementSpokenAppendsAnAssistantConversationItem() async throws {
+    let mock = MockRealtimeTransport()
+    scriptStandardServer(mock)
+    let events = EventLog()
+    let provider = makeProvider(transports: [mock], events: events)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeBoard([])
+    )
+
+    await provider.announcementSpoken(utteranceID: UtteranceID("utt-9"), text: "The build passed.", kind: .final)
+
+    let items = mock.sentObjects(ofType: "conversation.item.create")
+        .filter { ($0["item"] as? [String: Any])?["role"] as? String == "assistant" }
+    #expect(items.count == 1)
+    let text = try #require(
+        ((items.first?["item"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String
+    )
+    #expect(text == "The build passed.")
+
+    // An empty announcement (nothing was actually spoken) appends nothing.
+    await provider.announcementSpoken(utteranceID: UtteranceID("utt-10"), text: "", kind: .final)
+    let still = mock.sentObjects(ofType: "conversation.item.create")
+        .filter { ($0["item"] as? [String: Any])?["role"] as? String == "assistant" }
+    #expect(still.count == 1)
+}
+
 // MARK: - Intent tools
 
 @Test func toolCallsAnswerImmediatelyWithDispatchedOutput() async throws {
@@ -445,7 +511,7 @@ private func waitUntil(
                     "output": [[
                         "type": "function_call",
                         "call_id": "call_2",
-                        "name": "get_status",
+                        "name": "cancel_task",
                         "arguments": "{}",
                     ]],
                 ],
@@ -470,8 +536,8 @@ private func waitUntil(
     // surface as foreground tool events, deduplicated per call id.
     #expect(events.all.contains(.toolCall(name: "start_task", argumentsJSON: "{\"instruction\":\"deploy the widget\"}")))
     #expect(events.all.contains(.toolResult(name: "start_task", status: "dispatched")))
-    #expect(events.all.contains(.toolCall(name: "get_status", argumentsJSON: "{}")))
-    #expect(events.all.contains(.toolResult(name: "get_status", status: "dispatched")))
+    #expect(events.all.contains(.toolCall(name: "cancel_task", argumentsJSON: "{}")))
+    #expect(events.all.contains(.toolResult(name: "cancel_task", status: "dispatched")))
     #expect(events.all.filter { if case .toolCall = $0 { return true }; return false }.count == 2)
 
     // Every tool answers immediately with {"status":"dispatched"} (A3, I9).

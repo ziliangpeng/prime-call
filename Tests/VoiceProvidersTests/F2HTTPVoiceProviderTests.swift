@@ -243,7 +243,7 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
         (($0["function"] as? [String: Any])?["name"] as? String)
     }
     #expect(toolNames == [
-        "start_task", "update_task", "cancel_task", "get_status", "ask_about_result",
+        "start_task", "update_task", "cancel_task",
     ])
     let sentMessages = (chatBody["messages"] as? [[String: Any]]) ?? []
     #expect(sentMessages.count == 2)
@@ -306,6 +306,73 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
 }
 
 // MARK: - speak: direct TTS, zero LLM calls (I7)
+
+@Test func f2BoardUpdatedRebuildsTheSystemMessageForTheNextRequest() async throws {
+    let mock = MockHTTPTransport()
+    let events = EventLog()
+    let frames = F2FrameLog()
+    let provider = makeF2Provider(transport: mock, events: events, frames: frames)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeF2Board(["Alpha task"])
+    )
+    var updated = makeF2Board(["Alpha task"])
+    updated.entries[0] = TaskBoardEntry(
+        taskID: TaskID("task_0"),
+        title: "Alpha task",
+        summary: "All done.",
+        phase: .completed
+    )
+    await provider.boardUpdated(board: updated)
+
+    mock.enqueue(sttResponse("What is left?"))
+    mock.enqueue(f2ChatResponse(content: "Nothing."))
+    mock.enqueue(ttsPCM(milliseconds: 100))
+    _ = try await provider.sendUserAudio(silentPCM(milliseconds: 400))
+
+    let chat = try #require(mock.requests.count >= 2 ? mock.requests[1] : nil)
+    let chatBody = try #require(chat.bodyJSONObject)
+    let sentMessages = (chatBody["messages"] as? [[String: Any]]) ?? []
+    let systemText = try #require(sentMessages.first?["content"] as? String)
+    #expect(systemText.contains("All done."))
+    #expect(!systemText.contains("Summary for Alpha task."))
+}
+
+@Test func f2AnnouncementSpokenAppendsAnAssistantMessageWithTheSpokenText() async throws {
+    let mock = MockHTTPTransport()
+    let events = EventLog()
+    let frames = F2FrameLog()
+    let provider = makeF2Provider(transport: mock, events: events, frames: frames)
+    try await provider.start(
+        sessionID: SessionID("sess_alpha"),
+        segmentID: SegmentID("seg_1"),
+        board: makeF2Board(["Alpha task"])
+    )
+    mock.enqueue(sttResponse("Run the suite"))
+    mock.enqueue(f2ChatResponse(content: "On it."))
+    mock.enqueue(ttsPCM(milliseconds: 100))
+    _ = try await provider.sendUserAudio(silentPCM(milliseconds: 400))
+
+    await provider.announcementSpoken(utteranceID: UtteranceID("utt-9"), text: "The suite passed.", kind: .final)
+
+    mock.enqueue(sttResponse("Nice"))
+    mock.enqueue(f2ChatResponse(content: "Great."))
+    mock.enqueue(ttsPCM(milliseconds: 100))
+    _ = try await provider.sendUserAudio(silentPCM(milliseconds: 400))
+
+    // The second turn's chat request carries the delivered announcement as an
+    // assistant message before its user message (issue #36).
+    let chatRequests = mock.requests.filter { $0.url.absoluteString.hasSuffix("/chat/completions") }
+    let chat = try #require(chatRequests.last)
+    let chatBody = try #require(chat.bodyJSONObject)
+    let sentMessages = (chatBody["messages"] as? [[String: Any]]) ?? []
+    let announcementIndex = try #require(sentMessages.firstIndex {
+        ($0["role"] as? String) == "assistant" && ($0["content"] as? String) == "The suite passed."
+    })
+    let lastUserIndex = try #require(sentMessages.lastIndex { ($0["role"] as? String) == "user" })
+    #expect(announcementIndex < lastUserIndex)
+}
 
 @Test func f2SpeakRunsDirectTtsWithZeroLlmCallsAndNeverTouchesTheConversation() async throws {
     let mock = MockHTTPTransport()

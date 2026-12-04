@@ -56,6 +56,10 @@ private struct ReducerHarness {
     }
 }
 
+private func voiceEnvelope(_ transcript: String, instruction: String? = nil) -> String? {
+    CallPrompts.voiceEnvelope(origin: .voice, transcript: transcript, autonomy: .askBeforeWrite, instruction: instruction)
+}
+
 private func daemonCommandPairs(in effects: [CallEffect]) -> [(turnID: TurnID, command: DaemonCommand)] {
     effects.compactMap { eff in
         if case .daemonCommand(let turnID, let command) = eff { return (turnID, command) }
@@ -266,7 +270,7 @@ private func violations(_ all: [InvariantViolation], _ id: InvariantID) -> [Inva
         #expect(h.state.voice?.heldDispatch != nil)
 
         let rollover = h.step(ts(rolloverMS), .timer(.rolloverDue(segmentID: SegmentID("seg-1"))))
-        #expect(sameCommands(daemonCommandPairs(in: rollover), [(TurnID("turn-1"), .prompt(text: "prepare the launch report"))]))
+        #expect(sameCommands(daemonCommandPairs(in: rollover), [(TurnID("turn-1"), .prompt(text: "prepare the launch report", envelope: voiceEnvelope("prepare the launch report")))]))
         #expect(cancelledTimers(in: rollover).contains(.settleWindow))
         #expect(h.violations.isEmpty)
     }
@@ -301,7 +305,7 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
         #expect(userUtteranceRecords(in: held).first?.disposition == .dispatched(turnID: TurnID("turn-1")))
 
         let settled = h.step(ts(1_400), .timer(.settleWindowElapsed))
-        #expect(sameCommands(daemonCommandPairs(in: settled), [(TurnID("turn-1"), .prompt(text: "summarize the weekly report"))]))
+        #expect(sameCommands(daemonCommandPairs(in: settled), [(TurnID("turn-1"), .prompt(text: "summarize the weekly report", envelope: voiceEnvelope("summarize the weekly report")))]))
         #expect(h.state.voice?.heldDispatch == nil)
         #expect(h.state.session.worker == .running)
         let task = h.state.session.tasks.first
@@ -327,7 +331,7 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
             argumentsJSON: #"{"instruction": "also check the logs"}"#
         )))
         let settled = h.step(ts(3_300), .timer(.settleWindowElapsed))
-        #expect(sameCommands(daemonCommandPairs(in: settled), [(TurnID("turn-2"), .followUp(text: "also check the logs"))]))
+        #expect(sameCommands(daemonCommandPairs(in: settled), [(TurnID("turn-2"), .followUp(text: "also check the logs", envelope: voiceEnvelope("also check the logs")))]))
         #expect(h.state.session.queueSteer.queuedFollowUps == ["also check the logs"])
         #expect(h.state.session.tasks.count == 2)
         #expect(h.violations.isEmpty)
@@ -396,22 +400,92 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
         #expect(daemonCommandPairs(in: held).isEmpty)
 
         let settled = h.step(ts(3_300), .timer(.settleWindowElapsed))
-        #expect(sameCommands(daemonCommandPairs(in: settled), [(TurnID("turn-2"), .steer(text: "focus on the API tests"))]))
+        #expect(sameCommands(daemonCommandPairs(in: settled), [(TurnID("turn-2"), .steer(text: "focus on the API tests", envelope: voiceEnvelope("focus on the API tests")))]))
         #expect(h.state.session.worker == .steerPending)
         #expect(h.state.session.queueSteer.pendingSteer == "focus on the API tests")
         #expect(h.violations.isEmpty)
     }
 
-    @Test func updateTaskPromptsWhenIdle() {
+    @Test func updateTaskWhileIdleCreatesATaskAndPrompts() {
+        var h = ReducerHarness()
+        startVoiceWithSpeech(&h)
+        let held = h.step(ts(200), .foreground(.toolCall(
+            name: "update_task",
+            argumentsJSON: #"{"instruction": "tidy the notes"}"#
+        )))
+        // No task id is burned at hold time (issue #36): the hold targets
+        // nothing, and nothing is allocated while it may still be voided.
+        #expect(h.state.voice?.heldDispatch?.request == .updateTask(taskID: nil, instruction: "tidy the notes"))
+        #expect(h.state.session.tasks.isEmpty)
+        #expect(h.reducer.nextTaskNumber == 1)
+
+        let settled = h.step(ts(1_400), .timer(.settleWindowElapsed))
+        // The envelope carries the model's clear instruction AND the verbatim
+        // transcript it rephrased (PR2).
+        #expect(sameCommands(daemonCommandPairs(in: settled), [(TurnID("turn-1"), .prompt(
+            text: "tidy the notes",
+            envelope: voiceEnvelope("summarize the weekly report", instruction: "tidy the notes")
+        ))]))
+        #expect(h.state.session.worker == .running)
+        // The idle path creates the task at dispatch time (issue #36): the
+        // work shows on the board, and the dispatched turn is attributed to
+        // it in the FIFO.
+        #expect(h.state.session.tasks.count == 1)
+        #expect(h.state.session.tasks.first?.id == TaskID("task-1"))
+        #expect(h.state.session.tasks.first?.origin == .voice(segmentID: SegmentID("seg-1")))
+        #expect(h.state.session.tasks.first?.phase == .created)
+        #expect(h.reducer.dispatchedTurnTasks == [DispatchedTurnTask(turnID: TurnID("turn-1"), taskID: TaskID("task-1"))])
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func updateTaskWhileIdleWithExplicitQueuedTaskUpdatesIt() {
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "run task A")))
+        h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "run task A"}"#
+        )))
+        h.step(ts(1_400), .timer(.settleWindowElapsed))
+        h.step(ts(1_500), .worker(.turnStarted(turnID: TurnID("tA"), wokenBy: .userTurn(turnID: TurnID("turn-1")))))
+        // B is queued as a follow-up while A runs...
+        h.step(ts(2_000), .ui(.composerSubmitted(text: "then run task B")))
+        // ...and A ends: the worker goes idle with B still queued (created).
+        h.step(ts(9_000), .worker(.turnEnded(turnID: TurnID("tA"), finalText: "Task A finished.")))
+        #expect(h.state.session.worker == .idle)
+        #expect(h.state.session.tasks.map(\.phase) == [.completed, .created])
+
+        // An explicit update of the queued task while idle reuses it instead
+        // of minting a second task (issue #36).
+        h.step(ts(10_000), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u2"), transcript: "also tidy the notes for B")))
+        h.step(ts(10_100), .foreground(.toolCall(
+            name: "update_task",
+            argumentsJSON: #"{"task_id": "task-2", "instruction": "also tidy the notes for B"}"#
+        )))
+        let settled = h.step(ts(11_300), .timer(.settleWindowElapsed))
+        #expect(sameCommands(daemonCommandPairs(in: settled), [(TurnID("turn-3"), .prompt(
+            text: "also tidy the notes for B",
+            envelope: voiceEnvelope("also tidy the notes for B")
+        ))]))
+        #expect(h.state.session.tasks.count == 2)
+        #expect(h.reducer.dispatchedTurnTasks.map(\.taskID) == [TaskID("task-2"), TaskID("task-2")])
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func voidedUpdateTaskHoldBurnsNoTaskID() {
         var h = ReducerHarness()
         startVoiceWithSpeech(&h)
         h.step(ts(200), .foreground(.toolCall(
             name: "update_task",
             argumentsJSON: #"{"instruction": "tidy the notes"}"#
         )))
-        let settled = h.step(ts(1_400), .timer(.settleWindowElapsed))
-        #expect(sameCommands(daemonCommandPairs(in: settled), [(TurnID("turn-1"), .prompt(text: "tidy the notes"))]))
-        #expect(h.state.session.worker == .running)
+        // The user resumes speaking inside the settle window: the hold is
+        // voided and no task id was consumed (issue #36).
+        h.step(ts(500), .audio(.speechOnset))
+        #expect(h.state.voice?.heldDispatch == nil)
+        #expect(h.state.session.tasks.isEmpty)
+        #expect(h.reducer.nextTaskNumber == 1)
+        #expect(h.violations.isEmpty)
     }
 
     @Test func updateTaskUsesExplicitTaskIDFromArguments() {
@@ -457,14 +531,19 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
         #expect(h.violations.isEmpty)
     }
 
-    @Test func getStatusAndAskAboutResultNeverCommandTheWorker() {
+    @Test func removedStatusToolsNeverCommandTheWorker() {
+        // `get_status` and `ask_about_result` are gone (issue #36): status is
+        // answered from the live board in the system message. A stale model
+        // calling a removed name changes nothing — no dispatch, no hold, no
+        // timer; the utterance stays unprocessed until the foreground answers
+        // it directly.
         var h = ReducerHarness()
         startVoiceWithSpeech(&h)
         let status = h.step(ts(200), .foreground(.toolCall(name: "get_status", argumentsJSON: "{}")))
         #expect(daemonCommandPairs(in: status).isEmpty)
         #expect(h.state.voice?.heldDispatch == nil)
         #expect(scheduledTimers(in: status, kind: .settleWindow).isEmpty)
-        #expect(userUtteranceRecords(in: status).first?.disposition == .foregroundAnswered)
+        #expect(userUtteranceRecords(in: status).isEmpty)
 
         h.step(ts(300), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u2"), transcript: "did the build pass")))
         let asked = h.step(ts(400), .foreground(.toolCall(
@@ -472,7 +551,7 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
             argumentsJSON: #"{"question": "did the build pass"}"#
         )))
         #expect(daemonCommandPairs(in: asked).isEmpty)
-        #expect(userUtteranceRecords(in: asked).first?.disposition == .foregroundAnswered)
+        #expect(userUtteranceRecords(in: asked).isEmpty)
         #expect(h.violations.isEmpty)
     }
 }
@@ -486,7 +565,7 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
         h.enterVoice(at: ts(0))
         let effects = h.step(ts(100), .ui(.composerSubmitted(text: "Fix the login bug")))
         #expect(foregroundVoiceEffects(in: effects).isEmpty)
-        #expect(sameCommands(daemonCommandPairs(in: effects), [(TurnID("turn-1"), .prompt(text: "Fix the login bug"))]))
+        #expect(sameCommands(daemonCommandPairs(in: effects), [(TurnID("turn-1"), .prompt(text: "Fix the login bug", envelope: nil))]))
         let task = h.state.session.tasks.first
         #expect(task?.origin == .typed)
         #expect(task?.instruction == "Fix the login bug")
@@ -509,7 +588,7 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
         h.enterVoice(at: ts(0))
         h.step(ts(100), .ui(.composerSubmitted(text: "run the suite")))
         let second = h.step(ts(200), .ui(.composerSubmitted(text: "also lint everything")))
-        #expect(sameCommands(daemonCommandPairs(in: second), [(TurnID("turn-2"), .followUp(text: "also lint everything"))]))
+        #expect(sameCommands(daemonCommandPairs(in: second), [(TurnID("turn-2"), .followUp(text: "also lint everything", envelope: nil))]))
         #expect(h.state.session.queueSteer.queuedFollowUps == ["also lint everything"])
         #expect(h.state.session.tasks.count == 2)
     }
@@ -532,7 +611,7 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
         let exited = h.step(ts(300), .ui(.textModeRequested))
         #expect(h.state.session.mode == .text)
         #expect(h.state.voice == nil)
-        #expect(sameCommands(daemonCommandPairs(in: exited), [(TurnID("turn-1"), .prompt(text: "build the site"))]))
+        #expect(sameCommands(daemonCommandPairs(in: exited), [(TurnID("turn-1"), .prompt(text: "build the site", envelope: voiceEnvelope("build the site")))]))
         #expect(cancelledTimers(in: exited).contains(.settleWindow))
         // Flushing a held dispatch is allowed, but never an abort (I13).
         #expect(daemonCommandPairs(in: exited).contains { $0.command == .abort } == false)
@@ -936,7 +1015,7 @@ private func runningTaskWithPendingLiveness(_ h: inout ReducerHarness) {
         )))
         #expect(h.state.voice?.heldDispatch != nil)
         let dropped = h.step(ts(250), .foreground(.disconnected(reason: "network flap")))
-        #expect(sameCommands(daemonCommandPairs(in: dropped), [(TurnID("turn-1"), .prompt(text: "build the site"))]))
+        #expect(sameCommands(daemonCommandPairs(in: dropped), [(TurnID("turn-1"), .prompt(text: "build the site", envelope: voiceEnvelope("build the site")))]))
         #expect(cancelledTimers(in: dropped).contains(.settleWindow))
         #expect(h.violations.isEmpty)
     }
@@ -1231,11 +1310,11 @@ private func check(
     @Test func invariantI7DaemonCommandProvenance() {
         let event = CallEvent.ui(.composerSubmitted(text: "hello"))
         let good = check(.init(), event, .init(), [
-            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "hello"))
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "hello", envelope: nil))
         ])
         #expect(violations(good, .i7).isEmpty)
         let bad = check(.init(), event, .init(), [
-            .daemonCommand(turnID: TurnID(""), command: .prompt(text: "hello"))
+            .daemonCommand(turnID: TurnID(""), command: .prompt(text: "hello", envelope: nil))
         ])
         #expect(violations(bad, .i7).count == 1)
     }
@@ -1307,7 +1386,7 @@ private func check(
         #expect(violations(kept, .i10).count == 1)
 
         let dispatched = check(previous, .audio(.speechOnset), voided, [
-            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "do it"))
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "do it", envelope: nil))
         ])
         #expect(violations(dispatched, .i10).count == 1)
     }
@@ -1317,7 +1396,7 @@ private func check(
         let next = makeCallState(mode: .text)
         #expect(violations(check(.init(), .ui(.composerSubmitted(text: "hi")), next, [
             .stopCapture, .foregroundStop,
-            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "hi"))
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "hi", envelope: nil))
         ]), .i11).isEmpty)
 
         for forbidden in [CallEffect.startCapture, .foregroundStart(
@@ -1337,7 +1416,7 @@ private func check(
     @Test func invariantI12TypedInputNeverTouchesForeground() {
         let event = CallEvent.ui(.composerSubmitted(text: "hello"))
         let good = check(.init(), event, .init(), [
-            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "hello"))
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "hello", envelope: nil))
         ])
         #expect(violations(good, .i12).isEmpty)
         let bad = check(.init(), event, .init(), [
@@ -1351,7 +1430,7 @@ private func check(
     @Test func invariantI13CleanModeSwitch() {
         #expect(violations(check(.init(), .ui(.voiceModeRequested), .init(), [.startCapture]), .i13).isEmpty)
         #expect(violations(check(.init(), .ui(.voiceModeRequested), .init(), [
-            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "x"))
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "x", envelope: nil))
         ]), .i13).count == 1)
 
         #expect(violations(check(.init(), .ui(.textModeRequested), .init(), [.foregroundStop]), .i13).isEmpty)
@@ -1370,10 +1449,10 @@ private func check(
             voice: makeVoiceState(held: held)
         )
         #expect(violations(check(previous, .ui(.textModeRequested), .init(), [
-            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "do it"))
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "do it", envelope: nil))
         ]), .i13).isEmpty)
         #expect(violations(check(previous, .ui(.textModeRequested), .init(), [
-            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "do it")),
+            .daemonCommand(turnID: TurnID("turn-1"), command: .prompt(text: "do it", envelope: nil)),
             .daemonCommand(turnID: TurnID("turn-2"), command: .abort),
         ]), .i13).count == 1)
     }
@@ -1476,6 +1555,238 @@ private func check(
         h.step(ts(2_300), .audio(.playbackDrained(utteranceID: UtteranceID("utt-1"))))
         h.exitVoice(at: ts(10_000))
         #expect(h.state.session.mode == .text)
+        #expect(h.violations.isEmpty)
+    }
+}
+
+// MARK: - Foreground <-> worker contract (issue #36)
+
+@Suite struct ReducerWorkerContractTests {
+
+    // MARK: Item 1 — the voice envelope on voice-origin commands
+
+    @Test func voiceStartTaskPromptCarriesTheEnvelopeWithHeardAndSoftGate() {
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "compile the report")))
+        h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "Compile the weekly report."}"#
+        )))
+        let settled = h.step(ts(1_400), .timer(.settleWindowElapsed))
+        let commands = daemonCommandPairs(in: settled)
+        #expect(commands.count == 1)
+        guard case .prompt(_, let envelope) = commands[0].command else {
+            Issue.record("expected a prompt command")
+            return
+        }
+        #expect(envelope != nil)
+        // The write soft-gate lives in the envelope now, not the foreground
+        // prompt (issue #36).
+        #expect(envelope?.contains("ask before writing files") == true)
+        // The clear instruction is included when it differs from the
+        // transcript...
+        #expect(envelope?.contains("Compile the weekly report.") == true)
+        // ...followed by the verbatim Heard marker.
+        #expect(envelope?.contains(#"Heard: "compile the report""#) == true)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func envelopeOmitsHeardWhenTheTranscriptIsEmpty() {
+        // F1 spoken turns today: the server hears the audio item, so the local
+        // transcript is empty (issue #36).
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "")))
+        h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "compile the report"}"#
+        )))
+        let settled = h.step(ts(1_400), .timer(.settleWindowElapsed))
+        let commands = daemonCommandPairs(in: settled)
+        guard case .prompt(_, let envelope) = commands.first?.command else {
+            Issue.record("expected a prompt command")
+            return
+        }
+        #expect(envelope != nil)
+        #expect(envelope?.contains("Heard:") == false)
+        // The instruction differs from the (empty) transcript, so it is the
+        // only thing after the one-line envelope.
+        #expect(envelope == CallPrompts.envelopeLine(autonomy: .askBeforeWrite)
+            + "\n\n" + "compile the report" + "\n\n")
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func envelopeInstructionIsOmittedWhenItMatchesTheTranscript() {
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "compile the report")))
+        h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "compile the report"}"#
+        )))
+        let settled = h.step(ts(1_400), .timer(.settleWindowElapsed))
+        let commands = daemonCommandPairs(in: settled)
+        guard case .prompt(_, let envelope) = commands.first?.command else {
+            Issue.record("expected a prompt command")
+            return
+        }
+        #expect(envelope == CallPrompts.envelopeLine(autonomy: .askBeforeWrite)
+            + "\n\n" + #"Heard: "compile the report""#)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func fullAutonomyDropsTheSoftGateHintFromTheEnvelope() {
+        var h = ReducerHarness()
+        h.reducer.autonomyLevel = .full
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "compile the report")))
+        h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "compile the report"}"#
+        )))
+        let settled = h.step(ts(1_400), .timer(.settleWindowElapsed))
+        let commands = daemonCommandPairs(in: settled)
+        guard case .prompt(_, let envelope) = commands.first?.command else {
+            Issue.record("expected a prompt command")
+            return
+        }
+        #expect(envelope == CallPrompts.envelopeLine(autonomy: .full)
+            + "\n\n" + #"Heard: "compile the report""#)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func voiceSteerCarriesTheEnvelopeToo() {
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "run the migration")))
+        h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "run the migration"}"#
+        )))
+        h.step(ts(1_400), .timer(.settleWindowElapsed))
+        h.step(ts(1_500), .worker(.turnStarted(turnID: TurnID("t1"), wokenBy: .userTurn(turnID: TurnID("turn-1")))))
+        h.step(ts(2_000), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u2"), transcript: "focus on the API tests")))
+        h.step(ts(2_100), .foreground(.toolCall(
+            name: "update_task",
+            argumentsJSON: #"{"instruction": "focus on the API tests"}"#
+        )))
+        let settled = h.step(ts(3_300), .timer(.settleWindowElapsed))
+        let commands = daemonCommandPairs(in: settled)
+        #expect(commands.count == 1)
+        guard case .steer(_, let envelope) = commands[0].command else {
+            Issue.record("expected a steer command")
+            return
+        }
+        #expect(envelope == CallPrompts.envelopeLine(autonomy: .askBeforeWrite)
+            + "\n\n" + #"Heard: "focus on the API tests""#)
+        // A steer redirects the running turn: nothing new enters the FIFO
+        // (A's entry was already popped by its turnStarted).
+        #expect(h.reducer.dispatchedTurnTasks.isEmpty)
+        #expect(h.violations.isEmpty)
+    }
+
+    // MARK: Item 3 — task attribution
+
+    /// The standard two-task setup: A dispatched and running, B dispatched as a
+    /// queued follow-up whose daemon turn has not started yet.
+    private func runningTaskWithQueuedFollowUp(_ h: inout ReducerHarness) {
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "run task A")))
+        h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "run task A"}"#
+        )))
+        h.step(ts(1_400), .timer(.settleWindowElapsed))
+        // A's daemon turn starts: the FIFO pops and A goes running.
+        h.step(ts(1_500), .worker(.turnStarted(turnID: TurnID("tA"), wokenBy: .userTurn(turnID: TurnID("turn-1")))))
+        // B is dispatched while A runs: a queued follow-up, still `.created`.
+        h.step(ts(2_000), .ui(.composerSubmitted(text: "then run task B")))
+        #expect(h.state.session.tasks.map(\.phase) == [.running, .created])
+    }
+
+    @Test func aRunningWithBQueuedAsEndCompletesOnlyA() {
+        var h = ReducerHarness()
+        runningTaskWithQueuedFollowUp(&h)
+
+        // A's turn ends: A completes, B stays queued for its own turn.
+        h.step(ts(9_000), .worker(.turnEnded(turnID: TurnID("tA"), finalText: "Task A finished.")))
+        #expect(h.state.session.tasks.map(\.phase) == [.completed, .created])
+        #expect(h.state.session.worker == .idle)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func finalWithAQueuedFollowUpIsClassifiedAsFinal() {
+        var h = ReducerHarness()
+        runningTaskWithQueuedFollowUp(&h)
+        // B is still queued when A ends: A's completion must distill as a
+        // durable final, not a milestone demoted by B's existence (issue #36).
+        h.step(ts(9_000), .worker(.turnEnded(turnID: TurnID("tA"), finalText: "Task A finished.")))
+        #expect(h.state.voice?.speechQueue.announcements.count == 1)
+        #expect(h.state.voice?.speechQueue.announcements.first?.kind == .final)
+        // Worker-derived announcements carry the attributed task id.
+        #expect(h.state.voice?.speechQueue.announcements.first?.taskID == TaskID("task-1"))
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func heartbeatTurnChangesNoTask() {
+        var h = ReducerHarness()
+        runningTaskWithQueuedFollowUp(&h)
+
+        // A standing heartbeat starts and ends between the two task turns:
+        // neither phase nor attribution may move.
+        h.step(ts(3_000), .worker(.turnStarted(
+            turnID: TurnID("thb"),
+            wokenBy: .unsolicited(trigger: "heartbeat:standing")
+        )))
+        #expect(h.state.session.tasks.map(\.phase) == [.running, .created])
+        h.step(ts(3_500), .worker(.turnEnded(turnID: TurnID("thb"), finalText: "Heartbeat fired.")))
+        #expect(h.state.session.tasks.map(\.phase) == [.running, .created])
+        // The heartbeat consumed no FIFO slot: B's own turn still claims B.
+        h.step(ts(4_000), .worker(.turnStarted(turnID: TurnID("tB"), wokenBy: .userTurn(turnID: TurnID("turn-2")))))
+        #expect(h.state.session.tasks.map(\.phase) == [.running, .running])
+        h.step(ts(9_000), .worker(.turnEnded(turnID: TurnID("tA"), finalText: "Task A finished.")))
+        h.step(ts(10_000), .worker(.turnEnded(turnID: TurnID("tB"), finalText: "Task B finished.")))
+        #expect(h.state.session.tasks.map(\.phase) == [.completed, .completed])
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func replayedUserTurnStartPopsNothingTwice() {
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "run task A")))
+        h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "run task A"}"#
+        )))
+        h.step(ts(1_400), .timer(.settleWindowElapsed))
+        h.step(ts(1_500), .worker(.turnStarted(turnID: TurnID("tA"), wokenBy: .userTurn(turnID: TurnID("turn-1")))))
+        #expect(h.reducer.dispatchedTurnTasks.isEmpty)
+        // The reconnect replays the same turnStarted: no second pop, no phase
+        // change (I8).
+        h.step(ts(1_600), .worker(.turnStarted(turnID: TurnID("tA"), wokenBy: .userTurn(turnID: TurnID("turn-1")))))
+        #expect(h.reducer.dispatchedTurnTasks.isEmpty)
+        #expect(h.state.session.tasks.first?.phase == .running)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func cancelVoidsQueuedAnnouncementsAndAbortsQueuedTasks() {
+        var h = ReducerHarness()
+        runningTaskWithQueuedFollowUp(&h)
+        // A pending announcement attributed to the running task.
+        h.step(ts(3_000), .timer(.livenessBeat))
+        #expect(h.state.voice?.speechQueue.announcements.count == 1)
+        #expect(h.state.voice?.speechQueue.announcements.first?.taskID == TaskID("task-1"))
+
+        // Stop: the running task AND the queued follow-up die (the daemon
+        // queue was cleared), and the queued announcement is voided.
+        h.step(ts(3_500), .ui(.stopPressed))
+        #expect(h.state.session.worker == .aborting)
+        #expect(h.state.voice?.speechQueue.announcements.first?.delivery == .notSpoken)
+        h.step(ts(3_600), .worker(.turnEnded(turnID: TurnID("tA"), finalText: "")))
+        #expect(h.state.session.tasks.map(\.phase) == [.aborted, .aborted])
+        let granted = h.step(ts(30_000), .timer(.openFloorElapsed))
+        #expect(speakEffects(in: granted).isEmpty)
         #expect(h.violations.isEmpty)
     }
 }

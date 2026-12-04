@@ -43,6 +43,10 @@ private struct PTTHarness {
     }
 }
 
+private func voiceEnvelope(_ transcript: String, instruction: String? = nil) -> String? {
+    CallPrompts.voiceEnvelope(origin: .voice, transcript: transcript, autonomy: .askBeforeWrite, instruction: instruction)
+}
+
 private func cancelledTimers(in effects: [CallEffect]) -> [TimerKind] {
     effects.compactMap { eff in
         if case .cancelTimer(let kind) = eff { return kind }
@@ -71,6 +75,13 @@ private func containsCancelForegroundTurn(_ effects: [CallEffect]) -> Bool {
     }
 }
 
+private func speakEffects(in effects: [CallEffect]) -> [(utteranceID: UtteranceID, text: String, kind: UtteranceKind)] {
+    effects.compactMap { eff in
+        if case .speak(let utteranceID, let text, let kind) = eff { return (utteranceID, text, kind) }
+        return nil
+    }
+}
+
 private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
     effects.compactMap { eff in
         if case .daemonCommand(_, let command) = eff { return command }
@@ -94,7 +105,7 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
         h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "hello")))
         #expect(h.state.voice?.floor == .thinking)
 
-        let effects = h.step(ts(300), .ui(.pushToTalkPressed))
+        let effects = h.step(ts(300), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         // The in-flight turn is cancelled outright and its reply truncated —
         // the old turn's answer must never play over the user.
         #expect(containsCancelForegroundTurn(effects))
@@ -110,7 +121,7 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
         var h = PTTHarness()
         h.enterVoice(at: ts(0))
         h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "hello")))
-        h.step(ts(300), .ui(.pushToTalkPressed))
+        h.step(ts(300), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         #expect(h.state.voice?.floor == .user)
 
         // The cancelled turn's reply arrives late: rejected with a truncate,
@@ -137,7 +148,7 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
         h.step(ts(100), .audio(.speechOnset))
         h.step(ts(200), .audio(.speechEnded))
         #expect(h.state.voice?.floor == .thinking)
-        let effects = h.step(ts(300), .ui(.pushToTalkPressed))
+        let effects = h.step(ts(300), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         #expect(containsCancelForegroundTurn(effects))
         #expect(truncates(in: effects).isEmpty, "no utterance id to truncate yet")
         #expect(h.state.voice?.floor == .user)
@@ -170,7 +181,7 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
         // The press lands in the SILENT phase (no agentSpeechStarted, no
         // audio): the grant is interrupted exactly like a confirmed barge-in
         // (issue #34: decided from the Floor, not a controller projection).
-        let effects = h.step(ts(2_100), .ui(.pushToTalkPressed))
+        let effects = h.step(ts(2_100), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         #expect(flushes(in: effects) == [uttID])
         #expect(truncates(in: effects) == [uttID])
         #expect(containsCancelForegroundTurn(effects))
@@ -195,11 +206,91 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
         #expect(h.state.voice?.floor == .agent(utteranceID: uttID, kind: .final))
         #expect(h.reducer.audioStartedUtteranceID == uttID)
 
-        let effects = h.step(ts(2_600), .ui(.pushToTalkPressed))
+        let effects = h.step(ts(2_600), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         #expect(flushes(in: effects) == [uttID])
         #expect(truncates(in: effects) == [uttID])
         #expect(h.state.voice?.floor == .user)
         #expect(h.reducer.audioStartedUtteranceID == nil)
+        #expect(h.violations.isEmpty)
+    }
+
+    // MARK: No re-offer after an explicit press with >1 s played (issue #36)
+
+    @Test func pressAfterMoreThanOneSecondOfAFinalNeverReoffers() {
+        var h = PTTHarness()
+        h.enterVoice(at: ts(0))
+        let uttID = grantSilentAnnouncement(&h)
+        h.step(ts(2_050), .foreground(.agentSpeechStarted(utteranceID: uttID, kind: .final)))
+        #expect(h.reducer.audioStartedUtteranceID == uttID)
+
+        // 1.5 s of the final actually played, then an explicit press: the user
+        // heard enough — the final is partial and NEVER re-offered.
+        let effects = h.step(ts(4_000), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: 1_500)))
+        #expect(flushes(in: effects) == [uttID])
+        #expect(truncates(in: effects) == [uttID])
+        #expect(h.state.voice?.floor == .user)
+        let announcement = h.state.voice?.speechQueue.announcements.first { $0.id == uttID }
+        #expect(announcement?.delivery == .partial)
+
+        // The floor reopens and stays open: no reminder is ever granted.
+        h.step(ts(4_100), .ui(.pushToTalkReleased))
+        let granted = h.step(ts(30_000), .timer(.openFloorElapsed))
+        #expect(speakEffects(in: granted).isEmpty)
+        #expect(h.state.voice?.floor == .open)
+        #expect(h.state.voice?.speechQueue.announcements.first?.delivery == .partial)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func pressWithinOneSecondOfAFinalStillReoffersTheReminder() {
+        var h = PTTHarness()
+        h.enterVoice(at: ts(0))
+        let uttID = grantSilentAnnouncement(&h)
+        h.step(ts(2_050), .foreground(.agentSpeechStarted(utteranceID: uttID, kind: .final)))
+
+        // 0.4 s played: too little to have heard the gist — the concise
+        // reminder is re-offered once the floor reopens (A4).
+        h.step(ts(2_500), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: 400)))
+        #expect(h.state.voice?.speechQueue.announcements.first?.delivery == .partial)
+        h.step(ts(2_600), .ui(.pushToTalkReleased))
+        let granted = h.step(ts(30_000), .timer(.openFloorElapsed))
+        let speaks = speakEffects(in: granted)
+        #expect(speaks.map(\.utteranceID) == [uttID])
+        #expect(speaks.first?.text == "The build finished.")
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func pressWithUnknownPlayedPositionStillReoffers() {
+        // No live playback side (typed runs): the played position is unknown,
+        // so the interrupt keeps the A4 re-offer behavior.
+        var h = PTTHarness()
+        h.enterVoice(at: ts(0))
+        let uttID = grantSilentAnnouncement(&h)
+        h.step(ts(2_050), .foreground(.agentSpeechStarted(utteranceID: uttID, kind: .final)))
+        h.step(ts(4_000), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
+        #expect(h.state.voice?.speechQueue.announcements.first?.delivery == .partial)
+        h.step(ts(4_100), .ui(.pushToTalkReleased))
+        let granted = h.step(ts(30_000), .timer(.openFloorElapsed))
+        #expect(speakEffects(in: granted).map(\.utteranceID) == [uttID])
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func reofferedReminderInterruptedLateIsNeverReofferedAgain() {
+        var h = PTTHarness()
+        h.enterVoice(at: ts(0))
+        let uttID = grantSilentAnnouncement(&h)
+        h.step(ts(2_050), .foreground(.agentSpeechStarted(utteranceID: uttID, kind: .final)))
+        // First press: little played, reminder re-offered.
+        h.step(ts(2_500), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: 400)))
+        h.step(ts(2_600), .ui(.pushToTalkReleased))
+        let granted = h.step(ts(30_000), .timer(.openFloorElapsed))
+        #expect(speakEffects(in: granted).map(\.utteranceID) == [uttID])
+        // The reminder plays, then a second press lands after >1 s of it.
+        h.step(ts(30_100), .foreground(.agentSpeechStarted(utteranceID: uttID, kind: .final)))
+        h.step(ts(32_000), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: 2_000)))
+        #expect(h.state.voice?.speechQueue.announcements.first?.delivery == .partial)
+        h.step(ts(32_100), .ui(.pushToTalkReleased))
+        let regranted = h.step(ts(60_000), .timer(.openFloorElapsed))
+        #expect(speakEffects(in: regranted).isEmpty)
         #expect(h.violations.isEmpty)
     }
 
@@ -212,13 +303,13 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
         // the previous hold).
         var h = PTTHarness()
         h.enterVoice(at: ts(0))
-        var effects = h.step(ts(100), .ui(.pushToTalkPressed))
+        var effects = h.step(ts(100), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         #expect(containsCancelForegroundTurn(effects))
         #expect(truncates(in: effects).isEmpty)
         #expect(h.state.voice?.floor == .user)
         // A second press from another source while already holding: no-op
         // beyond the (harmless) cancel effect.
-        effects = h.step(ts(150), .ui(.pushToTalkPressed))
+        effects = h.step(ts(150), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         #expect(containsCancelForegroundTurn(effects))
         #expect(h.state.voice?.floor == .user)
         #expect(h.violations.isEmpty)
@@ -233,7 +324,7 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
 
         // A press inside the 1.2 s settle window is the user talking again:
         // the held dispatch is voided, never dispatched (I10).
-        let effects = h.step(ts(300), .ui(.pushToTalkPressed))
+        let effects = h.step(ts(300), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         #expect(h.state.voice?.heldDispatch == nil)
         #expect(cancelledTimers(in: effects).contains(.settleWindow))
         #expect(plainDaemonCommands(in: effects).isEmpty)
@@ -249,7 +340,7 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
         // A queued announcement exists (interrupted by the press, re-offered
         // as partial): the release must re-arm the open-floor pacing for it.
         let uttID = grantSilentAnnouncement(&h)
-        h.step(ts(2_100), .ui(.pushToTalkPressed))
+        h.step(ts(2_100), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         #expect(h.state.voice?.floor == .user)
         _ = uttID
 
@@ -285,7 +376,7 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
     @Test func releaseWithoutOpenFloorSchedulesNothingWhenQueueIsEmpty() {
         var h = PTTHarness()
         h.enterVoice(at: ts(0))
-        h.step(ts(100), .ui(.pushToTalkPressed))
+        h.step(ts(100), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         let effects = h.step(ts(500), .ui(.pushToTalkReleased))
         #expect(h.state.voice?.floor == .open)
         #expect(!effects.contains { eff in
@@ -299,7 +390,7 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
 
     @Test func pressAndReleaseAreNoOpsOutsideVoiceMode() {
         var h = PTTHarness()
-        let press = h.step(ts(0), .ui(.pushToTalkPressed))
+        let press = h.step(ts(0), .ui(.pushToTalkPressed(interruptPlayedMilliseconds: nil)))
         #expect(press.isEmpty)
         #expect(h.state.voice == nil)
         h.enterVoice(at: ts(100))
@@ -364,7 +455,7 @@ private func scheduledTimers(in effects: [CallEffect], kind: TimerKind) -> [Time
 
         // The elapsed event at the very same instant dispatches at once.
         let dispatched = h.step(ts(200), .timer(.settleWindowElapsed))
-        #expect(plainDaemonCommands(in: dispatched) == [.prompt(text: "run tests")])
+        #expect(plainDaemonCommands(in: dispatched) == [.prompt(text: "run tests", envelope: voiceEnvelope("run tests"))])
         #expect(h.state.voice?.heldDispatch == nil)
         #expect(h.violations.isEmpty)
     }
