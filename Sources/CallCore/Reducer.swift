@@ -621,6 +621,11 @@ public struct CallReducer: Equatable, Sendable, Codable {
         case .agentSpeechDelta:
             break
 
+        case .chatFirstToken:
+            // Observational latency signal (issue #35 part 2): the first
+            // streamed chunk of the turn's chat reply; no state change.
+            break
+
         case .chatCompleted:
             // Observational latency signal (issue #35): the chat stage of the
             // turn is done; no state change.

@@ -109,7 +109,9 @@ final class MockTypedForeground: TypedSpeechForegroundVoice, @unchecked Sendable
         channel.send(.userSpeechFinal(utteranceID: utteranceID, transcript: text))
         switch style {
         case .toolAndAck(let tool):
-            // The chat stage completed before the speech (issue #35 stamps).
+            // The chat stage streamed and completed before the speech (issue
+            // #35 stamps, part 2 adds the first-token stage).
+            channel.send(.chatFirstToken(utteranceID: utteranceID))
             channel.send(.chatCompleted(utteranceID: utteranceID))
             channel.send(.agentSpeechStarted(utteranceID: utteranceID, kind: .smallTalk))
             channel.send(.agentSpeechDelta(utteranceID: utteranceID, text: "On it."))
@@ -569,6 +571,7 @@ struct VoiceModeControllerTests {
         let turnStamps = stamps.filter { $0.utteranceID == UtteranceID("typed_1") }
         let kinds = Set(turnStamps.map(\.kind))
         #expect(kinds.contains(.speechEndToSTTDone), "speech end -> STT stamp recorded")
+        #expect(kinds.contains(.sttDoneToChatFirstToken), "STT -> chat first token stamp recorded")
         #expect(kinds.contains(.sttDoneToChatDone), "STT -> chat stamp recorded")
         #expect(kinds.contains(.chatDoneToTTSFirstByte), "chat -> TTS stamp recorded")
         for stamp in turnStamps {

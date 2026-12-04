@@ -121,17 +121,39 @@ private func f2WaitUntil(
 final class F2FrameLog: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [F2AudioDelta] = []
+    private var waiters: [(Int, CheckedContinuation<Int, Never>)] = []
 
     func append(_ frame: F2AudioDelta) {
         lock.lock()
-        defer { lock.unlock() }
         items.append(frame)
+        let ready = waiters.filter { $0.0 <= items.count }
+        waiters.removeAll { $0.0 <= items.count }
+        let count = items.count
+        lock.unlock()
+        for (_, continuation) in ready {
+            continuation.resume(returning: count)
+        }
     }
 
     var all: [F2AudioDelta] {
         lock.lock()
         defer { lock.unlock() }
         return items
+    }
+
+    /// Deterministically waits until at least `minimum` frames were appended.
+    func awaitCount(_ minimum: Int) async -> Int {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Int, Never>) in
+            lock.lock()
+            if items.count >= minimum {
+                let count = items.count
+                lock.unlock()
+                continuation.resume(returning: count)
+            } else {
+                waiters.append((minimum, continuation))
+                lock.unlock()
+            }
+        }
     }
 }
 
@@ -181,12 +203,15 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     #expect(events.all == [
         .connected(providerID: "f2-http"),
         .userSpeechFinal(utteranceID: UtteranceID("spoken_1"), transcript: "Please build the demo page."),
+        .chatFirstToken(utteranceID: UtteranceID("spoken_1")),
         .chatCompleted(utteranceID: UtteranceID("spoken_1")),
+        // The tool call is dispatched the moment the reply is complete
+        // (issue #35 part 2), while the acknowledgement still streams.
+        .toolCall(name: "start_task", argumentsJSON: #"{"instruction":"Build the demo page.","title":"Demo"}"#),
+        .toolResult(name: "start_task", status: "dispatched"),
         .agentSpeechStarted(utteranceID: UtteranceID("spoken_1"), kind: .smallTalk),
         .agentSpeechDelta(utteranceID: UtteranceID("spoken_1"), text: LocalSpokenText.english),
         .agentSpeechEnded(utteranceID: UtteranceID("spoken_1")),
-        .toolCall(name: "start_task", argumentsJSON: #"{"instruction":"Build the demo page.","title":"Demo"}"#),
-        .toolResult(name: "start_task", status: "dispatched"),
         .turnFinished(utteranceID: UtteranceID("spoken_1"), spoke: true),
     ])
 
@@ -213,6 +238,7 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     #expect(chat.url == URL(string: "https://api.example.com/v1/chat/completions")!)
     let chatBody = try #require(chat.bodyJSONObject)
     #expect((chatBody["model"] as? String) == "/chat/completions-test-model")
+    #expect((chatBody["stream"] as? Bool) == true, "the chat request is streamed (issue #35 part 2)")
     let toolNames = ((chatBody["tools"] as? [[String: Any]]) ?? []).compactMap {
         (($0["function"] as? [String: Any])?["name"] as? String)
     }
@@ -648,12 +674,13 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     #expect(events.all == [
         .connected(providerID: "f2-http"),
         .userSpeechFinal(utteranceID: UtteranceID("typed_1"), transcript: "Please build the demo page."),
+        .chatFirstToken(utteranceID: UtteranceID("typed_1")),
         .chatCompleted(utteranceID: UtteranceID("typed_1")),
+        .toolCall(name: "start_task", argumentsJSON: #"{"instruction":"Build the demo page."}"#),
+        .toolResult(name: "start_task", status: "dispatched"),
         .agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk),
         .agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: "Starting the demo page now."),
         .agentSpeechEnded(utteranceID: UtteranceID("typed_1")),
-        .toolCall(name: "start_task", argumentsJSON: #"{"instruction":"Build the demo page."}"#),
-        .toolResult(name: "start_task", status: "dispatched"),
         .turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true),
     ])
     // One chat round only (issue #35): chat + TTS, nothing else.
@@ -842,14 +869,14 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
     // MARK: The PR-A checklist line: press during .thinking keeps the F2
     // history valid (no tool message separated from its tool_calls).
 
-    @Test func cancelDuringTTSClosesTheHistoryWithMissingToolResults() async throws {
+    @Test func cancelDuringTTSClosesTheHistoryWithDispatchedToolResults() async throws {
         let mock = MockHTTPTransport()
         let events = EventLog()
         let provider = try await makeStartedProvider(transport: mock, events: events)
 
         // Round 1 answers with content AND a tool call; the acknowledgement
-        // TTS hangs — the exact window between the assistant `tool_calls`
-        // message and the tool results (issue #34).
+        // TTS hangs. The tool results append synchronously with the assistant
+        // message (issue #35 part 2), so by now the history is already closed.
         mock.enqueue(sttResponse("Please build the demo page."))
         mock.enqueue(f2ChatToolResponse(
             id: "call_1",
@@ -871,8 +898,9 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
         #expect(turnFinishedEvents(events) == [UtteranceID("spoken_1")])
         #expect(events.all.filter { if case .agentSpeechStarted = $0 { return true }; return false }.isEmpty)
 
-        // A follow-up turn stays valid: its request shows the cancelled
-        // turn's tool result appended synchronously (no dangling tool_calls).
+        // A follow-up turn stays valid: the cancelled turn's tool result is
+        // already in the history (no dangling tool_calls, issue #34), and the
+        // unheard acknowledgement never leaked into it (issue #35 part 2).
         mock.enqueue(f2ChatResponse(content: "All set."))
         mock.enqueue(ttsPCM(milliseconds: 100))
         try await provider.submitTypedUtterance("What is the status?")
@@ -881,7 +909,10 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
         let cancelledToolMessages = histories[1].filter { ($0["role"] as? String) == "tool" }
         #expect(cancelledToolMessages.count == 1)
         #expect((cancelledToolMessages.first?["tool_call_id"] as? String) == "call_1")
-        #expect((cancelledToolMessages.first?["content"] as? String)?.contains("cancelled") == true)
+        #expect((cancelledToolMessages.first?["content"] as? String)?.contains("dispatched") == true)
+        let cancelledAssistant = histories[1].first { ($0["role"] as? String) == "assistant" }
+        #expect((cancelledAssistant?["content"] as? String)?.contains("[interrupted]") == true,
+                "the unheard acknowledgement is trimmed to the heard prefix")
         for history in histories {
             #expect(historyIsWellFormed(history), "no tool message separated from its tool_calls")
         }
@@ -973,5 +1004,578 @@ private func wavPayload(of request: HTTPRequest) -> Data? {
         await turn.value
 
         #expect(turnFinishedEvents(events) == [UtteranceID("spoken_1")])
+    }
+}
+
+
+// MARK: - Streaming chat + TTS (issue #35 part 2)
+
+@Suite struct F2StreamingTests {
+
+    private func makeStartedProvider(
+        transport: MockHTTPTransport,
+        events: EventLog,
+        frames: F2FrameLog? = nil,
+        played: PlayedMillisecondsBox? = nil
+    ) async throws -> F2HTTPVoiceProvider {
+        var audioSink: (@Sendable (F2AudioDelta) -> Void)?
+        if let frames {
+            let log = frames
+            audioSink = { log.append($0) }
+        }
+        var playedQuery: (@Sendable (UtteranceID) -> Double)?
+        if let played {
+            let box = played
+            playedQuery = { _ in box.value }
+        }
+        let provider = F2HTTPVoiceProvider(
+            configuration: f2Configuration(),
+            transport: transport,
+            onEvent: { events.append($0) },
+            onAudioDelta: audioSink,
+            playedAudioMilliseconds: playedQuery
+        )
+        try await provider.start(
+            sessionID: SessionID("sess_alpha"),
+            segmentID: SegmentID("seg_1"),
+            board: TaskBoard()
+        )
+        return provider
+    }
+
+    // MARK: Scripted SSE wire helpers
+
+    /// One SSE `data:` event carrying a Chat Completions delta.
+    private func sseDelta(content: String? = nil, toolCall: [String: Any]? = nil) -> Data {
+        var delta: [String: Any] = [:]
+        if let content {
+            delta["content"] = content
+        }
+        if let toolCall {
+            delta["tool_calls"] = [toolCall]
+        }
+        let json = try! JSONSerialization.data(
+            withJSONObject: ["choices": [["delta": delta]]],
+            options: [.sortedKeys]
+        )
+        return Data("data: ".utf8) + json + Data("\n\n".utf8)
+    }
+
+    private func sseDone() -> Data {
+        Data("data: [DONE]\n\n".utf8)
+    }
+
+    private func sseComment() -> Data {
+        Data(": keep-alive\n\n".utf8)
+    }
+
+    /// The `input` text of one recorded `/audio/speech` request.
+    private func ttsInput(of request: HTTPRequest) -> String? {
+        request.bodyJSONObject?["input"] as? String
+    }
+
+    private func ttsRequests(_ mock: MockHTTPTransport) -> [HTTPRequest] {
+        mock.requests.filter { $0.url.absoluteString.hasSuffix("/audio/speech") }
+    }
+
+    // MARK: The sentence-1 cut
+
+    @Test func firstSentenceIsCutAndSpokenWhileTheChatStillStreams() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events, frames: frames)
+
+        let sentence = "Alright, I will start the build now."
+        let rest = "The page will be up in a minute."
+        // The chat parks after the sentence completes (chunks 2+ gated), so
+        // the cut and sentence-1 audio are observable mid-stream.
+        mock.enqueueStreamChunks([
+            sseDelta(content: "Alright, I will s"),
+            sseDelta(content: "tart the build now."),
+            sseDelta(content: " " + rest),
+            sseDone(),
+        ], gatingFromIndex: 2)
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 200)])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 150)])
+
+        let turn = Task { try await provider.submitTypedUtterance("Please build the demo page.") }
+
+        // Sentence 1's audio started BEFORE the chat completed.
+        _ = await events.awaitCount(minimum: 1) { event in
+            if case .agentSpeechStarted = event { return true }
+            return false
+        }
+        #expect(!events.all.contains(.chatCompleted(utteranceID: UtteranceID("typed_1"))),
+                "sentence 1 speaks while the chat still streams")
+        // Exactly two requests so far: chat + sentence-1 TTS. The remainder's
+        // request only fires when the chat ends.
+        #expect(mock.requests.count == 2)
+        #expect(ttsRequests(mock).count == 1)
+        #expect(ttsInput(of: ttsRequests(mock)[0]) == sentence)
+        // Sentence 1's audio (200 ms) already flowed: two 100 ms frames.
+        _ = await frames.awaitCount(2)
+
+        mock.releaseGatedChunk()
+        try await turn.value
+
+        // The remainder went out as ONE second request, after the chat ended.
+        #expect(ttsRequests(mock).count == 2)
+        #expect(ttsInput(of: ttsRequests(mock)[1]) == rest)
+        // Ordered playback under one utterance id: sentence 1's frames first.
+        #expect(frames.all.map(\.milliseconds) == [100, 100, 100, 50])
+        #expect(frames.all.map(\.utteranceID).allSatisfy { $0 == UtteranceID("typed_1") })
+        // One speech triplet for the whole reply: two cumulative deltas.
+        #expect(events.all == [
+            .connected(providerID: "f2-http"),
+            .userSpeechFinal(utteranceID: UtteranceID("typed_1"), transcript: "Please build the demo page."),
+            .chatFirstToken(utteranceID: UtteranceID("typed_1")),
+            .agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk),
+            .agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: sentence),
+            .chatCompleted(utteranceID: UtteranceID("typed_1")),
+            .agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: sentence + " " + rest),
+            .agentSpeechEnded(utteranceID: UtteranceID("typed_1")),
+            .turnFinished(utteranceID: UtteranceID("typed_1"), spoke: true),
+        ])
+    }
+
+    @Test func shortReplyWithoutABoundaryUsesOneTtsRequest() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events, frames: frames)
+
+        mock.enqueueStreamChunks([sseDelta(content: "Ok."), sseDone()])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 100)])
+
+        try await provider.submitTypedUtterance("Are you there?")
+
+        // "Ok." is below the minimum cut length: no early request, one total.
+        #expect(ttsRequests(mock).count == 1)
+        #expect(ttsInput(of: ttsRequests(mock)[0]) == "Ok.")
+        #expect(frames.all.map(\.milliseconds) == [100])
+    }
+
+    @Test func cjkSentenceEndCutsToo() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events, frames: frames)
+
+        mock.enqueueStreamChunks([
+            sseDelta(content: "好的，我明白了。"),
+            sseDelta(content: "接下来我开始处理。"),
+            sseDone(),
+        ])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 100)])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 100)])
+
+        try await provider.submitTypedUtterance("帮我处理一下。")
+
+        #expect(ttsRequests(mock).count == 2)
+        #expect(ttsInput(of: ttsRequests(mock)[0]) == "好的，我明白了。")
+        #expect(ttsInput(of: ttsRequests(mock)[1]) == "接下来我开始处理。")
+        #expect(frames.all.map(\.milliseconds) == [100, 100])
+    }
+
+    @Test func decimalPointNeverCutsASentence() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events, frames: frames)
+
+        mock.enqueueStreamChunks([
+            sseDelta(content: "The value is 3."),
+            sseDelta(content: "14 rounded up."),
+            sseDone(),
+        ])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 100)])
+
+        try await provider.submitTypedUtterance("What is the value?")
+
+        // The '.' inside 3.14 is not a sentence end: one request, full text.
+        #expect(ttsRequests(mock).count == 1)
+        #expect(ttsInput(of: ttsRequests(mock)[0]) == "The value is 3.14 rounded up.")
+    }
+
+    // MARK: Streamed tool calls
+
+    @Test func toolCallDeltasAccumulateAndDispatchAtChatCompletion() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events, frames: frames)
+
+        // One tool call streamed in fragments (id, name, arguments split),
+        // with the spoken acknowledgement in content.
+        mock.enqueueStreamChunks([
+            sseDelta(content: "On it."),
+            sseDelta(toolCall: ["index": 0, "id": "call_1", "function": ["name": "start", "arguments": ""]]),
+            sseDelta(toolCall: ["index": 0, "function": ["arguments": #"{"instruction":"Build it."}"#]]),
+            sseDone(),
+        ])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 100)])
+
+        try await provider.submitTypedUtterance("Please build it.")
+
+        let arguments = #"{"instruction":"Build it."}"#
+        #expect(events.all.contains(.toolCall(name: "start", argumentsJSON: arguments)))
+        #expect(events.all.contains(.toolResult(name: "start", status: "dispatched")))
+        // The acknowledgement is the reply's own content, spoken after the
+        // dispatch (which fired at chat completion).
+        #expect(events.all.contains(.agentSpeechDelta(utteranceID: UtteranceID("typed_1"), text: "On it.")))
+        #expect(events.all.firstIndex(of: .toolCall(name: "start", argumentsJSON: arguments))!
+            < events.all.firstIndex(of: .agentSpeechStarted(utteranceID: UtteranceID("typed_1"), kind: .smallTalk))!,
+            "the tool call is dispatched the moment the reply completes")
+        // The next turn's history carries the merged assistant tool call and
+        // its dispatched result.
+        mock.enqueueStreamChunks([sseDelta(content: "Done."), sseDone()])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 100)])
+        try await provider.submitTypedUtterance("Status?")
+        let chatRequests = mock.requests.filter { $0.url.absoluteString.hasSuffix("/chat/completions") }
+        let messages = try #require(chatRequests.last?.bodyJSONObject?["messages"] as? [[String: Any]])
+        #expect(messages[2]["tool_calls"] != nil)
+        #expect(messages[3]["role"] as? String == "tool")
+        #expect(messages[3]["tool_call_id"] as? String == "call_1")
+    }
+
+    // MARK: Streamed TTS
+
+    @Test func ttsAudioFlowsChunkByChunkWithOddByteCarry() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events, frames: frames)
+
+        // Odd chunk sizes split PCM16 samples across chunk boundaries; the
+        // second chunk waits for the gate.
+        mock.enqueueStreamChunks([
+            Data(count: 7_001),
+            Data(count: 7_499),
+        ], gatingFromIndex: 1)
+
+        let speak = Task { try await provider.speak(utteranceID: UtteranceID("u_ann"), text: "Streaming.", kind: .final) }
+
+        // The first chunk already produced speech and a frame — before the
+        // body completed.
+        _ = await events.awaitCount(minimum: 1) { event in
+            if case .agentSpeechStarted = event { return true }
+            return false
+        }
+        #expect(!events.all.contains(.agentSpeechEnded(utteranceID: UtteranceID("u_ann"))))
+        _ = await frames.awaitCount(1)
+        #expect(frames.all.map(\.milliseconds) == [100])
+
+        mock.releaseGatedChunk()
+        try await speak.value
+
+        // 14,500 bytes in all: three full frames plus the 100-byte tail; the
+        // odd bytes carried across the chunk boundary.
+        #expect(frames.all.map(\.milliseconds) == [100, 100, 100, 2])
+        #expect(frames.all.reduce(0) { $0 + $1.pcm16.count } == 14_500)
+        #expect(events.all.last == .agentSpeechEnded(utteranceID: UtteranceID("u_ann")))
+    }
+
+    // MARK: Cancellation stops both streams
+
+    @Test func cancelStopsTheChatStreamAndNeverFiresTheRemainderTts() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let provider = try await makeStartedProvider(transport: mock, events: events, frames: frames)
+
+        mock.enqueueStreamChunks([
+            sseDelta(content: "Alright, I will start the build now."),
+            sseDelta(content: " The page will be up in a minute."),
+            sseDone(),
+        ], gatingFromIndex: 1)
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 200)])
+
+        let turn = Task { try? await provider.submitTypedUtterance("Please build the demo page.") }
+
+        // Sentence 1 spoke; the chat is parked on the gated second chunk.
+        _ = await events.awaitCount(minimum: 1) { event in
+            if case .agentSpeechStarted = event { return true }
+            return false
+        }
+        #expect(mock.requests.count == 2, "chat + sentence-1 TTS; the remainder never fired")
+
+        await provider.cancelCurrentTurn()
+        await turn.value
+
+        // The in-flight chat stream was cancelled by the turn cancel.
+        _ = await mock.awaitCancelledStreams(1)
+        #expect(mock.cancelledStreamCount == 1, "only the chat stream was in flight to cancel")
+        // Exactly one terminal event; no remainder TTS ever fired.
+        #expect(events.all.filter { if case .turnFinished = $0 { return true }; return false }.count == 1)
+        #expect(ttsRequests(mock).count == 1)
+        #expect(!events.all.contains(.chatCompleted(utteranceID: UtteranceID("typed_1"))))
+    }
+
+    // MARK: Heard-prefix trim (issue #35 part 2, barge-in)
+
+    /// A mutable played-milliseconds source the test controls per turn.
+    final class PlayedMillisecondsBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Double = 0
+
+        var value: Double {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+
+        func set(_ value: Double) {
+            lock.lock()
+            stored = value
+            lock.unlock()
+        }
+    }
+
+    private func cutReplyTurn(
+        provider: F2HTTPVoiceProvider,
+        mock: MockHTTPTransport,
+        sentence: String,
+        rest: String
+    ) async throws {
+        mock.enqueueStreamChunks([
+            sseDelta(content: sentence),
+            sseDelta(content: " " + rest),
+            sseDone(),
+        ])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 200)])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 150)])
+        try await provider.submitTypedUtterance("Please build the demo page.")
+    }
+
+    @Test func bargeInKeepsOnlySentencesWhoseAudioFinishedPlaying() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let played = PlayedMillisecondsBox()
+        let provider = try await makeStartedProvider(
+            transport: mock, events: events, frames: frames, played: played
+        )
+
+        let sentence = "Alright, I will start the build now."
+        let rest = "The page will be up in a minute."
+        try await cutReplyTurn(provider: provider, mock: mock, sentence: sentence, rest: rest)
+
+        // The user barge-in landed mid-remainder: sentence 1 (200 ms) fully
+        // played, the remainder (150 ms more) did not.
+        played.set(250)
+        try await provider.truncate(utteranceID: UtteranceID("typed_1"))
+
+        // The next turn's request shows the trimmed history.
+        mock.enqueueStreamChunks([sseDelta(content: "Done."), sseDone()])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 100)])
+        try await provider.submitTypedUtterance("Status?")
+        let chatRequests = mock.requests.filter { $0.url.absoluteString.hasSuffix("/chat/completions") }
+        let messages = try #require(chatRequests.last?.bodyJSONObject?["messages"] as? [[String: Any]])
+        let assistant = messages.first { ($0["role"] as? String) == "assistant" }
+        #expect((assistant?["content"] as? String) == sentence + " [interrupted]",
+                "only the fully played sentence stays, marked interrupted")
+    }
+
+    @Test func bargeInAfterEverythingPlayedKeepsTheFullReply() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let played = PlayedMillisecondsBox()
+        let provider = try await makeStartedProvider(
+            transport: mock, events: events, frames: frames, played: played
+        )
+
+        let sentence = "Alright, I will start the build now."
+        let rest = "The page will be up in a minute."
+        try await cutReplyTurn(provider: provider, mock: mock, sentence: sentence, rest: rest)
+
+        // Everything (200 + 150 ms) finished playing: the history stays whole.
+        played.set(400)
+        try await provider.truncate(utteranceID: UtteranceID("typed_1"))
+
+        mock.enqueueStreamChunks([sseDelta(content: "Done."), sseDone()])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 100)])
+        try await provider.submitTypedUtterance("Status?")
+        let chatRequests = mock.requests.filter { $0.url.absoluteString.hasSuffix("/chat/completions") }
+        let messages = try #require(chatRequests.last?.bodyJSONObject?["messages"] as? [[String: Any]])
+        let assistant = messages.first { ($0["role"] as? String) == "assistant" }
+        #expect((assistant?["content"] as? String) == sentence + " " + rest)
+    }
+
+    @Test func bargeInBeforeAnySentenceFinishedPlaysBackOnlyTheMarker() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let played = PlayedMillisecondsBox()
+        let provider = try await makeStartedProvider(
+            transport: mock, events: events, frames: frames, played: played
+        )
+
+        let sentence = "Alright, I will start the build now."
+        let rest = "The page will be up in a minute."
+        try await cutReplyTurn(provider: provider, mock: mock, sentence: sentence, rest: rest)
+
+        // Sentence 1 was still playing: nothing fully finished — the unheard
+        // text must not leak into the model's memory.
+        played.set(100)
+        try await provider.truncate(utteranceID: UtteranceID("typed_1"))
+
+        mock.enqueueStreamChunks([sseDelta(content: "Done."), sseDone()])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 100)])
+        try await provider.submitTypedUtterance("Status?")
+        let chatRequests = mock.requests.filter { $0.url.absoluteString.hasSuffix("/chat/completions") }
+        let messages = try #require(chatRequests.last?.bodyJSONObject?["messages"] as? [[String: Any]])
+        let assistant = messages.first { ($0["role"] as? String) == "assistant" }
+        #expect((assistant?["content"] as? String) == "[interrupted]")
+    }
+
+    @Test func cancelWhileTheChatStillStreamsKeepsTheHeardSentenceOnly() async throws {
+        let mock = MockHTTPTransport()
+        let events = EventLog()
+        let frames = F2FrameLog()
+        let played = PlayedMillisecondsBox()
+        let provider = try await makeStartedProvider(
+            transport: mock, events: events, frames: frames, played: played
+        )
+
+        let sentence = "Alright, I will start the build now."
+        mock.enqueueStreamChunks([
+            sseDelta(content: sentence),
+            sseDelta(content: " The page will be up in a minute."),
+            sseDone(),
+        ], gatingFromIndex: 1)
+        // 9,700 bytes = 202 ms: two full frames plus a 2 ms tail. The tail
+        // frame is flushed in the same synchronous block that records the
+        // piece's audio duration, so seeing it proves the piece completed —
+        // no race with the cancel below.
+        mock.enqueueStreamChunks([Data(count: 9_700)])
+
+        let turn = Task { try? await provider.submitTypedUtterance("Please build the demo page.") }
+        _ = await events.awaitCount(minimum: 1) { event in
+            if case .agentSpeechStarted = event { return true }
+            return false
+        }
+        _ = await frames.awaitCount(3)
+        // Sentence 1's audio (202 ms) streamed completely before the cancel;
+        // the user heard all of it.
+        played.set(250)
+        await provider.cancelCurrentTurn()
+        await turn.value
+
+        // The chat never completed, so no assistant message was appended by
+        // the turn — the cancel appends exactly the heard prefix.
+        mock.enqueueStreamChunks([sseDelta(content: "Done."), sseDone()])
+        mock.enqueueStreamChunks([silentPCM(milliseconds: 100)])
+        try await provider.submitTypedUtterance("Status?")
+        let chatRequests = mock.requests.filter { $0.url.absoluteString.hasSuffix("/chat/completions") }
+        let messages = try #require(chatRequests.last?.bodyJSONObject?["messages"] as? [[String: Any]])
+        let assistant = messages.first { ($0["role"] as? String) == "assistant" }
+        #expect((assistant?["content"] as? String) == sentence + " [interrupted]")
+    }
+}
+
+// MARK: - SSE parsing and delta accumulation (unit level)
+
+@Suite struct ChatCompletionsStreamParserTests {
+
+    @Test func eventsSplitAcrossChunkBoundariesAreReassembled() {
+        var parser = ChatCompletionsStream.SSEParser()
+        let event = Data("data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n".utf8)
+        // Split at every possible boundary: byte-precise reassembly.
+        var payloads: [Data] = []
+        var index = event.startIndex
+        while index < event.endIndex {
+            let next = event.index(after: index)
+            payloads += parser.feed(Data(event[index..<next]))
+            index = next
+        }
+        #expect(payloads == [Data("{\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}".utf8)])
+        #expect(parser.sawDataEvent)
+    }
+
+    @Test func crlfLineEndingsCommentsAndTrailingEventsAreHandled() {
+        var parser = ChatCompletionsStream.SSEParser()
+        var payloads = parser.feed(Data("data: one\r\n\r\n: keep-alive\r\n\r\n".utf8))
+        #expect(payloads == [Data("one".utf8)])
+        payloads = parser.feed(Data("data: [DONE]\n\n".utf8))
+        #expect(payloads == [Data("[DONE]".utf8)])
+        // A final event without its blank line still flushes.
+        payloads = parser.feed(Data("data: last\n".utf8))
+        #expect(payloads.isEmpty)
+        #expect(parser.finish() == [Data("last".utf8)])
+    }
+
+    @Test func multiLineDataIsJoinedWithNewlines() {
+        var parser = ChatCompletionsStream.SSEParser()
+        let payloads = parser.feed(Data("data: {\"a\":\n".utf8))
+        #expect(payloads.isEmpty)
+        let more = parser.feed(Data("data: 1}\n\n".utf8))
+        #expect(more == [Data("{\"a\":\n1}".utf8)])
+    }
+
+    @Test func doneSentinelParsesToNilAndContentDeltasAccumulate() throws {
+        #expect(try ChatCompletionsStream.parsePayload(Data("[DONE]".utf8)) == nil)
+        var accumulator = ChatCompletions.Reply.StreamAccumulator()
+        accumulator.apply(try #require(try ChatCompletionsStream.parsePayload(
+            Data(#"{"choices":[{"delta":{"role":"assistant"}}]}"#.utf8)
+        )))
+        accumulator.apply(try #require(try ChatCompletionsStream.parsePayload(
+            Data(#"{"choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}"#.utf8)
+        )))
+        accumulator.apply(try #require(try ChatCompletionsStream.parsePayload(
+            Data(#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#.utf8)
+        )))
+        let reply = try accumulator.reply()
+        #expect(reply.content == "Hello")
+        #expect(reply.toolCalls.isEmpty)
+    }
+
+    @Test func toolCallFragmentsMergeIntoOneCall() throws {
+        var accumulator = ChatCompletions.Reply.StreamAccumulator()
+        let fragments = [
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"start_task","arguments":""}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"instruction\":"}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Go.\"}"}}]}}]}"#,
+        ]
+        for fragment in fragments {
+            accumulator.apply(try #require(try ChatCompletionsStream.parsePayload(Data(fragment.utf8))))
+        }
+        let reply = try accumulator.reply()
+        #expect(reply.content == nil)
+        #expect(reply.toolCalls == [
+            ChatCompletions.Reply.ToolCall(
+                id: "call_a",
+                name: "start_task",
+                arguments: #"{"instruction":"Go."}"#
+            ),
+        ])
+        #expect(reply.assistantMessage.encoded.contains("call_a"))
+    }
+
+    @Test func anEmptyStreamIsRejectedLikeAnEmptyBody() {
+        var accumulator = ChatCompletions.Reply.StreamAccumulator()
+        accumulator.apply(ChatCompletions.Reply.StreamDelta())
+        #expect(throws: TextForegroundError.malformedResponse("stream produced neither content nor tool calls")) {
+            try accumulator.reply()
+        }
+    }
+
+    @Test func sentenceCutRejectsShortPrefixesAndDecimalPoints() {
+        #expect(F2SentenceCut.firstCut(of: "Ok.") == nil)
+        // The '.' inside 3.14 never cuts, even mid-stream at a chunk boundary.
+        #expect(F2SentenceCut.firstCut(of: "The value is 3.14 rounded up") == nil)
+        #expect(F2SentenceCut.firstCut(of: "The value is 3.") == nil)
+        // A sentence that completes exactly at the end of the streamed text
+        // still cuts — waiting for a confirming character would delay every
+        // chunk-final sentence.
+        let trailing = F2SentenceCut.firstCut(of: "The value is 3.14 rounded.")
+        #expect(trailing?.sentence == "The value is 3.14 rounded.")
+        #expect(trailing?.rest == "")
+        let cut = F2SentenceCut.firstCut(of: "Alright, I will start the build now. The rest.")
+        #expect(cut?.sentence == "Alright, I will start the build now.")
+        #expect(cut?.rest == " The rest.")
+        let cjk = F2SentenceCut.firstCut(of: "好的，我明白了。接下来。")
+        #expect(cjk?.sentence == "好的，我明白了。")
     }
 }

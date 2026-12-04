@@ -215,12 +215,15 @@ enum ChatCompletions {
     ///
     /// `tools: nil` sends no tools array; `toolChoiceNone: true` additionally sets
     /// `tool_choice: "none"` — announcements (`speak`) and digests always run this
-    /// way (A3, I7).
+    /// way (A3, I7). `stream: true` (issue #35 part 2) requests server-sent
+    /// events; the provider tolerates an endpoint that ignores the flag and
+    /// returns one complete JSON body.
     static func request(
         endpoint: HTTPChatEndpoint,
         messages: [RealtimeJSON],
         tools: [RealtimeJSON]?,
-        toolChoiceNone: Bool
+        toolChoiceNone: Bool,
+        stream: Bool = false
     ) -> HTTPRequest {
         var object: [String: RealtimeJSON] = [
             "model": .string(endpoint.model),
@@ -232,9 +235,12 @@ enum ChatCompletions {
         if toolChoiceNone {
             object["tool_choice"] = .string("none")
         }
+        if stream {
+            object["stream"] = .bool(true)
+        }
         var headers = [
             "Content-Type": "application/json",
-            "Accept": "application/json",
+            "Accept": stream ? "text/event-stream" : "application/json",
         ]
         if !endpoint.apiKey.isEmpty {
             headers["Authorization"] = "Bearer \(endpoint.apiKey)"
@@ -292,6 +298,178 @@ enum ChatCompletions {
     private static func bodySnippet(_ body: Data) -> String {
         let text = String(decoding: body.prefix(200), as: UTF8.self)
         return text.isEmpty ? "(empty body)" : text
+    }
+}
+
+// MARK: - Chat Completions streaming (issue #35 part 2)
+
+/// Server-sent-events parsing and delta accumulation for streamed Chat
+/// Completions exchanges. The byte-level parser turns arbitrary transport
+/// chunks into `data:` payloads; the accumulator merges content and
+/// `tool_calls` deltas into the same `ChatCompletions.Reply` shape the
+/// materialized path produces, so the two paths cannot drift.
+enum ChatCompletionsStream {
+    /// One parsed `data:` payload (one SSE event's data), or `nil` for the
+    /// `[DONE]` sentinel. Keep-alive payloads (no delta fields) parse to an
+    /// empty delta.
+    static func parsePayload(_ payload: Data) throws -> ChatCompletions.Reply.StreamDelta? {
+        if payload == Data("[DONE]".utf8) { return nil }
+        guard let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] else {
+            throw TextForegroundError.malformedResponse("streamed chunk is not a JSON object")
+        }
+        var delta = ChatCompletions.Reply.StreamDelta()
+        if let choices = object["choices"] as? [[String: Any]], let first = choices.first {
+            if let message = first["delta"] as? [String: Any] {
+                delta.contentFragment = message["content"] as? String
+                if let rawCalls = message["tool_calls"] as? [[String: Any]] {
+                    delta.toolCallFragments = rawCalls.compactMap { raw in
+                        guard let index = raw["index"] as? Int else { return nil }
+                        let function = raw["function"] as? [String: Any]
+                        return ChatCompletions.Reply.StreamDelta.ToolCallFragment(
+                            index: index,
+                            id: raw["id"] as? String,
+                            name: function?["name"] as? String,
+                            argumentsFragment: function?["arguments"] as? String
+                        )
+                    }
+                }
+            }
+            delta.finishReason = first["finish_reason"] as? String
+        }
+        return delta
+    }
+
+    /// Incremental SSE byte parser: feeds transport chunks in, returns every
+    /// completed `data:` payload. Tolerates `\r\n` line endings, comment
+    /// lines (`:`), and multi-line data; a trailing event without its blank
+    /// line is flushed by `finish()`.
+    struct SSEParser {
+        private var buffer = Data()
+        private var eventLines: [String] = []
+        /// Whether any `data:` line was seen at all — an endpoint that ignores
+        /// `stream: true` sends one complete JSON body with none, which the
+        /// caller then parses with the materialized parser.
+        private(set) var sawDataEvent = false
+
+        mutating func feed(_ chunk: Data) -> [Data] {
+            buffer.append(chunk)
+            var payloads: [Data] = []
+            while true {
+                guard let newline = buffer.firstIndex(of: 0x0A) else { break }
+                let lineData = buffer[buffer.startIndex..<newline]
+                buffer.removeSubrange(buffer.startIndex...newline)
+                let line = String(decoding: lineData, as: UTF8.self)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+                if line.isEmpty {
+                    payloads.append(contentsOf: collectEvent())
+                } else {
+                    eventLines.append(line)
+                }
+            }
+            return payloads
+        }
+
+        /// Flushes a final event that arrived without its terminating blank
+        /// line (some servers end the stream right after `[DONE]`).
+        mutating func finish() -> [Data] {
+            let payloads = collectEvent()
+            buffer.removeAll()
+            return payloads
+        }
+
+        /// One event's `data:` lines joined with newlines, per the SSE spec;
+        /// comment lines (`:`) and non-data lines are ignored.
+        private mutating func collectEvent() -> [Data] {
+            defer { eventLines.removeAll() }
+            let dataLines = eventLines.filter { $0.hasPrefix("data:") }
+            guard !dataLines.isEmpty else { return [] }
+            sawDataEvent = true
+            let joined = dataLines
+                .map { line -> String in
+                    var payload = String(line.dropFirst("data:".count))
+                    if payload.hasPrefix(" ") { payload.removeFirst() }
+                    return payload
+                }
+                .joined(separator: "\n")
+            return [Data(joined.utf8)]
+        }
+    }
+}
+
+extension ChatCompletions.Reply {
+    /// One streamed delta of an assistant message (issue #35 part 2).
+    struct StreamDelta: Sendable, Equatable {
+        struct ToolCallFragment: Sendable, Equatable {
+            /// Position of the call in the reply's `tool_calls` array.
+            let index: Int
+            /// The call id, sent once with the first fragment of the call.
+            let id: String?
+            /// The function name, sent once with the first fragment.
+            let name: String?
+            /// A suffix of the call's raw JSON arguments text.
+            let argumentsFragment: String?
+        }
+
+        /// A suffix of the message content.
+        var contentFragment: String? = nil
+        var toolCallFragments: [ToolCallFragment] = []
+        var finishReason: String? = nil
+
+        init(
+            contentFragment: String? = nil,
+            toolCallFragments: [ToolCallFragment] = [],
+            finishReason: String? = nil
+        ) {
+            self.contentFragment = contentFragment
+            self.toolCallFragments = toolCallFragments
+            self.finishReason = finishReason
+        }
+    }
+
+    /// Merges streamed deltas into the same `Reply` the materialized parse
+    /// produces (issue #35 part 2). `content` stays available while the reply
+    /// is still streaming, so callers can cut the first sentence mid-stream.
+    struct StreamAccumulator: Sendable {
+        public private(set) var content: String = ""
+        private var callsByIndex: [Int: (id: String, name: String, arguments: String)] = [:]
+        private var callOrder: [Int] = []
+
+        public init() {}
+
+        public mutating func apply(_ delta: StreamDelta) {
+            if let fragment = delta.contentFragment {
+                content += fragment
+            }
+            for fragment in delta.toolCallFragments {
+                let entry = callsByIndex[fragment.index] ?? ("", "", "")
+                callsByIndex[fragment.index] = (
+                    id: fragment.id ?? entry.id,
+                    name: fragment.name ?? entry.name,
+                    arguments: entry.arguments + (fragment.argumentsFragment ?? "")
+                )
+                if !callOrder.contains(fragment.index) {
+                    callOrder.append(fragment.index)
+                }
+            }
+        }
+
+        /// The accumulated reply. Throws when the stream produced neither
+        /// content nor tool calls — the same rejection the materialized parse
+        /// applies to an empty message.
+        public func reply() throws -> ChatCompletions.Reply {
+            let calls = callOrder.sorted().map { index -> ChatCompletions.Reply.ToolCall in
+                let entry = callsByIndex[index] ?? ("", "", "")
+                return ChatCompletions.Reply.ToolCall(
+                    id: entry.id,
+                    name: entry.name,
+                    arguments: entry.arguments.isEmpty ? "{}" : entry.arguments
+                )
+            }
+            if content.isEmpty && calls.isEmpty {
+                throw TextForegroundError.malformedResponse("stream produced neither content nor tool calls")
+            }
+            return ChatCompletions.Reply(content: content.isEmpty ? nil : content, toolCalls: calls)
+        }
     }
 }
 

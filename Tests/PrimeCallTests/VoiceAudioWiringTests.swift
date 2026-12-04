@@ -264,6 +264,35 @@ private final class PipelineEventBox: @unchecked Sendable {
         #expect(wiring.enqueue(utteranceID: utterance, pcm: patternPCM(240)) == 240)
     }
 
+    /// The played position of a flushed utterance is remembered (issue #35
+    /// part 2): the heard-prefix trim asks for it at truncate time, after the
+    /// barge-in flush already cleared the live epoch.
+    @Test func flushSnapshotsThePlayedPositionForTheTrim() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let utterance = UtteranceID("utt-heard")
+
+        await wiring.setPlaybackEpoch(utteranceID: utterance)
+        _ = wiring.enqueue(utteranceID: utterance, pcm: patternPCM(48_000)) // 2 s
+        wiring.endUtterance(utteranceID: utterance)
+
+        // Play exactly half (24,000 samples = 1,000 ms).
+        var attempts = 0
+        while wiring.pipeline.player.playedSamples < 24_000, attempts < 500 {
+            wiring.feed()
+            _ = (try? wiring.pipeline.renderCycles(4)) ?? []
+            attempts += 1
+        }
+        #expect(wiring.playedMilliseconds(utteranceID: utterance) > 900.0)
+
+        // The barge-in flush clears the epoch — the position must survive.
+        await wiring.flushPlayback(utteranceID: utterance)
+        let remembered = wiring.playedMilliseconds(utteranceID: utterance)
+        #expect(remembered > 900.0, "the flushed utterance's played position is snapshotted")
+        #expect(abs(remembered - 1_000.0) < 40.0, "the snapshot matches the played samples")
+        // A never-played utterance reports 0, not a stale position.
+        #expect(wiring.playedMilliseconds(utteranceID: UtteranceID("utt-never")) == 0)
+    }
+
     /// The FIFO never outlives its utterance: freed on drain, on truncate,
     /// and on reject (a new epoch claiming the wiring drops stale frames).
     @Test func fifoIsFreedOnDrainTruncateAndReject() async throws {

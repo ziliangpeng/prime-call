@@ -61,10 +61,13 @@ public enum ForegroundEvent: Equatable, Sendable, Codable {
     /// A foreground tool result; every tool returns immediately (I9).
     case toolResult(name: String, status: String)
     case error(message: String)
+    /// The first streamed chunk of one user turn's chat reply arrived (issue
+    /// #35 part 2: the real chat-first-token stamp; `chatCompleted` remains
+    /// the full-reply signal). Purely observational: no reducer state change.
+    case chatFirstToken(utteranceID: UtteranceID)
     /// The chat stage of one user turn completed — the model reply (content
     /// and tool calls) is fully received, before any TTS or speech emission
-    /// (issue #35 latency stamps; until streaming lands, this is also the
-    /// "chat first token" placeholder). Purely observational: no reducer state
+    /// (issue #35 latency stamps). Purely observational: no reducer state
     /// change.
     case chatCompleted(utteranceID: UtteranceID)
     /// One user turn ended without the agent saying anything (issue #34:
