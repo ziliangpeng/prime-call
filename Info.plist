@@ -4,6 +4,8 @@
 <dict>
     <key>CFBundleExecutable</key>
     <string>PrimeCall</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>local.prime-call</string>
     <key>CFBundleName</key>
