@@ -190,6 +190,7 @@ private final class PushToTalkMockForeground: TypedSpeechForegroundVoice, AudioF
     func submitTypedUtterance(_ text: String) async throws -> UtteranceID {
         let utteranceID = UtteranceID("typed-1")
         channel.send(.userSpeechFinal(utteranceID: utteranceID, transcript: text))
+        channel.send(.chatCompleted(utteranceID: utteranceID))
         channel.send(.agentSpeechStarted(utteranceID: utteranceID, kind: .smallTalk))
         channel.send(.agentSpeechDelta(utteranceID: utteranceID, text: "On it."))
         if !holdUtteranceOpen {
@@ -309,6 +310,25 @@ struct PushToTalkSettingsTests {
 @Suite(.serialized)
 struct PushToTalkControllerTests {
 
+    /// Records the local "got it" tick (issue #35): the injectable ack-tick
+    /// closure bumps a lock-guarded counter instead of playing a tone.
+    final class TickRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var countStorage = 0
+
+        func record() {
+            lock.lock()
+            countStorage += 1
+            lock.unlock()
+        }
+
+        var count: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return countStorage
+        }
+    }
+
     /// Holds the mock the controller's foreground factory built (the factory
     /// runs only when a segment starts, so the mock exists after entry).
     private final class MockBox: @unchecked Sendable {
@@ -333,15 +353,17 @@ struct PushToTalkControllerTests {
         wiring: VoiceAudioWiring,
         inputMode: VoiceInputMode = .pushToTalk,
         holdUtteranceOpen: Bool = false
-    ) -> (VoiceModeController, MockBox, VirtualClock) {
+    ) -> (VoiceModeController, MockBox, VirtualClock, TickRecorder) {
         let box = MockBox()
         let clock = VirtualClock()
+        let ticks = TickRecorder()
         let controller = VoiceModeController(
             sessionID: SessionID("session-alpha"),
             service: daemon,
             clock: clock,
             settings: nil,
             audio: wiring,
+            ackTick: { ticks.record() },
             makeForeground: { _, channel in
                 let foreground = PushToTalkMockForeground(channel: channel)
                 foreground.holdUtteranceOpen = holdUtteranceOpen
@@ -353,7 +375,7 @@ struct PushToTalkControllerTests {
         // The capture tail is exercised in its own test; zero elsewhere keeps
         // every other test synchronous.
         controller.pushToTalkTailMilliseconds = 0
-        return (controller, box, clock)
+        return (controller, box, clock, ticks)
     }
 
     @discardableResult
@@ -369,7 +391,7 @@ struct PushToTalkControllerTests {
     @Test func pushToTalkIgnoresPipelineVADAndBargeInEvents() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -413,7 +435,7 @@ struct PushToTalkControllerTests {
     @Test func beginPushToTalkInterruptsAgentAndEndSendsExactPCM() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -464,7 +486,7 @@ struct PushToTalkControllerTests {
     @Test func prerollIsPrependedOnPressButNotDuringAgentAudio() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -515,7 +537,7 @@ struct PushToTalkControllerTests {
     @Test func shortTapsAreInterruptOnlyAndSendNothing() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -538,7 +560,7 @@ struct PushToTalkControllerTests {
     @Test func silentHoldIsDroppedByTheEnergyCheck() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -563,7 +585,7 @@ struct PushToTalkControllerTests {
     @Test func pushToTalkGuardsMuteModeAndReentry() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
 
@@ -602,7 +624,7 @@ struct PushToTalkControllerTests {
     @Test func exitingVoiceModeReleasesHoldAndClosesGate() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -629,7 +651,7 @@ struct PushToTalkControllerTests {
     @Test func foregroundDisconnectDuringHoldEndsItAndDiscardsAudio() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -658,7 +680,7 @@ struct PushToTalkControllerTests {
     @Test func quickTapDuringSlowBargeInNeverLeavesTheGateOpen() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring, holdUtteranceOpen: true)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -703,7 +725,7 @@ struct PushToTalkControllerTests {
     @Test func twoSourcesHeldOneReleasedHoldContinues() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -747,7 +769,7 @@ struct PushToTalkControllerTests {
     @Test func sixtySecondCapEndsHoldAndSubmitsFromTheStart() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -789,7 +811,7 @@ struct PushToTalkControllerTests {
     @Test func pressDuringThinkingCancelsInFlightTurnAndItsReplyNeverPlays() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -804,8 +826,11 @@ struct PushToTalkControllerTests {
         for _ in 0..<40 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
         clock.advance(byMilliseconds: 400)
         let releaseTask = Task { await voice.endPushToTalk(source: .spacebar) }
-        let thinking = await yieldUntil { voice.floorBadge == .thinking }
-        #expect(thinking, "the floor is .thinking while the turn is in flight")
+        // Wait for the transcript to have landed (the reducer's `.thinking`),
+        // not just the badge: since issue #35 the badge flips to Thinking at
+        // release, before any transcript exists.
+        let transcribed = await yieldUntil { voice.lastUserCaption == "hello there" }
+        #expect(transcribed, "the transcript landed and the floor is .thinking while the turn is in flight")
         let inFlight = await yieldUntil { mock.userAudioInFlight }
         #expect(inFlight)
 
@@ -833,7 +858,7 @@ struct PushToTalkControllerTests {
     @Test func providerDiedAfterAgentSpeechStartedPressRecoversTheFloor() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -903,7 +928,7 @@ struct PushToTalkControllerTests {
     @Test func releaseKeepsCapturingTheTailBeforeCollect() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -970,7 +995,7 @@ struct PushToTalkControllerTests {
     @Test func handsFreeStillForwardsAutomaticVADEvents() async throws {
         let wiring = try VoiceAudioWiring.makeOffline()
         let daemon = FakeTextDaemon()
-        let (voice, box, clock) = makeController(daemon: daemon, wiring: wiring, inputMode: .handsFree)
+        let (voice, box, clock, _) = makeController(daemon: daemon, wiring: wiring, inputMode: .handsFree)
         await voice.start()
         await daemon.emit(.connected)
         await enterVoice(voice)
@@ -984,6 +1009,81 @@ struct PushToTalkControllerTests {
         let submitted = await waitUntil(timeout: 6) { !(mock.audioSubmissions.isEmpty) }
         #expect(submitted, "VAD speechEnded submitted the buffered mic PCM")
         #expect((mock.audioSubmissions.first ?? Data()).count > 0)
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    // MARK: Immediate feedback on release (issue #35)
+
+    @Test func releaseWithSpeechPlaysTheTickAndShowsThinkingImmediately() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box, clock, ticks) = makeController(daemon: daemon, wiring: wiring)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        _ = try #require(box.mock)
+
+        // A real hold with speech: press, 400 ms of loud audio, release.
+        await voice.beginPushToTalk(source: .spacebar)
+        for _ in 0..<40 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        clock.advance(byMilliseconds: 400)
+        #expect(ticks.count == 0, "no tick while the key is held")
+        await voice.endPushToTalk(source: .spacebar)
+
+        // The tick and the "Thinking" badge land at once — the STT round
+        // trip has not even started (the mock emits no transcript).
+        #expect(ticks.count == 1, "the got-it tick played on release")
+        #expect(voice.floorBadge == .thinking, "the badge shows Thinking before any transcript")
+        #expect(voice.isPushToTalkActive == false)
+        #expect(voice.invariantViolations.isEmpty)
+
+        await voice.endVoiceMode()
+    }
+
+    @Test func quickTapPlaysNoTickAndReopensTheFloor() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box, clock, ticks) = makeController(daemon: daemon, wiring: wiring)
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        _ = try #require(box.mock)
+
+        // A 100 ms tap: interrupt only — no submission, no tick, no Thinking.
+        await voice.beginPushToTalk(source: .spacebar)
+        for _ in 0..<10 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        clock.advance(byMilliseconds: 100)
+        await voice.endPushToTalk(source: .spacebar)
+
+        #expect(ticks.count == 0, "an interrupt-only tap never ticks")
+        #expect(voice.floorBadge == .open, "the floor reopens without Thinking")
+
+        await voice.endVoiceMode()
+    }
+
+    @Test func handsFreeSpeechEndPlaysTheTick() async throws {
+        let wiring = try VoiceAudioWiring.makeOffline()
+        let daemon = FakeTextDaemon()
+        let (voice, box, _, ticks) = makeController(
+            daemon: daemon,
+            wiring: wiring,
+            inputMode: .handsFree
+        )
+        await voice.start()
+        await daemon.emit(.connected)
+        await enterVoice(voice)
+        _ = try #require(box.mock)
+
+        // The classic hands-free loop: onset, then silence crosses the
+        // hangover — speech end ticks and shows Thinking immediately.
+        for _ in 0..<3 { wiring.pipeline.ingestCapturedFrame(speechFrame(0.05)) }
+        for _ in 0..<80 { wiring.pipeline.ingestCapturedFrame(quietFrame()) }
+
+        let ticked = await waitUntil(timeout: 6) { ticks.count == 1 }
+        #expect(ticked, "the got-it tick played on speech end")
+        #expect(voice.floorBadge == .thinking, "the badge shows Thinking before any transcript")
         #expect(voice.invariantViolations.isEmpty)
 
         await voice.endVoiceMode()

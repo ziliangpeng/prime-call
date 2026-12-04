@@ -441,23 +441,32 @@ public enum DispatchRequest: Equatable, Sendable, Codable {
 /// If the user resumes speaking inside the settle window, the dispatch is voided
 /// (`superseded`).
 public struct HeldDispatch: Equatable, Sendable, Codable {
-    /// Settle window length (A4): 1.2 s.
+    /// Default settle window length (A4): 1.2 s.
     public static let settleWindowMilliseconds: Int64 = 1_200
 
     public let request: DispatchRequest
     /// User provenance (I7): the turn this dispatch traces back to.
     public let turnID: TurnID
     public let heldAt: Timestamp
+    /// The settle window this dispatch waits out (issue #35): zero in
+    /// push-to-talk, `settleWindowMilliseconds` in hands-free.
+    public let settleWindowMilliseconds: Int64
 
-    public init(request: DispatchRequest, turnID: TurnID, heldAt: Timestamp) {
+    public init(
+        request: DispatchRequest,
+        turnID: TurnID,
+        heldAt: Timestamp,
+        settleWindowMilliseconds: Int64 = HeldDispatch.settleWindowMilliseconds
+    ) {
         self.request = request
         self.turnID = turnID
         self.heldAt = heldAt
+        self.settleWindowMilliseconds = settleWindowMilliseconds
     }
 
     /// True once the settle window has fully elapsed at `now`.
     public func isSettled(at now: Timestamp) -> Bool {
-        heldAt.milliseconds(until: now) >= Self.settleWindowMilliseconds
+        heldAt.milliseconds(until: now) >= settleWindowMilliseconds
     }
 }
 

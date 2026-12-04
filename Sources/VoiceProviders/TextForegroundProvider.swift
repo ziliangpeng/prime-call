@@ -70,8 +70,6 @@ public enum TextForegroundError: Error, Equatable, CustomStringConvertible {
     case malformedResponse(String)
     /// The transport itself failed (connection error, timeout).
     case transportFailed(String)
-    /// The model kept calling tools for more rounds than configured.
-    case toolLoopExceeded(rounds: Int)
 
     public var description: String {
         switch self {
@@ -83,8 +81,6 @@ public enum TextForegroundError: Error, Equatable, CustomStringConvertible {
             return "malformed chat completions response: \(why)"
         case .transportFailed(let why):
             return "http transport failed: \(why)"
-        case .toolLoopExceeded(let rounds):
-            return "tool loop exceeded \(rounds) rounds without spoken content"
         }
     }
 }
@@ -309,19 +305,13 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
         public var endpoint: HTTPChatEndpoint
         /// Session instructions. Defaults to the pinned PR1 system prompt.
         public var instructions: String
-        /// How many follow-up rounds the model may spend on tool calls inside one
-        /// user turn before the turn fails (the acknowledgement itself is the last
-        /// round).
-        public var maxToolRounds: Int
 
         public init(
             endpoint: HTTPChatEndpoint,
-            instructions: String = CallPrompts.foregroundVoiceSystemPrompt,
-            maxToolRounds: Int = 3
+            instructions: String = CallPrompts.foregroundVoiceSystemPrompt
         ) {
             self.endpoint = endpoint
             self.instructions = instructions
-            self.maxToolRounds = maxToolRounds
         }
     }
 
@@ -544,7 +534,7 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
             "role": .string("user"),
             "content": .string(transcript),
         ]))
-        try await runTurn(utteranceID: utteranceID, kind: .smallTalk, generation: generation)
+        try await runTurn(utteranceID: utteranceID, kind: .smallTalk, transcript: transcript, generation: generation)
     }
 
     /// Appends a `{"status":"cancelled"}` tool result for every unanswered
@@ -584,48 +574,58 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
     /// cancelled turn can never leave the Floor stuck in `.thinking`. On a
     /// cancel the emission belongs to `cancelCurrentTurn` (immediate); this
     /// body stays silent for a superseded generation.
-    private func runTurn(utteranceID: UtteranceID, kind: UtteranceKind, generation: Int) async throws {
+    /// Drives one user turn (issue #35: no chat round 2): ONE request with the
+    /// five intent tools. Tool calls are answered immediately with
+    /// `{"status": "dispatched"}` (I9) and appended to the history
+    /// synchronously, then the turn stops — the spoken acknowledgement is the
+    /// round-1 reply's own `content`, or a local canned line in the
+    /// transcript's language when the model called tools without speaking.
+    /// Emits `turnFinished(utteranceID, spoke:)` exactly once on every exit —
+    /// success, throw, or cancellation (issue #34) — so a failed, silent, or
+    /// cancelled turn can never leave the Floor stuck in `.thinking`. On a
+    /// cancel the emission belongs to `cancelCurrentTurn` (immediate); this
+    /// body stays silent for a superseded generation.
+    private func runTurn(utteranceID: UtteranceID, kind: UtteranceKind, transcript: String, generation: Int) async throws {
         var spoke = false
         do {
-            var round = 0
-            while true {
-                let reply = try await exchange(
-                    messages: conversation,
-                    tools: ChatIntentTools.schemas(),
-                    toolChoiceNone: false
-                )
-                guard turnGeneration == generation else { return }
-                conversation.append(reply.assistantMessage)
-                // T1 emits speech synchronously, so the results append in
-                // the same actor turn as the assistant message today; the
-                // bookkeeping keeps that guarantee if an await ever lands in
-                // between (it already exists for F2, issue #34).
-                unansweredToolCalls = reply.toolCalls
-                if let content = reply.content, !content.isEmpty {
-                    if emitSpeech(utteranceID: utteranceID, kind: kind, text: content) {
-                        spoke = true
-                        currentTurnSpoke = true
-                    }
-                }
-                guard turnGeneration == generation else { return }
-                guard !reply.toolCalls.isEmpty else { break }
-                for call in reply.toolCalls {
-                    onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
-                    onEvent(.toolResult(name: call.name, status: "dispatched"))
-                    conversation.append(.object([
-                        "role": .string("tool"),
-                        "tool_call_id": .string(call.id),
-                        "content": .string(#"{"status":"dispatched"}"#),
-                    ]))
-                }
-                unansweredToolCalls = []
-                round += 1
-                guard round <= configuration.maxToolRounds else {
-                    let error = TextForegroundError.toolLoopExceeded(rounds: configuration.maxToolRounds)
-                    onEvent(.error(message: "\(error)"))
-                    throw error
-                }
+            let reply = try await exchange(
+                messages: conversation,
+                tools: ChatIntentTools.schemas(),
+                toolChoiceNone: false
+            )
+            guard turnGeneration == generation else { return }
+            onEvent(.chatCompleted(utteranceID: utteranceID))
+            conversation.append(reply.assistantMessage)
+            // T1 emits speech synchronously, so the results append in
+            // the same actor turn as the assistant message today; the
+            // bookkeeping keeps that guarantee if an await ever lands in
+            // between (it already exists for F2, issue #34).
+            unansweredToolCalls = reply.toolCalls
+            // The spoken text: the reply's own content, or the local canned
+            // acknowledgement for a silent tool dispatch (issue #35, zero LLM).
+            let spokenText: String?
+            if let content = reply.content, !content.isEmpty {
+                spokenText = content
+            } else if !reply.toolCalls.isEmpty {
+                spokenText = LocalSpokenText.acknowledgement(forTranscript: transcript)
+            } else {
+                spokenText = nil
             }
+            if let text = spokenText, emitSpeech(utteranceID: utteranceID, kind: kind, text: text) {
+                spoke = true
+                currentTurnSpoke = true
+            }
+            guard turnGeneration == generation else { return }
+            for call in reply.toolCalls {
+                onEvent(.toolCall(name: call.name, argumentsJSON: call.arguments))
+                onEvent(.toolResult(name: call.name, status: "dispatched"))
+                conversation.append(.object([
+                    "role": .string("tool"),
+                    "tool_call_id": .string(call.id),
+                    "content": .string(#"{"status":"dispatched"}"#),
+                ]))
+            }
+            unansweredToolCalls = []
         } catch is CancellationError {
             // A cancelled task: the cancel already emitted the terminal
             // event and closed the history (the generation check keeps this
@@ -644,7 +644,6 @@ public actor TextForegroundProvider: ForegroundVoiceProtocol {
         }
         onEvent(.turnFinished(utteranceID: utteranceID, spoke: spoke))
     }
-
     /// One HTTP exchange. Failures emit an `error` event (so the normalized event
     /// stream stays complete for the UI and flight recorder) and throw.
     private func exchange(

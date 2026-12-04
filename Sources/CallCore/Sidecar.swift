@@ -147,6 +147,20 @@ public enum VoiceSidecarRecord: Equatable, Sendable, Codable {
             case ackToSpeechStart
             case bargeInToFlush
             case drainToDelivered
+            /// Per-stage turn latency (issue #35): speech end (push-to-talk
+            /// release / VAD end) to the finalized STT transcript.
+            case speechEndToSTTDone
+            /// STT transcript to the completed chat reply (the chat first-token
+            /// placeholder until streaming lands).
+            case sttDoneToChatDone
+            /// Completed chat reply to the first TTS audio (the full synthesis
+            /// body until streaming lands).
+            case chatDoneToTTSFirstByte
+            /// First TTS audio to the first sample actually rendered.
+            case ttsFirstByteToFirstFrame
+            /// Speech end to the first rendered sample — the total perceived
+            /// latency of the turn.
+            case speechEndToFirstFrame
         }
 
         public let segmentID: SegmentID

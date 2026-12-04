@@ -903,6 +903,7 @@ private final class LiveVoiceSim: @unchecked Sendable {
         case .agentSpeechStarted(_, let kind): return "speech started [\(kind.rawValue)]"
         case .agentSpeechDelta(_, let text): return "speaking: \"\(String(text.prefix(160)))\""
         case .agentSpeechEnded: return "speech ended"
+        case .chatCompleted(let utteranceID): return "chat completed \(utteranceID.rawValue)"
         case .turnFinished(_, let spoke): return "turn finished (spoke: \(spoke))"
         case .speakFailed(let utteranceID): return "speak failed \(utteranceID.rawValue)"
         case .toolCall(let name, let argumentsJSON): return "toolCall \(name) \(String(argumentsJSON.prefix(200)))"

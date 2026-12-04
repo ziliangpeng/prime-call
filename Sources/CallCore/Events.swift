@@ -61,6 +61,12 @@ public enum ForegroundEvent: Equatable, Sendable, Codable {
     /// A foreground tool result; every tool returns immediately (I9).
     case toolResult(name: String, status: String)
     case error(message: String)
+    /// The chat stage of one user turn completed — the model reply (content
+    /// and tool calls) is fully received, before any TTS or speech emission
+    /// (issue #35 latency stamps; until streaming lands, this is also the
+    /// "chat first token" placeholder). Purely observational: no reducer state
+    /// change.
+    case chatCompleted(utteranceID: UtteranceID)
     /// One user turn ended without the agent saying anything (issue #34:
     /// terminal event so a failed or silent turn cannot leave the Floor
     /// stuck in `.thinking`). `spoke` is true when the agent produced any

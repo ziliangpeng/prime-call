@@ -4,7 +4,7 @@ import Testing
 // MARK: - PR1: Foreground Voice system prompt
 
 @Test func systemPromptVersionIsPinned() {
-    #expect(CallPrompts.foregroundVoicePromptVersion == 1)
+    #expect(CallPrompts.foregroundVoicePromptVersion == 2)
     #expect(!CallPrompts.foregroundVoiceSystemPrompt.isEmpty)
 }
 
@@ -21,6 +21,9 @@ import Testing
     // Spoken style: no raw code aloud, bilingual.
     #expect(prompt.contains("matching the user's language"))
     #expect(prompt.contains("Never read raw code"))
+    // Tool messages carry their own spoken sentence (issue #35: no chat
+    // round 2 — the acknowledgement must come from the tool message itself).
+    #expect(prompt.contains("When you call a tool, include one short spoken sentence in the same message"))
     // Ambiguous stop.
     #expect(prompt.contains("Barge-in stops speech only"))
 }

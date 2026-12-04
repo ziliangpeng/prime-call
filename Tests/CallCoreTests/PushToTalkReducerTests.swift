@@ -332,3 +332,56 @@ private func plainDaemonCommands(in effects: [CallEffect]) -> [DaemonCommand] {
         #expect(h.violations.isEmpty)
     }
 }
+
+
+// MARK: - Settle window in push-to-talk (issue #35)
+
+private func scheduledTimers(in effects: [CallEffect], kind: TimerKind) -> [TimerRequest] {
+    effects.compactMap { eff in
+        if case .scheduleTimer(let request) = eff, request.kind == kind { return request }
+        return nil
+    }
+}
+
+/// Push-to-talk ends the turn explicitly at key release, so the settle window
+/// runs at zero (issue #35): the held dispatch's timer fires at the hold
+/// instant and dispatches at once. Hands-free keeps 1.2 s (covered by
+/// `ReducerAndInvariantsTests`).
+@Suite struct PushToTalkSettleWindowTests {
+
+    @Test func zeroWindowSchedulesAtHoldTimeAndDispatchesImmediately() {
+        var h = PTTHarness()
+        h.reducer.settleWindowMilliseconds = 0
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "run tests")))
+        let held = h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "run tests"}"#
+        )))
+        #expect(h.state.voice?.heldDispatch != nil)
+        // The timer fires AT the hold time (a zero window), not 1.2 s later.
+        #expect(scheduledTimers(in: held, kind: .settleWindow).first?.fireAt == ts(200))
+
+        // The elapsed event at the very same instant dispatches at once.
+        let dispatched = h.step(ts(200), .timer(.settleWindowElapsed))
+        #expect(plainDaemonCommands(in: dispatched) == [.prompt(text: "run tests")])
+        #expect(h.state.voice?.heldDispatch == nil)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func handsFreeWindowKeepsTheFullDelay() {
+        var h = PTTHarness()
+        h.reducer.settleWindowMilliseconds = CallReducer.defaultSettleWindowMilliseconds
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .foreground(.userSpeechFinal(utteranceID: UtteranceID("utt-u1"), transcript: "run tests")))
+        h.step(ts(200), .foreground(.toolCall(
+            name: "start_task",
+            argumentsJSON: #"{"instruction": "run tests"}"#
+        )))
+        // Nothing dispatches before the window elapsed.
+        let early = h.step(ts(1_000), .timer(.settleWindowElapsed))
+        #expect(plainDaemonCommands(in: early).isEmpty)
+        let onTime = h.step(ts(1_400), .timer(.settleWindowElapsed))
+        #expect(plainDaemonCommands(in: onTime).count == 1)
+    }
+}

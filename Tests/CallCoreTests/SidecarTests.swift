@@ -52,6 +52,41 @@ private func everyRecordKind() -> [VoiceSidecarRecord] {
             milliseconds: 240,
             at: ts(1_400)
         )),
+        .latencyStamp(.init(
+            segmentID: segmentID("seg-1"),
+            utteranceID: utteranceID("utt-4"),
+            kind: .speechEndToSTTDone,
+            milliseconds: 612,
+            at: ts(2_612)
+        )),
+        .latencyStamp(.init(
+            segmentID: segmentID("seg-1"),
+            utteranceID: utteranceID("utt-4"),
+            kind: .sttDoneToChatDone,
+            milliseconds: 890,
+            at: ts(3_502)
+        )),
+        .latencyStamp(.init(
+            segmentID: segmentID("seg-1"),
+            utteranceID: utteranceID("utt-4"),
+            kind: .chatDoneToTTSFirstByte,
+            milliseconds: 1_450,
+            at: ts(4_952)
+        )),
+        .latencyStamp(.init(
+            segmentID: segmentID("seg-1"),
+            utteranceID: utteranceID("utt-4"),
+            kind: .ttsFirstByteToFirstFrame,
+            milliseconds: 210,
+            at: ts(5_162)
+        )),
+        .latencyStamp(.init(
+            segmentID: segmentID("seg-1"),
+            utteranceID: utteranceID("utt-4"),
+            kind: .speechEndToFirstFrame,
+            milliseconds: 3_162,
+            at: ts(5_162)
+        )),
     ]
 }
 
