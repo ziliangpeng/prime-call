@@ -41,7 +41,22 @@ public final class FloatingPillController {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
-        panel.contentViewController = NSHostingController(rootView: rootView)
+        // The hosting controller must NOT drive the borderless panel's size.
+        // Its default sizingOptions resize the panel to the SwiftUI content
+        // (620x56 collapsed to 293x40); the window resize invalidates
+        // safe-area insets, SwiftUI requests another update, and AppKit
+        // eventually aborts with NSGenericException ("more Update Constraints
+        // in Window passes than there are views"). Keep the panel a fixed
+        // 620x56 and let the pill center inside it; the transparent panel
+        // background hides the extra width.
+        let hostingController = NSHostingController(
+            rootView: AnyView(
+                rootView.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            )
+        )
+        hostingController.sizingOptions = []
+        panel.contentViewController = hostingController
+        panel.setContentSize(NSSize(width: 620, height: 56))
         self.panel = panel
         position()
     }
