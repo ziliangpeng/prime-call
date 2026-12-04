@@ -228,6 +228,11 @@ public final class VoiceModeController {
     @ObservationIgnored private var spokenAnnouncementText: [UtteranceID: String] = [:]
     @ObservationIgnored private var spokenAnnouncementOrder: [UtteranceID] = []
     private static let spokenAnnouncementCapacity = 32
+    /// The board the live foreground provider already carries (issue #36
+    /// review N5): board pushes are skipped while the live board is unchanged,
+    /// so an unchanged board costs no provider round trip. Reset to the start
+    /// board of each segment.
+    @ObservationIgnored private var lastPushedBoard: TaskBoard?
 
     public var isVoiceActive: Bool {
         if case .voice = mode { return true }
@@ -525,6 +530,7 @@ public final class VoiceModeController {
         sidecarRecords = []
         spokenAnnouncementText = [:]
         spokenAnnouncementOrder = []
+        lastPushedBoard = nil
         turnLatencies = [:]
         turnLatencyOrder = []
         pendingSpeechEndAt = nil
@@ -649,11 +655,15 @@ public final class VoiceModeController {
     /// Pushes the live TaskBoard to the foreground provider (issue #36): every
     /// chat request — typed-as-speech or captured audio — rebuilds its system
     /// message from the current board first, so status questions are answered
-    /// from the live state. No-op for providers without live-context support.
+    /// from the live state. An unchanged board is skipped (the provider already
+    /// carries it — no round trip); no-op for providers without live-context
+    /// support.
     private func syncBoardToForeground() async {
         guard let live = foreground as? any LiveContextForegroundVoice else { return }
         let board = state.voice?.taskBoard
             ?? CallReducer.buildTaskBoard(from: state.session)
+        guard board != lastPushedBoard else { return }
+        lastPushedBoard = board
         await live.boardUpdated(board: board)
     }
 
@@ -1119,6 +1129,9 @@ public final class VoiceModeController {
                     foreground = provider
                     providerID = provider.providerID
                     try await provider.start(sessionID: sessionID, segmentID: segmentID, board: board)
+                    // The fresh segment's provider carries the start board
+                    // already (issue #36 review N5).
+                    lastPushedBoard = board
                     warmConnection()
                 } catch {
                     let description = Self.describe(error)
@@ -1148,6 +1161,7 @@ public final class VoiceModeController {
                 let provider = foreground
                 foreground = nil
                 providerID = nil
+                lastPushedBoard = nil
                 await provider?.stop()
 
             case .speak(let utteranceID, let text, let kind):
@@ -1318,7 +1332,11 @@ public final class VoiceModeController {
                 // The steer command carries no customMessage field: a
                 // voice-origin steer appends its envelope as a hidden custom
                 // message first (issue #36; S1: it persists in model context
-                // and starts no turn).
+                // and starts no turn). If the append lands but the steer
+                // fails, a stale envelope remains in worker context with no
+                // steer behind it — accepted: it is context-only (no
+                // instruction executes) and the next dispatch overwrites the
+                // hint (issue #36 review N1).
                 if let envelope {
                     try await service.appendCustomMessage(DaemonClient.envelopeMessage(envelope))
                 }

@@ -552,6 +552,12 @@ private func startVoiceWithSpeech(_ h: inout ReducerHarness) {
         )))
         #expect(daemonCommandPairs(in: asked).isEmpty)
         #expect(userUtteranceRecords(in: asked).isEmpty)
+        // The turn then ends without a dispatch or an answer: the utterance
+        // still gets its I15 disposition instead of being silently dropped
+        // (issue #36 review N3).
+        let finished = h.step(ts(500), .foreground(.turnFinished(utteranceID: UtteranceID("utt-u2"), spoke: false)))
+        #expect(userUtteranceRecords(in: finished).map(\.disposition) == [.foregroundAnswered])
+        #expect(h.reducer.unprocessedUserUtterance == nil)
         #expect(h.violations.isEmpty)
     }
 }
@@ -1767,6 +1773,82 @@ private func check(
         h.step(ts(1_600), .worker(.turnStarted(turnID: TurnID("tA"), wokenBy: .userTurn(turnID: TurnID("turn-1")))))
         #expect(h.reducer.dispatchedTurnTasks.isEmpty)
         #expect(h.state.session.tasks.first?.phase == .running)
+        #expect(h.violations.isEmpty)
+    }
+
+    // MARK: Item 3 review fixes — abort clears the FIFO; symmetric fallbacks
+
+    @Test func stopThenNewTaskIsAttributedToItsOwnTaskAndCompletes() {
+        // Issue #36 review B1: after Stop aborts a queued follow-up, the next
+        // dispatched task must be attributed to itself, complete normally,
+        // and leave no stale task on the board.
+        var h = ReducerHarness()
+        runningTaskWithQueuedFollowUp(&h)
+        #expect(h.state.session.tasks.map(\.phase) == [.running, .created])
+        #expect(h.reducer.dispatchedTurnTasks.map(\.taskID) == [TaskID("task-2")])
+
+        // Stop: the abort lands, A and the queued B die, and the FIFO —
+        // whose only entry was B's never-starting turn — is emptied.
+        h.step(ts(3_500), .ui(.stopPressed))
+        h.step(ts(3_600), .worker(.turnEnded(turnID: TurnID("tA"), finalText: "")))
+        #expect(h.state.session.tasks.map(\.phase) == [.aborted, .aborted])
+        #expect(h.reducer.dispatchedTurnTasks.isEmpty)
+
+        // A new task C is dispatched and runs: attributed to itself.
+        h.step(ts(4_000), .ui(.composerSubmitted(text: "run task C")))
+        #expect(h.reducer.dispatchedTurnTasks.map(\.taskID) == [TaskID("task-3")])
+        h.step(ts(4_100), .worker(.turnStarted(turnID: TurnID("tC"), wokenBy: .userTurn(turnID: TurnID("turn-3")))))
+        #expect(h.state.session.tasks.map(\.phase) == [.aborted, .aborted, .running])
+        h.step(ts(5_000), .worker(.turnEnded(turnID: TurnID("tC"), finalText: "Task C finished.")))
+        #expect(h.state.session.tasks.map(\.phase) == [.aborted, .aborted, .completed])
+        #expect(h.reducer.dispatchedTurnTasks.isEmpty)
+        // The live board (the status source, issue #36 item 2) shows no
+        // stale running or queued task.
+        #expect(!h.state.session.tasks.contains { $0.phase == .created || $0.phase == .running })
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func staleFIFOEntryForADeadTaskIsSkippedAtPop() {
+        // Defense in depth (issue #36 review B1): even when a stale entry
+        // survives (a lost turnStarted, or a task ended by the attach
+        // mid-turn fallback), the pop skips it instead of attributing the
+        // next turn to a dead task.
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .ui(.composerSubmitted(text: "run task A")))
+        // A turn whose start was never seen ends mid-attach: the fallback
+        // completes A, but A's FIFO entry is still queued.
+        h.step(ts(200), .worker(.turnEnded(turnID: TurnID("tLost"), finalText: "A done.")))
+        #expect(h.state.session.tasks.map(\.phase) == [.completed])
+        #expect(h.reducer.dispatchedTurnTasks.map(\.taskID) == [TaskID("task-1")])
+
+        // Task B is dispatched; its turn pops past A's dead entry.
+        h.step(ts(300), .ui(.composerSubmitted(text: "run task B")))
+        h.step(ts(400), .worker(.turnStarted(turnID: TurnID("tB"), wokenBy: .userTurn(turnID: TurnID("turn-2")))))
+        #expect(h.state.session.tasks.map(\.phase) == [.completed, .running])
+        h.step(ts(500), .worker(.turnEnded(turnID: TurnID("tB"), finalText: "B done.")))
+        #expect(h.state.session.tasks.map(\.phase) == [.completed, .completed])
+        #expect(h.reducer.dispatchedTurnTasks.isEmpty)
+        #expect(h.violations.isEmpty)
+    }
+
+    @Test func externalUserTurnWithEmptyFIFOTouchesNoTask() {
+        // Issue #36 review B2: with no dispatch pending (an external client
+        // prompted the daemon), a user-woken turn promotes no task AND
+        // completes no task — the empty-FIFO fallbacks are symmetric.
+        var h = ReducerHarness()
+        h.enterVoice(at: ts(0))
+        h.step(ts(100), .ui(.composerSubmitted(text: "run A")))
+        h.step(ts(200), .worker(.turnStarted(turnID: TurnID("tA"), wokenBy: .userTurn(turnID: TurnID("turn-1")))))
+        h.step(ts(300), .worker(.turnEnded(turnID: TurnID("tA"), finalText: "A done.")))
+        #expect(h.state.session.tasks.map(\.phase) == [.completed])
+        #expect(h.reducer.dispatchedTurnTasks.isEmpty)
+
+        h.step(ts(400), .worker(.turnStarted(turnID: TurnID("tExt"), wokenBy: .userTurn(turnID: TurnID("ext-1")))))
+        #expect(h.state.session.tasks.map(\.phase) == [.completed])
+        h.step(ts(500), .worker(.turnEnded(turnID: TurnID("tExt"), finalText: "External work done.")))
+        #expect(h.state.session.tasks.map(\.phase) == [.completed])
+        #expect(h.state.session.worker == .idle)
         #expect(h.violations.isEmpty)
     }
 

@@ -175,15 +175,9 @@ actor FakeTextDaemon: TextDaemonService {
     }
 
     func appendCustomMessage(_ message: DaemonClient.HiddenCustomMessage) async throws {
+        // Records only: a hidden custom message is display: false and starts
+        // no daemon turn (S1), so the fake emits nothing (issue #36 review N4).
         appendedCustomMessages.append(message)
-        nextSeq += 1
-        emit(.transcriptAppended(TranscriptMessage(
-            id: MessageID("custom\(nextSeq)"),
-            seq: nextSeq,
-            role: .assistant,
-            text: "",
-            at: Timestamp(millisecondsSinceEpoch: 0)
-        )))
     }
 
     func stop() async throws {

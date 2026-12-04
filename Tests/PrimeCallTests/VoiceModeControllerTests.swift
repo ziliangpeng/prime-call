@@ -640,20 +640,27 @@ struct VoiceModeControllerTests {
         await daemon.emit(.connected)
         await enterVoice(voice)
 
-        // First turn: the board is still empty (no tasks yet).
+        // First turn: the board is still empty — identical to the start
+        // board the provider already carries, so the push is skipped (no
+        // round trip for an unchanged board, issue #36 review N5).
         await voice.submitSimulatedSpeech("Run the test suite")
-        let boards = factory.lastMock?.boardUpdateBoards ?? []
-        #expect(boards.count == 1)
-        #expect(boards[0].entries.isEmpty)
+        var boards = factory.lastMock?.boardUpdateBoards ?? []
+        #expect(boards.isEmpty)
 
         // The start_task dispatch creates task-1; the second turn's board
         // push must carry it.
         await waitUntilAsync { await daemon.promptCalls.count == 1 }
         await voice.submitSimulatedSpeech("What is running")
-        let boardsAfter = factory.lastMock?.boardUpdateBoards ?? []
-        #expect(boardsAfter.count == 2)
-        #expect(boardsAfter[1].entries.contains { $0.taskID == TaskID("task-1") })
-        #expect(boardsAfter[1].entries.first?.phase == .created)
+        boards = factory.lastMock?.boardUpdateBoards ?? []
+        #expect(boards.count == 1)
+        #expect(boards[0].entries.contains { $0.taskID == TaskID("task-1") })
+        #expect(boards[0].entries.first?.phase == .created)
+
+        // An unchanged board pushes nothing: a third turn without any board
+        // change skips the round trip entirely.
+        await voice.submitSimulatedSpeech("Thanks")
+        boards = factory.lastMock?.boardUpdateBoards ?? []
+        #expect(boards.count == 1)
         #expect(voice.invariantViolations.isEmpty)
     }
 

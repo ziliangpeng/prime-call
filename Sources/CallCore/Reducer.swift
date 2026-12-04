@@ -646,12 +646,20 @@ public struct CallReducer: Equatable, Sendable, Codable {
             effects.append(.cancelTimer(.floorStuck))
 
         case .turnFinished(let uttID, _):
-            guard case .voice = state.session.mode else { return }
+            guard case .voice(let segID) = state.session.mode else { return }
             // Matched by utterance id (issue #34): a late turnFinished from
             // an older turn must not reopen the Floor for a newer one.
             guard activeTurnUtteranceID == uttID else { return }
             activeTurnUtteranceID = nil
             activeTurnTranscript = nil
+            // I15 completeness (issue #36 review N3): a turn that ended
+            // without a dispatch or a spoken answer still owes its utterance
+            // a disposition — record it as foreground-answered so the audit
+            // trail is complete and the next utterance cannot silently
+            // overwrite it.
+            if unprocessedUserUtterance != nil {
+                linkUnprocessed(disposition: .foregroundAnswered, segmentID: segID, state: &state, now: now, effects: &effects)
+            }
             effects.append(.cancelTimer(.floorStuck))
             // A turn that ended without any agent speech leaves `.thinking`
             // at once (STT error, empty STT, chat error, tool-loop error, a
@@ -1118,21 +1126,33 @@ public struct CallReducer: Equatable, Sendable, Codable {
             if !replayed {
                 switch wokenBy {
                 case .userTurn:
-                    let attributed = dispatchedTurnTasks.isEmpty
-                        ? nil
-                        : dispatchedTurnTasks.removeFirst()
-                    if let taskID = attributed?.taskID {
+                    // Pop entries until one can still claim this wake: an
+                    // entry whose task is no longer queued (aborted, already
+                    // ended — the daemon queue was cleared, or a turnStarted
+                    // was lost) can never start, so the next live entry takes
+                    // the slot instead of a dead task being attributed
+                    // (issue #36 review B1). Entries without a task (an
+                    // update-task follow-up) always claim.
+                    var attributed: TaskID?
+                    while let entry = dispatchedTurnTasks.first {
+                        dispatchedTurnTasks.removeFirst()
+                        if let taskID = entry.taskID,
+                           !state.session.tasks.contains(where: { $0.id == taskID && $0.phase == .created }) {
+                            continue
+                        }
+                        attributed = entry.taskID
+                        break
+                    }
+                    if let taskID = attributed {
                         if let idx = state.session.tasks.lastIndex(where: { $0.id == taskID && $0.phase == .created }) {
                             state.session.tasks[idx].phase = .running
                         }
                         distiller.attribute(turnID: turnID, taskID: taskID)
-                    } else if dispatchedTurnTasks.isEmpty,
-                              let idx = state.session.tasks.lastIndex(where: { $0.phase == .created }) {
-                        // No dispatched turn was pending: an external client
-                        // prompted the daemon. The newest queued task is the
-                        // best guess (the pre-attribution behavior).
-                        state.session.tasks[idx].phase = .running
                     }
+                    // An empty FIFO means no Prime Call dispatch is pending
+                    // (an external client prompted the daemon): nothing is
+                    // promoted, and the matching turnEnded completes nothing
+                    // either — the fallbacks are symmetric (issue #36 review B2).
                 case .trackedChild(let childID):
                     // The child's wake belongs to the task it was spawned for;
                     // the task itself keeps its phase.
@@ -1175,11 +1195,15 @@ public struct CallReducer: Equatable, Sendable, Codable {
                     }
                     if wasAborting {
                         // The abort cleared the daemon queue: every task still
-                        // queued or running will never run again.
+                        // queued or running will never run again, and their
+                        // dispatched turns will never start — the attribution
+                        // FIFO is emptied so the next task is attributed to
+                        // itself, not to a dead one (issue #36 review B1).
                         for idx in state.session.tasks.indices
                         where state.session.tasks[idx].phase == .created || state.session.tasks[idx].phase == .running {
                             state.session.tasks[idx].phase = .aborted
                         }
+                        dispatchedTurnTasks.removeAll()
                     }
                 }
             }
