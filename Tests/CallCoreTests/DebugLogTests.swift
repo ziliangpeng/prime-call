@@ -148,7 +148,11 @@ import Testing
 
     @Test func utteranceAudioWrittenOnlyWhenCaptureIsOn() async throws {
         let root = makeRoot()
-        let log = DebugLog(root: root, sessionID: SessionID("session-alpha"))
+        let log = DebugLog(
+            root: root,
+            sessionID: SessionID("session-alpha"),
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        )
         let pcm = Data([0x01, 0x02, 0x03, 0x04])
 
         // Off by default: nothing is written and no URL is returned.
@@ -160,7 +164,7 @@ import Testing
         log.savesUtteranceAudio = true
         let url = try #require(log.saveUtteranceAudio(utteranceID: UtteranceID("spoken_1"), pcm16: pcm))
         await log.flush()
-        #expect(url == sessionFolder(root).appendingPathComponent("audio").appendingPathComponent("spoken_1.wav"))
+        #expect(url == sessionFolder(root).appendingPathComponent("audio").appendingPathComponent("1700000000000_spoken_1.wav"))
         let wav = try Data(contentsOf: url)
         #expect(String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF")
         #expect(String(decoding: wav.subdata(in: 8..<12), as: UTF8.self) == "WAVE")
@@ -169,7 +173,84 @@ import Testing
         #expect(wav.count == 44 + pcm.count)
         let line = try #require(try readLines(sessionFolder(root).appendingPathComponent("debug.jsonl")).last)
         #expect(line["kind"] == "stt.audioSaved")
-        #expect(line["file"] == "spoken_1.wav")
+        #expect(line["file"] == "1700000000000_spoken_1.wav")
+    }
+
+    @Test func sameUtteranceIDInALaterSegmentDoesNotOverwriteTheEarlierWAV() async throws {
+        let root = makeRoot()
+        let clock = Locked(Date(timeIntervalSince1970: 1_700_000_000))
+        let log = DebugLog(root: root, sessionID: SessionID("session-alpha"), now: { clock.value })
+        log.savesUtteranceAudio = true
+        let first = try #require(log.saveUtteranceAudio(utteranceID: UtteranceID("spoken_1"), pcm16: Data([1, 2])))
+        await log.flush()
+        clock.value = Date(timeIntervalSince1970: 1_700_000_060)
+        let second = try #require(log.saveUtteranceAudio(utteranceID: UtteranceID("spoken_1"), pcm16: Data([3, 4])))
+        await log.flush()
+
+        #expect(first != second)
+        #expect(try Data(contentsOf: first).suffix(2) == Data([1, 2]))
+        #expect(try Data(contentsOf: second).suffix(2) == Data([3, 4]))
+    }
+
+    // MARK: Re-open never truncates
+
+    @Test func reopeningTheLogAppendsInsteadOfTruncating() async throws {
+        let root = makeRoot()
+        let id = SessionID("session-alpha")
+        func record(_ segment: String) -> VoiceSidecarRecord {
+            .segmentEnd(VoiceSidecarRecord.SegmentEnd(
+                segmentID: SegmentID(segment),
+                reason: .userExit,
+                endedAt: Timestamp(millisecondsSinceEpoch: 2_000)
+            ))
+        }
+
+        let first = DebugLog(root: root, sessionID: id)
+        first.log("line.one")
+        first.appendSidecar(record("seg-1"))
+        await first.flush()
+
+        // A relaunch: a brand-new DebugLog on the same root and session.
+        let second = DebugLog(root: root, sessionID: id)
+        second.log("line.two")
+        second.appendSidecar(record("seg-2"))
+        // A session switch A→B→A re-opens the handles too.
+        second.bind(sessionID: SessionID("session-beta"))
+        second.bind(sessionID: id)
+        second.log("line.three")
+        await second.flush()
+
+        let debug = try readLines(sessionFolder(root).appendingPathComponent("debug.jsonl"))
+        #expect(debug.map { $0["kind"] } == ["line.one", "line.two", "line.three"])
+        let sidecar = try String(
+            contentsOf: sessionFolder(root).appendingPathComponent("voice.jsonl"),
+            encoding: .utf8
+        )
+        #expect(try VoiceSidecar.decodeLines(sidecar) == [record("seg-1"), record("seg-2")])
+    }
+
+    // MARK: Secret scrubbing
+
+    @Test func errorFieldsAreScrubbedOfSecrets() async throws {
+        let root = makeRoot()
+        let log = DebugLog(root: root, sessionID: SessionID("session-alpha"))
+        log.log("stt.error", [
+            "utteranceID": "spoken_1",
+            "error": "transportFailed(https://user:pw@gateway.example.com/v1/audio?api_key=FAKE-KEY-123&model=x) Authorization: Bearer FAKE-TOKEN-456",
+        ])
+        log.log("chat.error", ["error": #"{"error":"bad key","api_key": "FAKE-KEY-789"}"#])
+        await log.flush()
+
+        let text = try String(
+            contentsOf: sessionFolder(root).appendingPathComponent("debug.jsonl"),
+            encoding: .utf8
+        )
+        for secret in ["FAKE-KEY-123", "FAKE-TOKEN-456", "FAKE-KEY-789", "user:pw"] {
+            #expect(!text.contains(secret), "\(secret) leaked")
+        }
+        let lines = try readLines(sessionFolder(root).appendingPathComponent("debug.jsonl"))
+        #expect(lines[0]["error"]?.contains("gateway.example.com/v1/audio") == true)
+        #expect(lines[0]["utteranceID"] == "spoken_1")
     }
 
     // MARK: Session rebinding
@@ -192,6 +273,14 @@ import Testing
 
     @Test func sessionFolderNamesAreSanitized() {
         #expect(DebugLog.sessionDirectoryName(for: SessionID("../etc/passwd")) == ".._etc_passwd")
+        // "." and ".." must never name the sessions folder or the log root.
+        #expect(DebugLog.sessionDirectoryName(for: SessionID("..")) == "session")
+        #expect(DebugLog.sessionDirectoryName(for: SessionID(".")) == "session")
+        let at = Date(timeIntervalSince1970: 1)
+        let log = DebugLog(root: makeRoot(), sessionID: SessionID(".."))
+        #expect(log.utteranceAudioURL(utteranceID: UtteranceID(".."), at: at).lastPathComponent == "1000_utterance.wav")
+        #expect(log.utteranceAudioURL(utteranceID: UtteranceID("../x"), at: at).lastPathComponent == "1000____x.wav")
+        #expect(log.utteranceAudioURL(utteranceID: UtteranceID("."), at: at).deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "session")
         // Unicode letters are safe single path components and stay readable.
         #expect(DebugLog.sessionDirectoryName(for: SessionID("日本語")) == "日本語")
         #expect(DebugLog.sessionDirectoryName(for: SessionID("")) == "session")
@@ -216,6 +305,30 @@ import Testing
 
     // MARK: Retention
 
+    @Test func pruneSessionsKeepsRecentlyWrittenFoldersCreatedLongAgo() throws {
+        let root = makeRoot()
+        let sessions = root.appendingPathComponent("sessions", isDirectory: true)
+        let active = sessions.appendingPathComponent("session-active", isDirectory: true)
+        let stale = sessions.appendingPathComponent("session-stale", isDirectory: true)
+        for folder in [active, stale] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("x\n".utf8).write(to: folder.appendingPathComponent("debug.jsonl"))
+        }
+        let long = Date(timeIntervalSinceNow: -40 * 86_400)
+        // Both folders were created long ago; only `active` was written recently.
+        for path in [active.path, stale.path, active.appendingPathComponent("debug.jsonl").path, stale.appendingPathComponent("debug.jsonl").path] {
+            try FileManager.default.setAttributes([.creationDate: long, .modificationDate: long], ofItemAtPath: path)
+        }
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -3_600)],
+            ofItemAtPath: active.appendingPathComponent("debug.jsonl").path
+        )
+
+        DebugLog.pruneSessions(root: root)
+        #expect(FileManager.default.fileExists(atPath: active.path))
+        #expect(!FileManager.default.fileExists(atPath: stale.path))
+    }
+
     @Test func pruneSessionsDeletesOnlyOldFolders() throws {
         let root = makeRoot()
         let sessions = root.appendingPathComponent("sessions", isDirectory: true)
@@ -225,16 +338,27 @@ import Testing
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
         try FileManager.default.setAttributes(
-            [.creationDate: Date(timeIntervalSinceNow: -20 * 86_400)],
+            [.modificationDate: Date(timeIntervalSinceNow: -20 * 86_400)],
             ofItemAtPath: old.path
         )
         try FileManager.default.setAttributes(
-            [.creationDate: Date(timeIntervalSinceNow: -86_400)],
+            [.modificationDate: Date(timeIntervalSinceNow: -86_400)],
             ofItemAtPath: fresh.path
         )
 
         DebugLog.pruneSessions(root: root)
         #expect(!FileManager.default.fileExists(atPath: old.path))
         #expect(FileManager.default.fileExists(atPath: fresh.path))
+    }
+}
+
+/// A tiny lock-guarded box so a test can advance an injected clock.
+private final class Locked<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value
+    init(_ value: Value) { stored = value }
+    var value: Value {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
     }
 }

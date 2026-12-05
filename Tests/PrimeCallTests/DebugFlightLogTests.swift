@@ -61,11 +61,10 @@ struct DebugFlightLogTests {
         #expect(dispatched)
 
         await voice.endVoiceMode()
-        let exited = await waitUntil {
-            if case .text = voice.mode { return true }
-            return false
+        guard case .text = voice.mode else {
+            Issue.record("voice mode should have ended")
+            return
         }
-        #expect(exited)
 
         // The writer's explicit barrier: everything queued is on disk.
         await debugLog.flush()
@@ -112,6 +111,7 @@ struct DebugFlightLogTests {
         // envelope (issue #36) — not just the command name.
         let command = try #require(lines.first { $0["kind"] == "worker.command" })
         #expect(command["command"] == "prompt")
+        #expect(command["turnID"]?.isEmpty == false)
         #expect(command["text"] == "Write a haiku about sea shells")
         let envelope = try #require(command["envelope"])
         #expect(envelope != "none")

@@ -11,7 +11,9 @@ cd "$(dirname "$0")/.."
 # Support during tests: point the log root at a throwaway directory unless a
 # test already exported one.
 if [[ -z "${PRIME_CALL_LOG_DIR:-}" ]]; then
-    export PRIME_CALL_LOG_DIR="$(mktemp -d)"
+    PRIME_CALL_LOG_DIR="$(mktemp -d)"
+    export PRIME_CALL_LOG_DIR
+    trap 'rm -rf "$PRIME_CALL_LOG_DIR"' EXIT
 fi
 
 normalize_filter() {
@@ -57,13 +59,14 @@ fi
 # extra framework paths — an exact path match would miss a relocated CLT.
 DEV_DIR="$(xcode-select -p)"
 if [[ "$DEV_DIR" == */Contents/Developer ]]; then
-    exec swift test ${args[@]+"${args[@]}"}
+    swift test ${args[@]+"${args[@]}"}
+else
+    FW="$DEV_DIR/Library/Developer/Frameworks"
+    LIB="$DEV_DIR/Library/Developer/usr/lib"
+    swift test \
+        -Xswiftc -F"$FW" \
+        -Xlinker -F"$FW" \
+        -Xlinker -rpath -Xlinker "$FW" \
+        -Xlinker -rpath -Xlinker "$LIB" \
+        ${args[@]+"${args[@]}"}
 fi
-FW="$DEV_DIR/Library/Developer/Frameworks"
-LIB="$DEV_DIR/Library/Developer/usr/lib"
-exec swift test \
-    -Xswiftc -F"$FW" \
-    -Xlinker -F"$FW" \
-    -Xlinker -rpath -Xlinker "$FW" \
-    -Xlinker -rpath -Xlinker "$LIB" \
-    ${args[@]+"${args[@]}"}

@@ -6,7 +6,7 @@
 /// ```
 /// <root>/sessions/<sessionId>/voice.jsonl     one `VoiceSidecarRecord` per line
 /// <root>/sessions/<sessionId>/debug.jsonl     one JSON event object per line
-/// <root>/sessions/<sessionId>/audio/<id>.wav  optional utterance captures
+/// <root>/sessions/<sessionId>/audio/<ms>_<id>.wav  optional utterance captures
 /// ```
 ///
 /// `<root>` is `~/Library/Application Support/PrimeCall` by default
@@ -54,9 +54,11 @@ public final class DebugLog: @unchecked Sendable {
             .appendingPathComponent("PrimeCall", isDirectory: true)
     }
 
-    /// Deletes session folders older than the retention window. The cutoff
-    /// uses the folder's creation date, so a folder written today but created
-    /// long ago still counts as old only by its own clock.
+    /// Deletes session folders that have not been written for longer than the
+    /// retention window. A folder's age is its most recent modification time
+    /// (the folder itself or any file inside it), never its creation date, so
+    /// a long-lived session that is still being logged is always kept. Does
+    /// blocking file I/O: call it off the main actor.
     public static func pruneSessions(
         root: URL,
         olderThanDays days: Int = DebugLog.sessionRetentionDays,
@@ -66,19 +68,32 @@ public final class DebugLog: @unchecked Sendable {
         guard
             let children = try? FileManager.default.contentsOfDirectory(
                 at: sessions,
-                includingPropertiesForKeys: [.creationDateKey]
+                includingPropertiesForKeys: [.isDirectoryKey]
             )
         else { return }
         let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
         for child in children {
             guard
-                let values = try? child.resourceValues(forKeys: [.creationDateKey, .isDirectoryKey]),
+                let values = try? child.resourceValues(forKeys: [.isDirectoryKey]),
                 values.isDirectory == true,
-                let created = values.creationDate,
-                created < cutoff
+                let modified = lastModification(of: child),
+                modified < cutoff
             else { continue }
             try? FileManager.default.removeItem(at: child)
         }
+    }
+
+    /// The newest modification time of `folder` and everything inside it.
+    private static func lastModification(of folder: URL) -> Date? {
+        let keys: [URLResourceKey] = [.contentModificationDateKey]
+        var newest = try? folder.resourceValues(forKeys: Set(keys)).contentModificationDate
+        let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys)
+        while let entry = entries?.nextObject() as? URL {
+            guard let date = try? entry.resourceValues(forKeys: Set(keys)).contentModificationDate
+            else { continue }
+            if newest.map({ date > $0 }) ?? true { newest = date }
+        }
+        return newest
     }
 
     // MARK: Instance
@@ -179,6 +194,9 @@ public final class DebugLog: @unchecked Sendable {
         guard isEnabled else { return }
         queue.async { [self] in
             var object = fields
+            for key in Self.redactedFieldKeys {
+                if let value = object[key] { object[key] = Self.redact(value) }
+            }
             object["ts"] = isoFormatter.string(from: now())
             object["kind"] = kind
             guard let data = try? encoder.encode(object) else { return }
@@ -206,6 +224,37 @@ public final class DebugLog: @unchecked Sendable {
         }
     }
 
+    // MARK: Secret scrubbing
+
+    /// Fields that carry error text (transport errors embed URLs, server
+    /// error bodies embed echoed credentials); `log(_:_:)` scrubs them.
+    static let redactedFieldKeys = ["error", "reason", "detail", "message"]
+
+    /// Strips credentials from free-form error text: `user:pass@` URL
+    /// userinfo, URL query strings, `Bearer` tokens, and `key=` / `token=` /
+    /// `secret=` / `password=` / `authorization=` style assignments (also the
+    /// JSON `"api_key": "…"` form).
+    public static func redact(_ text: String) -> String {
+        var result = text
+        let steps: [(pattern: String, template: String)] = [
+            (#"(://)[^/\s@"']+@"#, "$1"),
+            (#"(?i)(https?://[^\s?"'\)\}\]>\\]*)\?[^\s"'\)\}\]>\\]*"#, "$1?<redacted>"),
+            (#"(?i)bearer\s+[A-Za-z0-9._~+/=-]+"#, "Bearer <redacted>"),
+            (
+                #"(?i)(["']?(?:api[_-]?key|key|token|secret|password|authorization)["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s"',&]+)"#,
+                "$1<redacted>"
+            ),
+        ]
+        for step in steps {
+            result = result.replacingOccurrences(
+                of: step.pattern,
+                with: step.template,
+                options: .regularExpression
+            )
+        }
+        return result
+    }
+
     // MARK: Voice sidecar
 
     /// Appends one record to `voice.jsonl` (A2). Always written, regardless
@@ -220,11 +269,14 @@ public final class DebugLog: @unchecked Sendable {
 
     // MARK: Utterance audio capture
 
-    /// Where one utterance's WAV would live (pure path math, no I/O).
-    public func utteranceAudioURL(utteranceID: UtteranceID) -> URL {
+    /// Where one utterance's WAV would live (pure path math, no I/O). The
+    /// file name starts with the capture time in milliseconds because
+    /// utterance ids restart in every Voice segment (`spoken_1` again in
+    /// segment 2) and must never overwrite an earlier capture.
+    public func utteranceAudioURL(utteranceID: UtteranceID, at date: Date) -> URL {
         sessionDirectory()
             .appendingPathComponent("audio", isDirectory: true)
-            .appendingPathComponent(Self.wavFileName(for: utteranceID))
+            .appendingPathComponent(Self.wavFileName(for: utteranceID, at: date))
     }
 
     /// Saves one utterance's PCM (mono 16-bit, `sampleRate` Hz) as a WAV
@@ -238,7 +290,7 @@ public final class DebugLog: @unchecked Sendable {
         sampleRate: Int = 24_000
     ) -> URL? {
         guard savesUtteranceAudio, !pcm16.isEmpty else { return nil }
-        let url = utteranceAudioURL(utteranceID: utteranceID)
+        let url = utteranceAudioURL(utteranceID: utteranceID, at: now())
         let wav = Self.wav(pcm16: pcm16, sampleRate: sampleRate)
         let fileName = url.lastPathComponent
         queue.async { [self] in
@@ -303,13 +355,12 @@ public final class DebugLog: @unchecked Sendable {
                     withIntermediateDirectories: true,
                     attributes: [FileAttributeKey.posixPermissions: 0o700]
                 )
-                FileManager.default.createFile(
-                    atPath: url.path,
-                    contents: nil,
-                    attributes: [FileAttributeKey.posixPermissions: 0o600]
-                )
-                handle = try FileHandle(forWritingTo: url)
-                try handle?.seekToEnd()
+                // O_APPEND without O_TRUNC: reopening a handle (relaunch,
+                // session switch A→B→A, retry after a write error) never
+                // truncates the lines already on disk.
+                let descriptor = open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+                guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+                handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             }
             var line = data
             line.append(0x0A)
@@ -340,8 +391,8 @@ public final class DebugLog: @unchecked Sendable {
 
     /// Maps an identifier onto a safe single path component: anything
     /// outside `[A-Za-z0-9._-]` collapses to `_`, the result is truncated,
-    /// and an empty result falls back to `fallback`. A hostile id can never
-    /// escape its folder.
+    /// and an empty or all-dot result (`.`, `..`) falls back to `fallback`.
+    /// A hostile id can never name anything but a direct child folder.
     public static func safePathComponent(_ raw: String, fallback: String) -> String {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "._-")
@@ -349,17 +400,18 @@ public final class DebugLog: @unchecked Sendable {
             raw.unicodeScalars.map { allowed.contains($0) ? $0 : "_" }
         ))
         let trimmed = String(mapped.prefix(128))
-        return trimmed.isEmpty ? fallback : trimmed
+        return trimmed.allSatisfy({ $0 == "." }) ? fallback : trimmed
     }
 
     public static func sessionDirectoryName(for sessionID: SessionID) -> String {
         safePathComponent(sessionID.rawValue, fallback: "session")
     }
 
-    static func wavFileName(for utteranceID: UtteranceID) -> String {
+    static func wavFileName(for utteranceID: UtteranceID, at date: Date) -> String {
         let mapped = safePathComponent(utteranceID.rawValue, fallback: "utterance")
             .replacingOccurrences(of: ".", with: "_")
-        return "\(mapped).wav"
+        let milliseconds = Int((date.timeIntervalSince1970 * 1000).rounded())
+        return "\(milliseconds)_\(mapped).wav"
     }
 
     /// A canonical 44-byte-header mono 16-bit WAV wrapping raw PCM.

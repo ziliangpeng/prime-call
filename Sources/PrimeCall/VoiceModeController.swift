@@ -1168,8 +1168,8 @@ public final class VoiceModeController {
     private func execute(_ effects: [CallEffect]) async {
         for effect in effects {
             switch effect {
-            case .daemonCommand(_, let command):
-                await sendDaemonCommand(command)
+            case .daemonCommand(let turnID, let command):
+                await sendDaemonCommand(command, turnID: turnID)
 
             case .foregroundStart(_, let segmentID, let board):
                 // The debug toggles apply per segment (Settings footer says so).
@@ -1417,8 +1417,8 @@ public final class VoiceModeController {
     /// foreground never speaks raw verbs). `abort` follows P6 —
     /// `abort_and_clear_queue` plus `resume_queue` — which is exactly
     /// `TextDaemonService.stop()`.
-    private func sendDaemonCommand(_ command: DaemonCommand) async {
-        debugLog?.log("worker.command", Self.daemonCommandLogFields(command))
+    private func sendDaemonCommand(_ command: DaemonCommand, turnID: TurnID) async {
+        debugLog?.log("worker.command", Self.daemonCommandLogFields(command, turnID: turnID))
         do {
             switch command {
             case .prompt(let text, let envelope):
@@ -1454,6 +1454,7 @@ public final class VoiceModeController {
             let description = Self.describe(error)
             debugLog?.log("error", [
                 "stage": "daemonCommand",
+                "turnID": turnID.rawValue,
                 "error": description,
             ])
             lastError = description
@@ -1462,17 +1463,20 @@ public final class VoiceModeController {
 
     /// The dispatch line's fields (A7): the command, its Heard text, and the
     /// full hidden-context envelope the worker receives (issue #36).
-    private static func daemonCommandLogFields(_ command: DaemonCommand) -> [String: String] {
+    private static func daemonCommandLogFields(_ command: DaemonCommand, turnID: TurnID) -> [String: String] {
+        var fields: [String: String]
         switch command {
         case .prompt(let text, let envelope):
-            return ["command": "prompt", "text": text, "envelope": envelope ?? "none"]
+            fields = ["command": "prompt", "text": text, "envelope": envelope ?? "none"]
         case .followUp(let text, let envelope):
-            return ["command": "followUp", "text": text, "envelope": envelope ?? "none"]
+            fields = ["command": "followUp", "text": text, "envelope": envelope ?? "none"]
         case .steer(let text, let envelope):
-            return ["command": "steer", "text": text, "envelope": envelope ?? "none"]
+            fields = ["command": "steer", "text": text, "envelope": envelope ?? "none"]
         case .abort:
-            return ["command": "abort"]
+            fields = ["command": "abort"]
         }
+        fields["turnID"] = turnID.rawValue
+        return fields
     }
 
     /// One announcement: digest the distilled worker text out-of-band (A3), then

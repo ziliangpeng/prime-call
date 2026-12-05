@@ -174,16 +174,17 @@ private func debugLines(_ root: URL) throws -> [[String: String]] {
         // On: the exact PCM sent to STT lands as a WAV.
         let onRoot = makeRoot()
         try await runScriptedTurn(debugLog: makeDebugLog(root: onRoot), saveAudio: true)
-        let wavURL = onRoot
+        let audioDirectory = onRoot
             .appendingPathComponent("sessions", isDirectory: true)
             .appendingPathComponent("sess_alpha", isDirectory: true)
             .appendingPathComponent("audio")
-            .appendingPathComponent("spoken_1.wav")
-        let wav = try Data(contentsOf: wavURL)
-        #expect(String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF")
-        #expect(wav.count == 44 + 43_200)
         let onLines = try debugLines(onRoot)
         let saved = try #require(onLines.first { $0["kind"] == "stt.audioSaved" })
-        #expect(saved["file"] == "spoken_1.wav")
+        // Captures are named `<timestamp-ms>_<utteranceID>.wav`.
+        let fileName = try #require(saved["file"])
+        #expect(fileName.hasSuffix("_spoken_1.wav"))
+        let wav = try Data(contentsOf: audioDirectory.appendingPathComponent(fileName))
+        #expect(String(decoding: wav.prefix(4), as: UTF8.self) == "RIFF")
+        #expect(wav.count == 44 + 43_200)
     }
 }

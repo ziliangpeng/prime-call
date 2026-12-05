@@ -100,7 +100,7 @@ variables (`PRIME_CALL_REALTIME_URL`, `PRIME_CALL_API_KEY`) — see `prime-call-
 
 Every voice session writes a flight recorder under
 `~/Library/Application Support/PrimeCall/sessions/<sessionId>/` (override the
-root with `PRIME_CALL_LOG_DIR`; folders older than 14 days are deleted at
+root with `PRIME_CALL_LOG_DIR`; folders not written for 14 days are deleted at
 launch):
 
 - `voice.jsonl` — the voice sidecar: delivery states, voice-only messages,
@@ -109,11 +109,13 @@ launch):
   transitions, every reducer step, STT / chat / TTS requests and results,
   sentence cuts, digests, announcements, playback events, worker dispatches,
   errors, and a per-turn latency summary.
-- `audio/<utteranceID>.wav` — each utterance sent to STT, when "Save
+- `audio/<timestamp-ms>_<utteranceID>.wav` — each utterance sent to STT, when "Save
   utterance audio" is on in Settings (default off).
 
-Never logged: API keys, Authorization headers, or audio bytes. Endpoint hosts
-appear exactly as configured. The "Debug log" toggle (default on) controls
+Logs contain conversation text (transcripts, replies, tool arguments) and are
+owner-only (0700/0600). Never logged: API keys, Authorization headers, or audio
+bytes; URL query strings and bearer tokens in error text are scrubbed. Endpoint
+hosts appear exactly as configured. The "Debug log" toggle (default on) controls
 `debug.jsonl`; the sidecar is always written. Settings → Debug also has a
 "Reveal Logs in Finder" button.
 

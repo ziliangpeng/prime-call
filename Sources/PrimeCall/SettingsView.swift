@@ -143,7 +143,7 @@ public struct SettingsView: View {
             Toggle("Debug log", isOn: $store.debugLogEnabled)
             Toggle("Save utterance audio", isOn: $store.saveUtteranceAudio)
             Button("Reveal Logs in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([DebugLog.resolvedRoot()])
+                NSWorkspace.shared.open(DebugLog.resolvedRoot())
             }
         } header: {
             Text("Debug")
