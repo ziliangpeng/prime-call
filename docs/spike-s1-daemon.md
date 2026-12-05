@@ -311,3 +311,21 @@ Prompting the session to `rlm.spawn` one child and end its turn:
 - **A4**: tracked-child wakeup classification keys on `rlm_child_update` +
   `[child-exited: ...]` active-action labels; `answerPreview` gives the child final
   without an extra turn.
+
+## 7 — Run lifecycle and wake evidence (live re-verification)
+
+- One prompt is ONE outer run: `agent_start`, then one `turn_start`/`turn_end` pair per
+  model step (a tool loop is several pairs; every step ending in tool use has a
+  `toolUse` assistant message), then `agent_end`. The final reply is the last non-empty
+  assistant `text`; tool-call steps carry no visible text. Prime Call maps the whole run
+  to one worker turn: `turnEnded` fires at `agent_end`.
+- A prompt on an idle session produces NO `session_action_update` before `agent_start`.
+  Queued follow-ups, heartbeats, and child-exited wakes announce an `active` label
+  first (`preparing`, then `committing` and `running` after `agent_start`).
+- `active.label` is whitespace-collapsed and cut at 160 characters ending in `...`; a
+  heartbeat label starts with `Heartbeat prompt: [heartbeat: ...]` and its message is a
+  visible custom message (`customType: heartbeat_prompt`).
+- A prompt sent with a hidden `customMessage` shows NO user message: the hidden custom
+  message is the first message of the run.
+- After `abort_and_clear_queue` the aborted run still ends with an `aborted` assistant
+  message, `turn_end`, and `agent_end`.

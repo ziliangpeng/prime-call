@@ -3,6 +3,7 @@ import Foundation
 
 import CallCore
 import DaemonKit
+import DaemonTestSupport
 
 // MARK: - Integration helpers
 

@@ -11,7 +11,7 @@ import DaemonKit
 /// script responses and events (including slow `daemon_hello`, chunked/large frames,
 /// and abrupt connection drops for the reconnect path). Commands the script does not
 /// handle get a plain success response, so unscripted verbs never hang a test.
-final class FakeDaemonServer: @unchecked Sendable {
+public final class FakeDaemonServer: @unchecked Sendable {
     // All mutable state is confined to `stateQueue` or per-client queues.
     private let stateQueue = DispatchQueue(label: "fake-daemon-server.state")
     private var listenFD: Int32 = -1
@@ -44,12 +44,12 @@ final class FakeDaemonServer: @unchecked Sendable {
 
     /// One received command envelope (raw JSON dictionary, hence unchecked Sendable —
     /// the server hands it out only through copies taken on the state queue).
-    struct ReceivedCommand: @unchecked Sendable {
-        let clientId: String
-        let id: String
-        let command: JSONDictionary
+    public struct ReceivedCommand: @unchecked Sendable {
+        public let clientId: String
+        public let id: String
+        public let command: JSONDictionary
 
-        var type: String { command["type"] as? String ?? "" }
+        public var type: String { command["type"] as? String ?? "" }
     }
 
     /// Per-client JSONL buffer, lock-protected so read handlers can be @Sendable.
@@ -65,7 +65,7 @@ final class FakeDaemonServer: @unchecked Sendable {
     }
 
     /// One connected client the script can respond through.
-    final class Client: @unchecked Sendable {
+    public final class Client: @unchecked Sendable {
         let fd: Int32
         private let writeQueue: DispatchQueue
         private weak var server: FakeDaemonServer?
@@ -78,18 +78,18 @@ final class FakeDaemonServer: @unchecked Sendable {
         }
 
         /// Sends one JSON frame as a single write.
-        func send(_ json: JSONDictionary) {
+        public func send(_ json: JSONDictionary) {
             sendRaw(JSONText.compact(json) + "\n")
         }
 
         /// Sends raw bytes (already framed or deliberately partial).
-        func sendRaw(_ text: String) {
+        public func sendRaw(_ text: String) {
             guard let data = text.data(using: .utf8) else { return }
             sendData(data)
         }
 
         /// Sends pre-encoded bytes.
-        func sendData(_ data: Data) {
+        public func sendData(_ data: Data) {
             writeQueue.async { [weak self] in
                 guard let self, !self.closed else { return }
                 data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
@@ -114,7 +114,7 @@ final class FakeDaemonServer: @unchecked Sendable {
 
         /// Sends one JSON frame split into `chunkSize`-byte writes strictly in order on
         /// `writeQueue`, avoiding `asyncAfter` timer-coalescing reordering under CI load.
-        func sendChunked(_ json: JSONDictionary, chunkSize: Int, chunkPause: TimeInterval = 0.001) {
+        public func sendChunked(_ json: JSONDictionary, chunkSize: Int, chunkPause: TimeInterval = 0.001) {
             let text = JSONText.compact(json) + "\n"
             let data = Data(text.utf8)
             let step = max(chunkSize, 1)
@@ -150,7 +150,7 @@ final class FakeDaemonServer: @unchecked Sendable {
         }
 
         /// Responds to a command envelope by id.
-        func respond(to command: ReceivedCommand, success: Bool, data: Any? = nil, error: String? = nil) {
+        public func respond(to command: ReceivedCommand, success: Bool, data: Any? = nil, error: String? = nil) {
             var json: JSONDictionary = [
                 "type": "response",
                 "id": command.id,
@@ -163,7 +163,7 @@ final class FakeDaemonServer: @unchecked Sendable {
         }
 
         /// Abruptly drops this client (the listening socket stays up).
-        func close() {
+        public func close() {
             writeQueue.async { [weak self] in
                 guard let self, !self.closed else { return }
                 self.closed = true
@@ -181,7 +181,7 @@ final class FakeDaemonServer: @unchecked Sendable {
     /// replaces the greeting frame (the protocol-mismatch scenario);
     /// `silentHello` accepts connections but never greets (the dead-daemon
     /// handshake-timeout scenario).
-    static func start(
+    public static func start(
         helloDelay: TimeInterval = 0,
         helloOverride: JSONDictionary? = nil,
         silentHello: Bool = false
@@ -370,31 +370,31 @@ final class FakeDaemonServer: @unchecked Sendable {
     // MARK: - Test helpers
 
     /// Snapshot of every received command, in arrival order.
-    func received() -> [ReceivedCommand] {
+    public func received() -> [ReceivedCommand] {
         stateQueue.sync { receivedCommands }
     }
 
     /// The most recently accepted client (reconnect scenarios produce a second one).
-    func latestClient() -> Client? {
+    public func latestClient() -> Client? {
         stateQueue.sync { clients.last }
     }
 
-    func clientCount() -> Int {
+    public func clientCount() -> Int {
         stateQueue.sync { clients.count }
     }
 
     /// Drops every connected client; the listening socket stays up, so clients that
     /// reconnect find the server again.
-    func dropClients() {
+    public func dropClients() {
         let current: [Client] = stateQueue.sync { clients }
         for client in current { client.close() }
     }
 
     /// The temp socket path this server listens on.
-    var path: String { socketPath }
+    public var path: String { socketPath }
 
     /// Shuts the server down completely and removes the socket file.
-    func stop() {
+    public func stop() {
         stateQueue.sync {
             acceptRunning = false
             let current = clients
@@ -415,7 +415,7 @@ final class FakeDaemonServer: @unchecked Sendable {
 
     // MARK: - Frame builders (S1-verified shapes, synthetic values)
 
-    static func sessionEvent(activeSessionId: String, sequence: Int, event: JSONDictionary) -> JSONDictionary {
+    public static func sessionEvent(activeSessionId: String, sequence: Int, event: JSONDictionary) -> JSONDictionary {
         [
             "type": "session_event",
             "activeSessionId": activeSessionId,
@@ -424,15 +424,15 @@ final class FakeDaemonServer: @unchecked Sendable {
         ]
     }
 
-    static func messageEnd(message: JSONDictionary) -> JSONDictionary {
+    public static func messageEnd(message: JSONDictionary) -> JSONDictionary {
         ["type": "message_end", "message": message]
     }
 
-    static func userMessage(_ text: String) -> JSONDictionary {
+    public static func userMessage(_ text: String) -> JSONDictionary {
         ["role": "user", "content": text, "timestamp": 1_797_000_000_000]
     }
 
-    static func assistantMessage(_ text: String, stopReason: String = "stop") -> JSONDictionary {
+    public static func assistantMessage(_ text: String, stopReason: String = "stop") -> JSONDictionary {
         [
             "role": "assistant",
             "content": [["type": "text", "text": text]],
@@ -441,7 +441,7 @@ final class FakeDaemonServer: @unchecked Sendable {
         ]
     }
 
-    static func hiddenCustomMessage(customType: String, content: String) -> JSONDictionary {
+    public static func hiddenCustomMessage(customType: String, content: String) -> JSONDictionary {
         [
             "role": "custom",
             "customType": customType,
@@ -451,7 +451,7 @@ final class FakeDaemonServer: @unchecked Sendable {
         ]
     }
 
-    static func actionUpdate(queuedCount: Int, activeLabel: String? = nil) -> JSONDictionary {
+    public static func actionUpdate(queuedCount: Int, activeLabel: String? = nil) -> JSONDictionary {
         var actions: JSONDictionary = [
             "queuedCount": queuedCount,
             "steering": [] as [String],
@@ -463,7 +463,7 @@ final class FakeDaemonServer: @unchecked Sendable {
         return ["type": "session_action_update", "actions": actions]
     }
 
-    static func rlmChildUpdate(
+    public static func rlmChildUpdate(
         id: String,
         sessionName: String,
         status: String,
@@ -481,7 +481,7 @@ final class FakeDaemonServer: @unchecked Sendable {
         return ["type": "rlm_child_update", "child": child]
     }
 
-    static func sideQuestionEvent(id: String, question: String, answer: String, status: String) -> JSONDictionary {
+    public static func sideQuestionEvent(id: String, question: String, answer: String, status: String) -> JSONDictionary {
         [
             "type": "side_question_event",
             "activeSessionId": "session-alpha",

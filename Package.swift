@@ -24,7 +24,10 @@ let package = Package(
             dependencies: ["CallCore"],
             resources: [.copy("Fixtures/Scenarios")]
         ),
-        .testTarget(name: "DaemonKitTests", dependencies: ["DaemonKit", "CallCore"]),
+        // Shared scripted `prime-agent.daemon` socket server for the daemon and
+        // end-to-end tests (test support only; not a product).
+        .target(name: "DaemonTestSupport", dependencies: ["DaemonKit"], path: "Tests/DaemonTestSupport"),
+        .testTarget(name: "DaemonKitTests", dependencies: ["DaemonKit", "CallCore", "DaemonTestSupport"]),
         .testTarget(name: "VoiceProvidersTests", dependencies: ["VoiceProviders"]),
         .testTarget(name: "AudioIOTests", dependencies: ["AudioIO"]),
         // Tests the @MainActor view model against a scripted fake TextDaemonService;
@@ -32,7 +35,7 @@ let package = Package(
         // lives next to the window code in Sources/PrimeCall/.
         .testTarget(
             name: "PrimeCallTests",
-            dependencies: ["PrimeCall", "CallCore", "DaemonKit", "prime-call-probe"]
+            dependencies: ["PrimeCall", "CallCore", "DaemonKit", "VoiceProviders", "DaemonTestSupport", "prime-call-probe"]
         ),
     ]
 )

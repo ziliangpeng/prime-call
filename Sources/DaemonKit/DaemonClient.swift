@@ -207,12 +207,36 @@ public actor DaemonClient: DaemonClientProtocol {
     /// Event fan-out to subscribers.
     private var eventSinks: [UUID: AsyncStream<WorkerEvent>.Continuation] = [:]
 
-    /// Turn-shape tracking for `turnStarted` / `turnEnded` mapping.
-    private var currentTurn: (id: TurnID, assistantText: String)?
-    /// The most recent `session_action_update` active label (wake classification).
+    /// One daemon agent run: `agent_start` ... `agent_end` (verified live: ONE prompt
+    /// yields one run containing N `turn_start`/`turn_end` pairs, one per model step
+    /// of a tool loop). A run maps to ONE worker turn.
+    private struct AgentRun {
+        let id: TurnID
+        /// The latest non-empty assistant text of the run (the final reply wins).
+        var assistantText = ""
+        /// The `active` label of the action that admitted this run, when one was seen.
+        var label: String?
+        /// `nil` until the wake is classified and `turnStarted` is emitted.
+        var wake: WakeReason?
+        /// Began at a bare `turn_start` (no `agent_start` seen, e.g. attached mid-run).
+        let implicit: Bool
+    }
+
+    private var currentRun: AgentRun?
+    private var nextFallbackTurnNumber = 0
+    /// The most recent `session_action_update` active label; cleared when a run ends
+    /// (the label describes the run that just finished).
     private var lastActiveLabel: String?
-    /// Own prompts whose follow-up turn start is still unclassified (A4 user turns).
-    private var ownPendingPrompts: Set<String> = []
+    /// Own `prompt`/`followUp` dispatches not yet matched to the run they started,
+    /// in dispatch order (A4 user turns).
+    private struct PendingPrompt {
+        /// Whitespace-normalized prompt text (what an `active` label shows).
+        let text: String
+        /// The hidden voice envelope sent with it, if any (what a run shows).
+        let envelope: String?
+    }
+
+    private var ownPendingPrompts: [PendingPrompt] = []
     /// Children seen in `rlm_child_update` (id -> session name) and settled ids.
     private var childNames: [String: String] = [:]
     private var seenChildren: Set<String> = []
@@ -542,11 +566,22 @@ public actor DaemonClient: DaemonClientProtocol {
         if let hiddenContext {
             fields["customMessage"] = hiddenContext.wireDictionary()
         }
-        let response = try await sendCommand("prompt", try scoped(fields))
+        // Registered BEFORE the command is written: the daemon's `agent_start` and
+        // user `message_end` can be decoded in the same chunk as the response, before
+        // this call resumes.
+        let pending = PendingPrompt(text: Self.normalizedPromptText(text), envelope: hiddenContext?.content)
+        ownPendingPrompts.append(pending)
+        let response: DaemonResponse
+        do {
+            response = try await sendCommand("prompt", try scoped(fields))
+        } catch {
+            forgetPendingPrompt(pending)
+            throw error
+        }
         guard response.success else {
+            forgetPendingPrompt(pending)
             throw DaemonError.refused("prompt", response.error ?? "unknown error")
         }
-        ownPendingPrompts.insert(text)
         return response
     }
 
@@ -571,6 +606,8 @@ public actor DaemonClient: DaemonClientProtocol {
         guard aborted.success else {
             throw DaemonError.refused("abort_and_clear_queue", aborted.error ?? "unknown error")
         }
+        // The queue is gone: no queued own prompt will ever start a run.
+        ownPendingPrompts.removeAll()
         _ = try await sendCommand("resume_queue", try scoped([:]))
     }
 
@@ -751,16 +788,20 @@ public actor DaemonClient: DaemonClientProtocol {
             handleActionUpdate(record)
         case "rlm_child_update":
             handleChildUpdate(record)
-        case "turn_start":
-            beginTurn(record)
         case "agent_start":
-            // Tolerant: some turns surface as agent_start without a turn_start.
-            if currentTurn == nil { beginTurn(record) }
+            // A run missing its `agent_end` (lost frame) is closed before the next.
+            endRun()
+            beginRun(record, implicit: false)
+        case "turn_start":
+            // Inner model step of a run: not a worker turn boundary. Only a bare
+            // `turn_start` (attached mid-run, or a minimal mock) opens a run.
+            if currentRun == nil { beginRun(record, implicit: true) }
         case "turn_end":
-            endTurn()
+            // An implicit run has no `agent_end` to wait for unless the step ended
+            // in tool use (more steps follow); real runs end at `agent_end`.
+            if currentRun?.implicit == true, !Self.stepContinues(record) { endRun() }
         case "agent_end":
-            // Tolerant: end the turn if turn_end was not seen.
-            if currentTurn != nil { endTurn() }
+            endRun()
         case "side_question_event":
             handleSideQuestionFrame(record)
         default:
@@ -786,7 +827,6 @@ public actor DaemonClient: DaemonClientProtocol {
     private func handleMessageEnd(_ record: FrameRecord) {
         guard let event = record.sessionEvent,
               let message = WireTranscriptMessage.fromEvent(event) else { return }
-        guard !message.isHiddenCustom else { return }
 
         var identifier: String
         var sequence: Int64
@@ -801,8 +841,10 @@ public actor DaemonClient: DaemonClientProtocol {
             sequence = snapshotSequence
         }
 
-        if message.role == "assistant" {
-            currentTurn?.assistantText = message.textContent ?? ""
+        resolveWakeFromMessage(message)
+        guard !message.isHiddenCustom else { return }
+        if message.role == "assistant", let text = message.textContent, !text.isEmpty {
+            currentRun?.assistantText = text
         }
         emit(.transcriptAppended(Self.transcriptMessage(
             from: message,
@@ -814,6 +856,11 @@ public actor DaemonClient: DaemonClientProtocol {
     private func handleActionUpdate(_ record: FrameRecord) {
         guard let update = SessionActionUpdate.fromFrame(record) else { return }
         lastActiveLabel = update.activeLabel
+        // A label that lands after `agent_start` still names the pending run.
+        if currentRun?.wake == nil, let label = update.activeLabel {
+            currentRun?.label = label
+            resolveWakeFromLabel()
+        }
         emit(.queueDepth(depth: update.queuedCount))
     }
 
@@ -852,41 +899,120 @@ public actor DaemonClient: DaemonClientProtocol {
 
     // MARK: Turn mapping
 
-    private func beginTurn(_ record: FrameRecord) {
-        let sequence = eventSequence(of: record)
-        let rawID = (record.sessionEvent?["turnId"] as? String) ?? "turn-\(sequence ?? 0)"
-        let turnID = TurnID(rawID)
-        let wakeReason = classifyWake(forTurn: turnID)
-        currentTurn = (id: turnID, assistantText: "")
-        emit(.turnStarted(turnID: turnID, wokenBy: wakeReason))
-    }
-
-    private func endTurn() {
-        guard let turn = currentTurn else { return }
-        currentTurn = nil
-        emit(.turnEnded(turnID: turn.id, finalText: turn.assistantText))
-    }
-
-    /// Wake classification (A4, verified S1): a turn admitted right after a
-    /// `[child-exited: ...]` active-action label is a tracked child's completion
-    /// waking the parent; own prompts classify as user turns; anything else is
-    /// unsolicited (label carried as the trigger).
-    private func classifyWake(forTurn turnID: TurnID) -> WakeReason {
-        guard let label = lastActiveLabel else {
-            return .unsolicited(trigger: "unknown")
+    /// Real daemon lifecycle (verified live): `agent_start`, then one or more
+    /// `turn_start`/`turn_end` pairs (a tool loop is several), then `agent_end`. The
+    /// worker turn is the whole run, so `turnStarted` is emitted for the run and
+    /// `turnEnded` only at `agent_end`, carrying the run's final assistant text.
+    private func beginRun(_ record: FrameRecord, implicit: Bool) {
+        let rawID: String
+        if let turnID = record.sessionEvent?["turnId"] as? String {
+            rawID = turnID
+        } else if let sequence = eventSequence(of: record) {
+            rawID = "turn-\(sequence)"
+        } else {
+            nextFallbackTurnNumber += 1
+            rawID = "turn-local-\(nextFallbackTurnNumber)"
         }
+        currentRun = AgentRun(id: TurnID(rawID), label: lastActiveLabel, implicit: implicit)
+        resolveWakeFromLabel()
+    }
+
+    private func endRun() {
+        guard let run = currentRun else { return }
+        if run.wake == nil { resolveWake(.unsolicited(trigger: run.label ?? "unknown")) }
+        currentRun = nil
+        lastActiveLabel = nil
+        emit(.turnEnded(turnID: run.id, finalText: run.assistantText))
+    }
+
+    private func resolveWake(_ wake: WakeReason) {
+        guard let run = currentRun, run.wake == nil else { return }
+        currentRun?.wake = wake
+        emit(.turnStarted(turnID: run.id, wokenBy: wake))
+    }
+
+    private static func stepContinues(_ record: FrameRecord) -> Bool {
+        (record.sessionEvent?["message"] as? JSONDictionary)?["stopReason"] as? String == "toolUse"
+    }
+
+    /// Wake classification (A4). A run is a user turn only when it provably is one
+    /// of OUR dispatched `prompt`/`followUp` commands, so a heartbeat or another
+    /// client's prompt can never claim a task. Two kinds of evidence, in the order
+    /// the daemon makes them available (verified live):
+    ///
+    /// - The `active` label of `session_action_update`. It is sent BEFORE
+    ///   `agent_start` for anything that waited in a queue (a queued follow-up, a
+    ///   heartbeat, a `[child-exited: ...]` wake), but a prompt on an IDLE session
+    ///   starts with no action update at all, so the label can be missing, late (it
+    ///   still counts while the run is unclassified), or truncated: the daemon
+    ///   collapses whitespace and cuts at 160 characters ending in `...`.
+    ///   `[child-exited: ...]` names a tracked child; a label matching a pending
+    ///   own prompt (normalized, by prefix when truncated) is a user turn.
+    /// - The run's first message. A prompt sent with a hidden `customMessage` (the
+    ///   voice envelope) shows NO user message: the envelope itself is the first
+    ///   message, so an equal envelope identifies the run. A prompt without one
+    ///   shows its text as the first user message.
+    ///
+    /// A label that matches nothing does not decide alone (a mangled label must not
+    /// turn our own prompt into an unsolicited turn): the first message decides, and
+    /// only when it matches no pending own prompt either is the run unsolicited
+    /// (heartbeat, another client), with the label as its trigger. A matched
+    /// pending prompt is consumed, so identical repeated prompts claim their runs
+    /// in order.
+    private func resolveWakeFromLabel() {
+        guard let run = currentRun, run.wake == nil, let label = run.label else { return }
         if label.hasPrefix("[child-exited:") {
             // The label names the child as `child:<sessionName>`.
             for (childID, name) in childNames where label.contains("child:\(name)") {
-                return .trackedChild(childID: ChildID(childID))
+                resolveWake(.trackedChild(childID: ChildID(childID)))
+                return
             }
-            return .unsolicited(trigger: label)
+            resolveWake(.unsolicited(trigger: label))
+            return
         }
-        if ownPendingPrompts.remove(label) != nil || ownPendingPrompts.contains(label) {
-            ownPendingPrompts.remove(label)
-            return .userTurn(turnID: turnID)
+        let normalized = Self.normalizedPromptText(label)
+        let truncated = normalized.hasSuffix("...")
+        let labelPrefix = truncated ? String(normalized.dropLast(3)) : normalized
+        if let index = ownPendingPrompts.firstIndex(where: { pending in
+            truncated ? pending.text.hasPrefix(labelPrefix) : pending.text == normalized
+        }) {
+            ownPendingPrompts.remove(at: index)
+            resolveWake(.userTurn(turnID: run.id))
         }
-        return .unsolicited(trigger: label)
+    }
+
+    private func resolveWakeFromMessage(_ message: WireTranscriptMessage) {
+        guard let run = currentRun, run.wake == nil else { return }
+        switch message.role {
+        case "user":
+            let normalized = Self.normalizedPromptText(message.textContent ?? "")
+            if let index = ownPendingPrompts.firstIndex(where: { $0.text == normalized }) {
+                ownPendingPrompts.remove(at: index)
+                resolveWake(.userTurn(turnID: run.id))
+            } else {
+                resolveWake(.unsolicited(trigger: run.label ?? "external-prompt"))
+            }
+        case "custom":
+            if let envelope = message.textContent,
+               let index = ownPendingPrompts.firstIndex(where: { $0.envelope == envelope }) {
+                ownPendingPrompts.remove(at: index)
+                resolveWake(.userTurn(turnID: run.id))
+            } else {
+                resolveWake(.unsolicited(trigger: run.label ?? message.customType ?? "custom"))
+            }
+        default:
+            resolveWake(.unsolicited(trigger: run.label ?? "unknown"))
+        }
+    }
+
+    private func forgetPendingPrompt(_ pending: PendingPrompt) {
+        if let index = ownPendingPrompts.lastIndex(where: { $0.text == pending.text && $0.envelope == pending.envelope }) {
+            ownPendingPrompts.remove(at: index)
+        }
+    }
+
+    private static func normalizedPromptText(_ text: String) -> String {
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     // MARK: Snapshot parsing
@@ -953,7 +1079,8 @@ public actor DaemonClient: DaemonClientProtocol {
         transport = nil
         hello = nil
         buffer = JSONLineBuffer()
-        currentTurn = nil
+        currentRun = nil
+        lastActiveLabel = nil
 
         failInFlightWaits(with: reason ?? DaemonError.connectionClosed)
 
