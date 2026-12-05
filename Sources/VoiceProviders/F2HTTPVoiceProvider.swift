@@ -590,6 +590,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
             utteranceID: utteranceID,
             kind: kind,
             cumulativeText: text,
+            pieceText: text,
             generation: nil,
             pieceIndex: nil,
             emitStart: true,
@@ -1048,6 +1049,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                     utteranceID: utteranceID,
                     kind: kind,
                     cumulativeText: cumulative,
+                    pieceText: restBody.text,
                     generation: generation,
                     pieceIndex: (turnSpeech?.pieces.count ?? 1) - 1,
                     emitStart: false,
@@ -1060,6 +1062,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                     utteranceID: utteranceID,
                     kind: kind,
                     cumulativeText: text,
+                    pieceText: text,
                     generation: generation,
                     pieceIndex: (turnSpeech?.pieces.count ?? 1) - 1,
                     emitStart: true,
@@ -1175,6 +1178,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
                     utteranceID: utteranceID,
                     kind: kind,
                     cumulativeText: cut.sentence,
+                    pieceText: cut.sentence,
                     generation: generation,
                     pieceIndex: pieceIndex,
                     emitStart: true,
@@ -1202,10 +1206,13 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
     /// it at once. The piece's total audio duration is recorded for the
     /// heard-prefix trim. `emitStart` is true only for the FIRST piece of a
     /// reply — one `agentSpeechStarted` per utterance, however many pieces.
+    /// `pieceText` is the exact TTS input (logged); `cumulativeText` is the
+    /// caption shown so far.
     private func streamSpeech(
         utteranceID: UtteranceID,
         kind: UtteranceKind,
         cumulativeText: String,
+        pieceText: String,
         generation: Int?,
         pieceIndex: Int?,
         emitStart: Bool,
@@ -1217,7 +1224,7 @@ public actor F2HTTPVoiceProvider: ForegroundVoiceProtocol {
         }
         debugLog?.log("tts.request", [
             "utteranceID": utteranceID.rawValue,
-            "text": cumulativeText,
+            "text": pieceText,
             "voice": configuration.ttsVoice,
             "host": configuration.tts.baseURL.host ?? "",
             "model": configuration.tts.model,
