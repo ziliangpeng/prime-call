@@ -107,6 +107,10 @@ struct VoiceConfigFile: Codable, Equatable, Sendable {
     var apiKey: String?
     var softGateMode: String?
     var inputMode: String?
+    /// Debug event log (`debug.jsonl`) toggle; absent means ON (the default).
+    var debugLog: Bool?
+    /// Save each utterance sent to STT as a WAV; absent means OFF.
+    var saveUtteranceAudio: Bool?
 
     /// Reads and decodes the file; `nil` when absent or not valid JSON (an
     /// invalid file is ignored, not fatal).
@@ -163,6 +167,8 @@ public final class SettingsStore {
         public static let voice = "settings.voice"
         public static let softGateMode = "settings.softGateMode"
         public static let inputMode = "settings.inputMode"
+        public static let debugLog = "settings.debugLog"
+        public static let saveUtteranceAudio = "settings.saveUtteranceAudio"
     }
 
     /// The Keychain account used when an explicit Keychain store is injected.
@@ -235,6 +241,18 @@ public final class SettingsStore {
         didSet { persist() }
     }
 
+    /// Whether Voice Mode writes the `debug.jsonl` event log (default ON).
+    /// The voice sidecar (`voice.jsonl`) is always written regardless.
+    public var debugLogEnabled: Bool {
+        didSet { persist() }
+    }
+
+    /// Whether each utterance sent to STT is saved as a WAV next to the
+    /// logs (default OFF — opt-in, the audio stays on this machine only).
+    public var saveUtteranceAudio: Bool {
+        didSet { persist() }
+    }
+
     public private(set) var audioCheck: AudioCheckStatus = .notRun
 
     /// Where the config file lives, shown as a hint in the Settings UI.
@@ -280,6 +298,12 @@ public final class SettingsStore {
         inputMode = configFile.inputMode.flatMap(VoiceInputMode.init(rawValue:))
             ?? defaults.string(forKey: Key.inputMode).flatMap(VoiceInputMode.init(rawValue:))
             ?? .pushToTalk
+        debugLogEnabled = configFile.debugLog
+            ?? (defaults.object(forKey: Key.debugLog) as? Bool)
+            ?? true
+        saveUtteranceAudio = configFile.saveUtteranceAudio
+            ?? (defaults.object(forKey: Key.saveUtteranceAudio) as? Bool)
+            ?? false
     }
 
     public var validatedBaseURL: BaseURLValidation {
@@ -362,6 +386,8 @@ public final class SettingsStore {
         configFile.voice = voiceName.isEmpty ? nil : voiceName
         configFile.softGateMode = softGateMode.rawValue
         configFile.inputMode = inputMode.rawValue
+        configFile.debugLog = debugLogEnabled
+        configFile.saveUtteranceAudio = saveUtteranceAudio
         VoiceConfigFile.save(configFile, to: configFileURL)
     }
 

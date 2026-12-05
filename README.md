@@ -96,6 +96,29 @@ let config = F2HTTPConfiguration(
 For live endpoint smoke checks, the probe CLI reads connection details from environment
 variables (`PRIME_CALL_REALTIME_URL`, `PRIME_CALL_API_KEY`) — see `prime-call-probe --help`.
 
+## Debug logs (voice sessions)
+
+Every voice session writes a flight recorder under
+`~/Library/Application Support/PrimeCall/sessions/<sessionId>/` (override the
+root with `PRIME_CALL_LOG_DIR`; folders not written for 14 days are deleted at
+launch):
+
+- `voice.jsonl` — the voice sidecar: delivery states, voice-only messages,
+  segment boundaries, and latency stamps, one JSON record per line.
+- `debug.jsonl` — one JSON event per line: segment boundaries, floor
+  transitions, every reducer step, STT / chat / TTS requests and results,
+  sentence cuts, digests, announcements, playback events, worker dispatches,
+  errors, and a per-turn latency summary.
+- `audio/<timestamp-ms>_<utteranceID>.wav` — each utterance sent to STT, when "Save
+  utterance audio" is on in Settings (default off).
+
+Logs contain conversation text (transcripts, replies, tool arguments) and are
+owner-only (0700/0600). Never logged: API keys, Authorization headers, or audio
+bytes; URL query strings and bearer tokens in error text are scrubbed. Endpoint
+hosts appear exactly as configured. The "Debug log" toggle (default on) controls
+`debug.jsonl`; the sidecar is always written. Settings → Debug also has a
+"Reveal Logs in Finder" button.
+
 ## Troubleshooting
 
 - **Build fails with `no such module 'Testing'`** — you are running bare `swift test` under

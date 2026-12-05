@@ -188,7 +188,8 @@ public enum VoiceRuntime {
         configuration: ResolvedVoiceConfiguration,
         instructions: String,
         channel: ForegroundEventChannel,
-        audio: VoiceAudioWiring?
+        audio: VoiceAudioWiring?,
+        debugLog: DebugLog? = nil
     ) throws -> any TypedSpeechForegroundVoice {
         switch configuration.provider {
         case .t1TextForeground:
@@ -197,7 +198,8 @@ public enum VoiceRuntime {
                     endpoint: configuration.chatEndpoint,
                     instructions: instructions
                 ),
-                onEvent: { channel.send($0) }
+                onEvent: { channel.send($0) },
+                debugLog: debugLog
             )
 
         case .f1Realtime:
@@ -219,7 +221,8 @@ public enum VoiceRuntime {
                     instructions: instructions
                 ),
                 onEvent: { channel.send($0) },
-                onAudioFrame: onAudioFrame
+                onAudioFrame: onAudioFrame,
+                debugLog: debugLog
             )
 
         case .f2HTTP:
@@ -262,7 +265,8 @@ public enum VoiceRuntime {
                 ),
                 onEvent: { channel.send($0) },
                 onAudioDelta: onAudioDelta,
-                playedAudioMilliseconds: playedAudioMilliseconds
+                playedAudioMilliseconds: playedAudioMilliseconds,
+                debugLog: debugLog
             )
         }
     }

@@ -36,7 +36,18 @@
 - **Stores**: daemon transcript is the single source of truth for session content. A lightweight local
   **voice sidecar** at `~/Library/Application Support/PrimeCall/sessions/<sessionId>/voice.jsonl` stores
   only voice-only metadata (per-message delivery state, voice-only small talk, segment boundaries, latency
-  stamps, flight recorder inputs).
+  stamps). The sidecar is persisted as it happens: every record the reducer emits is appended as one JSON
+  line through `DebugLog` (CallCore), on a private serial queue with owner-only permissions (0700 folders,
+  0600 files), never on the main actor.
+- **Debug event log (flight recorder, `DebugLog`)**: next to the sidecar, the same session folder holds
+  `debug.jsonl` — one JSON object per line (`ts` ISO-8601 milliseconds, `kind`, plus fields) covering
+  segment boundaries, floor transitions, every reducer step (event + effects as compact JSON), push-to-talk
+  edges, STT/chat/TTS requests and results (endpoint host as configured, model, timings, text), sentence
+  cuts, digests, announcements, playback events, worker dispatches with the full hidden-context envelope,
+  errors, and the per-turn latency summary. NEVER logged: API keys, Authorization headers, or audio bytes.
+  `audio/<utteranceID>.wav` optionally keeps each utterance sent to STT (16-bit mono WAV, Settings toggle,
+  default off). The debug toggle (default on) and the audio toggle live in the config file; the log root is
+  overridable via `PRIME_CALL_LOG_DIR`; session folders older than 14 days are pruned at app start.
 
 ## A3. Client-Arbitrated Foreground Voice & Pluggable Providers — CONFIRMED
 
