@@ -2,8 +2,8 @@ import SwiftUI
 
 import CallCore
 
-/// The unified single-session window (P1, P3): a clean header (quick session
-/// switcher, Voice Mode toggle, Stop), the transcript, the Voice Bar while a voice
+/// The unified single-session window (P1, P3): a quiet instrument header (quick
+/// session switcher, Voice Mode toggle, Stop), the transcript, the Voice Bar while a voice
 /// segment is live, and the composer. A thin, read-only projection of
 /// `TextModeViewModel` + `VoiceModeController`.
 struct SingleSessionView: View {
@@ -35,7 +35,7 @@ struct SingleSessionView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
+            QIHairline()
             ZStack(alignment: .top) {
                 if model.currentSessionID == nil, model.connection == .connected {
                     NoSessionView(
@@ -53,6 +53,8 @@ struct SingleSessionView: View {
                     StatusBannerView(banner: .voiceError(error))
                 }
             }
+            // Keep the transcript clearly visible under a live Voice Stage.
+            .frame(minHeight: 140)
             if voice.showsVoiceBar {
                 VoiceBarView(
                     voice: voice,
@@ -62,13 +64,14 @@ struct SingleSessionView: View {
                         showingSettings = true
                     }
                 )
-                Divider()
+                QIHairline()
             }
             ComposerView(model: model, voice: voice)
                 // No session attached: nothing to send to, so the composer stays
                 // read-only until a session is created or opened.
                 .disabled(model.currentSessionID == nil)
         }
+        .background(QI.window)
         .sheet(isPresented: $showingSwitcher) {
             SessionSwitcherView(model: model)
         }
@@ -141,62 +144,111 @@ struct SingleSessionView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            StatusDot(connection: model.connection, worker: model.worker)
-            Text(model.currentSessionTitle)
-                .font(.headline)
-                .lineLimit(1)
-                .truncationMode(.middle)
+        HStack(spacing: 12) {
+            headerLeading
+            Spacer(minLength: 8)
             if !model.activeChildren.isEmpty {
-                Label("\(model.activeChildren.count)", systemImage: "person.2")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .help("Live delegated subagents")
+                QIChip {
+                    Image(systemName: "person.2")
+                    Text("\(model.activeChildren.count)")
+                        .fontWeight(.semibold)
+                        .foregroundStyle(QI.ink)
+                        .monospacedDigit()
+                    Text(model.activeChildren.count == 1 ? "subagent" : "subagents")
+                }
+                .help("Live delegated subagents")
             }
-            Spacer()
+            QIHairline(axis: .vertical)
+                .frame(height: 18)
+                .padding(.horizontal, 2)
             Button {
                 Task { await model.createSession() }
             } label: {
-                Label("New Session", systemImage: "plus")
+                Image(systemName: "plus")
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(QIIconButtonStyle())
             .keyboardShortcut("n", modifiers: .command)
             .disabled(voice.isVoiceActive || model.isCreatingSession)
+            .accessibilityLabel("New Session")
             .help(voice.isVoiceActive
                 ? "Locked while in Voice Mode (P3)"
                 : model.isCreatingSession ? "Creating a new session…" : "Create a new session (⌘N)")
-            Button("Sessions") {
+            Button {
                 showingSwitcher = true
+            } label: {
+                Image(systemName: "magnifyingglass")
             }
+            .buttonStyle(QIIconButtonStyle())
             .keyboardShortcut("k", modifiers: .command)
             .disabled(voice.isVoiceActive)
+            .accessibilityLabel("Sessions")
             .help(voice.isVoiceActive ? "Locked while in Voice Mode (P3)" : "Quick session switcher (⌘K)")
-            Button(voice.isVoiceActive ? "End Voice" : "🎙 Voice") {
+            Button {
                 toggleVoice()
+            } label: {
+                Image(systemName: voice.isVoiceActive ? "waveform.circle.fill" : "waveform")
             }
+            .buttonStyle(QIIconButtonStyle(tint: voice.isVoiceActive ? QI.ink : QI.ink2))
             .keyboardShortcut("v", modifiers: [.command, .shift])
             .disabled(model.currentSessionID == nil)
+            .accessibilityLabel(voice.isVoiceActive ? "End Voice" : "Voice")
             .help(voice.isVoiceActive
                 ? "Detach voice and return to Text Mode (⌘⇧V). Never aborts the worker."
                 : "Attach the Foreground Voice layer on this session (⌘⇧V)")
-            Button(model.isStopping ? "Stopping…" : "Stop") {
+            Button {
                 Task { await model.stopWorker() }
+            } label: {
+                Image(systemName: "stop.fill")
             }
+            .buttonStyle(QIIconButtonStyle(tint: model.isRunning ? QI.danger : QI.ink2))
             .disabled(model.isStopping)
             .keyboardShortcut(".", modifiers: .command)
-            .help("Abort the running turn and clear the queue")
+            .accessibilityLabel(model.isStopping ? "Stopping" : "Stop")
+            .help(model.isStopping ? "Stopping…" : "Abort the running turn and clear the queue (⌘.)")
             Button {
                 showingConfigurationBanner = false
                 showingSettings = true
             } label: {
                 Image(systemName: "gearshape")
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(QIIconButtonStyle())
             .keyboardShortcut(",", modifiers: .command)
+            .accessibilityLabel("Settings")
             .help("Settings (⌘,) — provider, endpoint, Keychain, soft gate, audio check")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.leading, 16)
+        .padding(.trailing, 12)
+        .frame(height: 52)
+        .background(QI.windowBar)
+    }
+
+    /// Status dot (or the live orb in Voice Mode), session title, and a one-line status.
+    private var headerLeading: some View {
+        HStack(spacing: 10) {
+            if voice.isVoiceActive {
+                DotMatrixOrb(state: DotMatrixState(voice: voice), diameter: 28)
+            } else {
+                StatusDot(connection: model.connection, worker: model.worker)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(model.currentSessionTitle)
+                    .font(QI.text(13, weight: .semibold))
+                    .foregroundStyle(QI.ink)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(headerSubtitle)
+                    .font(QI.text(11))
+                    .foregroundStyle(QI.ink3)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private var headerSubtitle: String {
+        if voice.isVoiceActive {
+            return "Voice · \(voice.floorBadge.label)"
+        }
+        return StatusDot.hint(connection: model.connection, worker: model.worker)
     }
 
     private func toggleVoice() {
@@ -284,8 +336,8 @@ struct SingleSessionView: View {
 }
 
 /// The no-session state: launch attaches nothing (no auto-attach), so a connected
-/// window without a session shows a centered prompt to create the first session or
-/// open an existing one from the ⌘K switcher.
+/// window without a session shows the emblem and two actions: create the first
+/// session, or open an existing one from the ⌘K switcher.
 struct NoSessionView: View {
     let model: TextModeViewModel
     /// Mirrors the header rule: New Session is locked while Voice Mode is active.
@@ -293,64 +345,104 @@ struct NoSessionView: View {
     let onOpenSwitcher: () -> Void
 
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "plus.circle")
-                .font(.system(size: 40))
-                .foregroundStyle(.secondary)
-            Text("No session")
-                .font(.title2.weight(.semibold))
-            Text("Create a new session, or open an existing one.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            HStack(spacing: 12) {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            DotMatrixEmblem(size: 88)
+                .padding(.bottom, 26)
+            Text("No session attached")
+                .font(QI.display(24))
+                .tracking(-0.7)
+                .foregroundStyle(QI.ink)
+            Text("Start fresh, or pick up where an agent left off.")
+                .font(QI.text(13))
+                .foregroundStyle(QI.ink3)
+                .padding(.top, 6)
+            VStack(spacing: 8) {
                 Button {
                     Task { await model.createSession() }
                 } label: {
-                    Label("New Session", systemImage: "plus")
+                    HStack(spacing: 10) {
+                        Image(systemName: "plus")
+                        Text("New Session")
+                        Spacer(minLength: 0)
+                        Text("⌘N").opacity(0.55)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(QIPrimaryButtonStyle())
                 .disabled(voiceActive || model.isCreatingSession)
                 .help(voiceActive
                     ? "Locked while in Voice Mode (P3)"
                     : model.isCreatingSession ? "Creating a new session…" : "Create a new session (⌘N)")
-                Button("Open existing session…", action: onOpenSwitcher)
-                    .controlSize(.large)
-                    .help("Quick session switcher (⌘K)")
+                Button(action: onOpenSwitcher) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                        Text("Open existing session…")
+                        Spacer(minLength: 0)
+                        Text("⌘K").foregroundStyle(QI.ink3)
+                    }
+                }
+                .buttonStyle(QISecondaryButtonStyle())
+                .help("Quick session switcher (⌘K)")
             }
+            .frame(width: 280)
+            .padding(.top, 30)
+            Spacer(minLength: 0)
+            HStack(spacing: 8) {
+                QILed(color: daemonColor)
+                Text(daemonLabel)
+                    .font(QI.text(11))
+                    .foregroundStyle(QI.ink3)
+            }
+            .padding(.bottom, 20)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    private var daemonColor: Color {
+        switch model.connection {
+        case .connected: return QI.ok
+        case .reconnecting: return QI.warn
+        case .offline: return QI.ink3
+        }
+    }
+
+    private var daemonLabel: String {
+        switch model.connection {
+        case .connected: return "prime-agent daemon connected"
+        case .reconnecting: return "prime-agent daemon reconnecting…"
+        case .offline: return "prime-agent daemon offline"
+        }
+    }
 }
 
-/// The status dot: connection first (offline / reconnecting), then worker state.
+/// The status LED: connection first (offline / reconnecting), then worker state.
+/// Signal Orange is never used here — it belongs to the live mic.
 struct StatusDot: View {
     let connection: DaemonConnectionState
     let worker: WorkerBadge
 
     var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 9, height: 9)
-            .help(hint)
+        QILed(color: color, size: 8, hollow: worker == .needsInput && connection == .connected)
+            .frame(width: 12, height: 12)
+            .help(Self.hint(connection: connection, worker: worker))
+            .accessibilityLabel(Self.hint(connection: connection, worker: worker))
     }
 
     private var color: Color {
         switch connection {
-        case .offline: return .gray
-        case .reconnecting: return .yellow
+        case .offline: return QI.ink3
+        case .reconnecting: return QI.warn
         case .connected:
             switch worker {
-            case .idle: return .green
-            case .running: return .orange
-            case .needsInput: return .blue
+            case .idle: return QI.ok
+            case .running: return QI.warn
+            case .needsInput: return QI.warn
             }
         }
     }
 
-    private var hint: String {
+    static func hint(connection: DaemonConnectionState, worker: WorkerBadge) -> String {
         switch connection {
         case .offline: return "Offline"
         case .reconnecting: return "Reconnecting"
@@ -369,13 +461,28 @@ struct StatusBannerView: View {
     let banner: StatusBanner
 
     var body: some View {
-        Label(banner.label, systemImage: icon)
-            .font(.callout)
-            .padding(.vertical, 5)
-            .padding(.horizontal, 12)
-            .background(.thinMaterial, in: Capsule())
-            .padding(.top, 10)
-            .transition(.move(edge: .top).combined(with: .opacity))
+        HStack(spacing: 7) {
+            Image(systemName: icon)
+                .foregroundStyle(tint)
+            Text(banner.label)
+                .foregroundStyle(QI.ink)
+                .lineLimit(2)
+        }
+        .font(QI.text(12))
+        .padding(.vertical, 6)
+        .padding(.horizontal, 12)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(QI.line2, lineWidth: QI.hairline))
+        .padding(.top, 10)
+        .transition(.move(edge: .top).combined(with: .opacity))
+    }
+
+    private var tint: Color {
+        switch banner {
+        case .needsInput, .reconnecting: return QI.warn
+        case .offline: return QI.ink3
+        case .voiceError: return QI.danger
+        }
     }
 
     private var icon: String {

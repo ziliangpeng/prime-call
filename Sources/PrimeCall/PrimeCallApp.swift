@@ -36,7 +36,7 @@ struct PrimeCallApp: App {
     var body: some Scene {
         WindowGroup {
             SingleSessionView(model: model, voice: voice, settings: settings)
-                .frame(minWidth: 620, minHeight: 460)
+                .frame(minWidth: 640, minHeight: 600)
         }
         // Single-window app (P3): remove the default File > New Window (⌘N) so the
         // key equivalent reliably belongs to the header's New Session button and
