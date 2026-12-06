@@ -34,7 +34,7 @@ public struct SettingsView: View {
                 Spacer()
                 Button("Done") { dismiss() }
                     .buttonStyle(QILinkButtonStyle(tint: QI.ink))
-                    .keyboardShortcut(.defaultAction)
+                    .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 26)
             .padding(.vertical, 14)

@@ -40,36 +40,38 @@ struct VoiceBarView: View {
     private var stage: some View {
         VStack(spacing: 0) {
             floorStrip
-                .padding(.top, 14)
-            DotMatrixVisualizer(
-                state: DotMatrixState(voice: voice),
-                columns: 29,
-                rows: 5,
-                dotScale: 0.55
-            )
-            .frame(width: 300, height: 54)
-            .padding(.top, 10)
-            Text(floorTitle)
-                .font(QI.display(26))
-                .tracking(-0.8)
-                .foregroundStyle(isLive ? QI.signal : QI.ink)
-                .padding(.top, 12)
-                .animation(QI.ease, value: floorTitle)
-            statusLine
-                .frame(height: 16)
-                .padding(.top, 2)
-            captions
                 .padding(.top, 10)
+            HStack(spacing: 16) {
+                DotMatrixVisualizer(
+                    state: DotMatrixState(voice: voice),
+                    columns: 25,
+                    rows: 5,
+                    dotScale: 0.55
+                )
+                .frame(width: 200, height: 40)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(floorTitle)
+                        .font(QI.display(22))
+                        .tracking(-0.6)
+                        .foregroundStyle(isLive ? QI.signal : QI.ink)
+                        .animation(QI.ease, value: floorTitle)
+                    statusLine
+                        .frame(height: 15)
+                }
+            }
+            .padding(.top, 8)
+            captions
+                .padding(.top, 8)
             transcriptDrawer
             dock
-                .padding(.top, 14)
+                .padding(.top, 8)
             if let error = voice.lastError {
                 errorRow(error)
-                    .padding(.top, 10)
+                    .padding(.top, 8)
             }
             footer
-                .padding(.top, 14)
-                .padding(.bottom, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 10)
         }
         .padding(.horizontal, 18)
         .frame(maxWidth: .infinity)
@@ -131,40 +133,22 @@ struct VoiceBarView: View {
     // MARK: Captions
 
     private var captions: some View {
-        VStack(spacing: 6) {
-            if let heard = voice.lastUserCaption {
-                Text("“\(heard)”")
-                    .font(QI.text(13))
-                    .foregroundStyle(QI.ink3)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help("Heard: \(heard)")
-            }
-            if let spoken = voice.lastAgentCaption {
-                Text(spoken)
-                    .font(QI.text(15))
-                    .tracking(-0.1)
-                    .foregroundStyle(QI.ink)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .help("Spoken: \(spoken)")
-            }
-            if voice.lastUserCaption == nil, voice.lastAgentCaption == nil {
-                Text(" ").font(QI.text(15))
-            }
-            Button {
-                withAnimation(QI.ease) { showTranscriptDrawer.toggle() }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8, weight: .semibold))
-                        .rotationEffect(.degrees(showTranscriptDrawer ? 90 : 0))
-                    Text(showTranscriptDrawer ? "Hide transcript" : "Show transcript")
-                }
-            }
-            .buttonStyle(QILinkButtonStyle(tint: QI.ink3))
-            .help("Expand the speech transcript drawer")
+        VStack(spacing: 3) {
+            Text(voice.lastUserCaption.map { "“\($0)”" } ?? " ")
+                .font(QI.text(12.5))
+                .foregroundStyle(QI.ink3)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help("Heard: \(voice.lastUserCaption ?? "nothing yet")")
+            Text(voice.lastAgentCaption ?? " ")
+                .font(QI.text(14))
+                .tracking(-0.1)
+                .foregroundStyle(QI.ink)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .frame(minHeight: 36, alignment: .top)
+                .help("Spoken: \(voice.lastAgentCaption ?? "nothing yet")")
         }
         .frame(maxWidth: 520)
     }
@@ -177,10 +161,10 @@ struct VoiceBarView: View {
                 drawerLine(label: "Heard", text: voice.lastUserCaption)
                 drawerLine(label: "Spoken", text: voice.lastAgentCaption)
             }
-            .padding(12)
+            .padding(10)
             .frame(maxWidth: 520, alignment: .leading)
             .background(QI.fill, in: RoundedRectangle(cornerRadius: 9))
-            .padding(.top, 8)
+            .padding(.top, 6)
             .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
@@ -191,6 +175,7 @@ struct VoiceBarView: View {
             Text(text ?? "—")
                 .font(QI.text(13))
                 .foregroundStyle(text == nil ? QI.ink3 : QI.ink)
+                .lineLimit(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
         }
@@ -199,52 +184,36 @@ struct VoiceBarView: View {
     // MARK: Dock
 
     private var dock: some View {
-        HStack(alignment: .top, spacing: 22) {
-            dockItem(caption: voice.isMicMuted ? "Unmute" : "Mute") {
-                Button {
-                    voice.setMicMuted(!voice.isMicMuted)
-                } label: {
-                    Image(systemName: voice.isMicMuted ? "mic.slash.fill" : "mic.fill")
-                }
-                .buttonStyle(QIRoundButtonStyle(kind: voice.isMicMuted ? .active : .neutral, diameter: 40))
-                .accessibilityLabel(voice.isMicMuted ? "Unmute" : "Mute")
-                .help(voice.isMicMuted ? "Unmute the microphone (muted speech is refused)" : "Mute the microphone")
+        HStack(alignment: .center, spacing: 18) {
+            Button {
+                voice.setMicMuted(!voice.isMicMuted)
+            } label: {
+                Image(systemName: voice.isMicMuted ? "mic.slash.fill" : "mic.fill")
             }
+            .buttonStyle(QIRoundButtonStyle(kind: voice.isMicMuted ? .active : .neutral, diameter: 36))
+            .accessibilityLabel(voice.isMicMuted ? "Unmute" : "Mute")
+            .help(voice.isMicMuted ? "Unmute the microphone (muted speech is refused)" : "Mute the microphone")
             if voice.inputMode == .pushToTalk {
                 PushToTalkHoldButton(voice: voice, style: .stage)
             }
-            dockItem(caption: "Interrupt") {
-                Button {
-                    Task { await voice.interruptSpeaking() }
-                } label: {
-                    Image(systemName: "hand.raised.fill")
-                }
-                .buttonStyle(QIRoundButtonStyle(diameter: 40))
-                .disabled(voice.activeAgentUtteranceID == nil)
-                .accessibilityLabel("Interrupt")
-                .help("Barge in: stop the agent's speech and take the floor")
+            Button {
+                Task { await voice.interruptSpeaking() }
+            } label: {
+                Image(systemName: "hand.raised.fill")
             }
-            dockItem(caption: "End ⌘⇧V") {
-                Button {
-                    Task { await voice.endVoiceMode() }
-                } label: {
-                    Image(systemName: "xmark")
-                }
-                .buttonStyle(QIRoundButtonStyle(kind: .danger, diameter: 40))
-                .accessibilityLabel("End Voice")
-                .help("Detach voice and return to Text Mode (⌘⇧V). Never aborts the worker.")
+            .buttonStyle(QIRoundButtonStyle(diameter: 36))
+            .disabled(voice.activeAgentUtteranceID == nil)
+            .accessibilityLabel("Interrupt")
+            .help("Barge in: stop the agent's speech and take the floor")
+            Button {
+                Task { await voice.endVoiceMode() }
+            } label: {
+                Image(systemName: "xmark")
             }
+            .buttonStyle(QIRoundButtonStyle(kind: .danger, diameter: 36))
+            .accessibilityLabel("End Voice")
+            .help("Detach voice and return to Text Mode (⌘⇧V). Never aborts the worker.")
         }
-    }
-
-    private func dockItem<Control: View>(caption: String, @ViewBuilder control: () -> Control) -> some View {
-        VStack(spacing: 5) {
-            control()
-            Text(caption)
-                .font(QI.text(10))
-                .foregroundStyle(QI.ink3)
-        }
-        .padding(.top, 8)
     }
 
     // MARK: Footer
@@ -268,6 +237,14 @@ struct VoiceBarView: View {
                     .help("Runs the typed text through the exact ForegroundVoice seam (M3 typed-as-speech)")
             }
             .qiField(radius: 8)
+            Button {
+                withAnimation(QI.ease) { showTranscriptDrawer.toggle() }
+            } label: {
+                Image(systemName: showTranscriptDrawer ? "text.alignleft" : "text.quote")
+            }
+            .buttonStyle(QIIconButtonStyle(tint: showTranscriptDrawer ? QI.ink : QI.ink2))
+            .accessibilityLabel(showTranscriptDrawer ? "Hide transcript" : "Show transcript")
+            .help(showTranscriptDrawer ? "Hide the speech transcript drawer" : "Expand the speech transcript drawer")
             Toggle("Ask before write", isOn: gateBinding)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
@@ -455,7 +432,7 @@ private struct RunningSpinner: View {
 /// Orange while held.
 struct PushToTalkHoldButton: View {
     enum Style {
-        /// The tactile 56 pt round button on the Voice Stage dock.
+        /// The tactile 48 pt round button on the Voice Stage dock.
         case stage
         /// The compact capsule in the floating pill.
         case pill
@@ -494,11 +471,11 @@ struct PushToTalkHoldButton: View {
     private func control(active: Bool) -> some View {
         switch style {
         case .stage:
-            VStack(spacing: 5) {
+            VStack(spacing: 3) {
                 Image(systemName: "mic.fill")
-                    .font(.system(size: 20, weight: .regular))
+                    .font(.system(size: 18, weight: .regular))
                     .foregroundStyle(active ? Color.white : QI.inkOn)
-                    .frame(width: 56, height: 56)
+                    .frame(width: 48, height: 48)
                     .background(active ? QI.signal : QI.ink, in: Circle())
                     .overlay {
                         Circle()

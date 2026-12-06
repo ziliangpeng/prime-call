@@ -246,7 +246,7 @@ struct SpeechMarkStrip: View {
 }
 
 /// One timeline mark: a segment divider, a user utterance, or voice-only content.
-/// Voice-only and spoken content carry the Signal bar; segment boundaries are mono
+/// Voice-only and spoken content carry a quiet graphite bar (Signal Orange is for the live mic only); segment boundaries are mono
 /// eyebrows between hairlines.
 struct SpeechMarkBadge: View {
     let mark: TimelineSpeechMark
@@ -270,7 +270,7 @@ struct SpeechMarkBadge: View {
         case .userUtterance, .voiceOnlyMessage:
             HStack(spacing: 7) {
                 RoundedRectangle(cornerRadius: 1)
-                    .fill(QI.signal)
+                    .fill(QI.ink3)
                     .frame(width: 2, height: 14)
                 Text(labelText)
                     .font(QI.text(12))

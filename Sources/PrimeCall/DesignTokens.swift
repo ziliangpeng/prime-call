@@ -29,9 +29,9 @@ enum QI {
     // MARK: Ink
 
     static let ink = adaptive(light: Tone(0x111110), dark: Tone(0xF2F1EC))
-    static let ink2 = adaptive(light: Tone(0x55544F), dark: Tone(0xA8A7A0))
-    static let ink3 = adaptive(light: Tone(0x8E8D87), dark: Tone(0x6F6E69))
-    static let ink4 = adaptive(light: Tone(0xBEBDB6), dark: Tone(0x3E3D3A))
+    static let ink2 = adaptive(light: Tone(0x4A4944), dark: Tone(0xB8B7B0))
+    static let ink3 = adaptive(light: Tone(0x6B6A64), dark: Tone(0x9A9992))
+    static let ink4 = adaptive(light: Tone(0x94938C), dark: Tone(0x6F6E69))
     /// Text on an `ink` fill (user bubble, primary button).
     static let inkOn = adaptive(light: Tone(0xF8F7F4), dark: Tone(0x111110))
 

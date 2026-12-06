@@ -53,6 +53,8 @@ struct SingleSessionView: View {
                     StatusBannerView(banner: .voiceError(error))
                 }
             }
+            // Keep the transcript clearly visible under a live Voice Stage.
+            .frame(minHeight: 140)
             if voice.showsVoiceBar {
                 VoiceBarView(
                     voice: voice,
