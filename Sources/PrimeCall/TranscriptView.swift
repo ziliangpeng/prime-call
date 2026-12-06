@@ -2,38 +2,50 @@ import SwiftUI
 
 import CallCore
 
-/// The scrollable session transcript: chat messages (Markdown for assistant output,
-/// verbatim for user input), collapsed tool-activity rows, voice timeline badges
-/// (issue #17) when speech marks are present, auto-following the latest content.
+/// The scrollable session transcript: an editorial reading column. User input is a
+/// quiet graphite bubble, assistant output is open text (Markdown for prose,
+/// monospaced blocks for code), tool results are collapsed mono rows, and voice
+/// speech marks sit above as a quiet timeline (issue #17). Auto-follows the latest
+/// content.
 struct TranscriptView: View {
     let model: TextModeViewModel
-    /// Voice timeline marks projected from the voice sidecar; rendered as badges
-    /// while present (empty in Text Mode or before any voice activity).
+    /// Voice timeline marks projected from the voice sidecar; rendered as quiet
+    /// marks while present (empty in Text Mode or before any voice activity).
     var speechMarks: [TimelineSpeechMark] = []
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                if !speechMarks.isEmpty {
-                    SpeechMarkStrip(marks: speechMarks)
-                        .padding(.bottom, 4)
-                }
-                if model.transcript.isEmpty && speechMarks.isEmpty {
-                    ContentUnavailableView(
-                        "No messages",
-                        systemImage: "text.bubble",
-                        description: Text("Send a prompt below to start the session.")
-                    )
-                    .padding(.top, 60)
-                } else {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(model.rows) { row in
-                            TranscriptRowView(row: row)
-                                .id(row.id)
+                VStack(spacing: 0) {
+                    if !speechMarks.isEmpty {
+                        SpeechMarkStrip(marks: speechMarks)
+                            .padding(.bottom, 12)
+                    }
+                    if model.transcript.isEmpty && speechMarks.isEmpty {
+                        VStack(spacing: 6) {
+                            Text("No messages yet")
+                                .font(QI.display(17))
+                                .foregroundStyle(QI.ink2)
+                            Text("Send a prompt below to start the session.")
+                                .font(QI.text(13))
+                                .foregroundStyle(QI.ink3)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 90)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 22) {
+                            ForEach(model.rows) { row in
+                                TranscriptRowView(row: row)
+                                    .id(row.id)
+                            }
                         }
                     }
-                    .padding(12)
                 }
+                .frame(maxWidth: QI.readingColumn)
+                .padding(.horizontal, 32)
+                .padding(.top, 30)
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
             .onChange(of: model.rows.count) { _, _ in
@@ -43,10 +55,11 @@ struct TranscriptView: View {
                 }
             }
         }
+        .background(QI.window)
     }
 }
 
-/// One transcript row: a chat bubble or a collapsed tool-activity row.
+/// One transcript row: a chat message or a collapsed tool-activity row.
 struct TranscriptRowView: View {
     let row: TranscriptRow
 
@@ -60,48 +73,60 @@ struct TranscriptRowView: View {
     }
 }
 
-/// User messages render verbatim; assistant messages render Markdown (inline styles
-/// for prose, monospaced blocks for fenced code).
+/// User messages render verbatim in a graphite bubble; assistant messages render
+/// Markdown as open text (inline styles for prose, monospaced blocks for fenced code).
 struct ChatMessageView: View {
     let message: TranscriptMessage
     let isStreaming: Bool
 
     var body: some View {
-        VStack(alignment: alignment, spacing: 4) {
-            Text(message.role == .user ? "You" : "Agent")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 6) {
-                if message.role == .user {
-                    Text(message.text)
-                        .textSelection(.enabled)
-                } else {
-                    ForEach(Array(MarkdownSegments.split(message.text).enumerated()), id: \.offset) { _, segment in
-                        segmentView(segment)
-                    }
-                    .textSelection(.enabled)
+        if message.role == .user {
+            userBody
+        } else {
+            assistantBody
+        }
+    }
+
+    private var userBody: some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 80)
+            Text(message.text)
+                .font(QI.text(13.5))
+                .foregroundStyle(QI.inkOn)
+                .textSelection(.enabled)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 16,
+                        bottomLeadingRadius: 16,
+                        bottomTrailingRadius: 4,
+                        topTrailingRadius: 16,
+                        style: .continuous
+                    )
+                    .fill(QI.ink)
+                )
+        }
+        .accessibilityLabel("You: \(message.text)")
+    }
+
+    private var assistantBody: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Agent")
+                .font(QI.text(11))
+                .foregroundStyle(QI.ink3)
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Array(MarkdownSegments.split(message.text).enumerated()), id: \.offset) { _, segment in
+                    segmentView(segment)
                 }
+                .textSelection(.enabled)
                 if isStreaming {
                     ProgressView()
                         .controlSize(.mini)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                message.role == .user ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05),
-                in: RoundedRectangle(cornerRadius: 10)
-            )
         }
-        .frame(maxWidth: .infinity, alignment: frameAlignment)
-    }
-
-    private var alignment: HorizontalAlignment {
-        message.role == .user ? .trailing : .leading
-    }
-
-    private var frameAlignment: Alignment {
-        message.role == .user ? .trailing : .leading
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -109,21 +134,33 @@ struct ChatMessageView: View {
         switch segment {
         case .prose(let text):
             Text(Self.markdown(text))
+                .font(QI.text(13.5))
+                .lineSpacing(4)
+                .foregroundStyle(QI.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
         case .code(let language, let text):
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 6) {
                 if let language {
                     Text(language)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(QI.mono(10))
+                        .foregroundStyle(QI.ink3)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     Text(text)
-                        .font(.system(.callout, design: .monospaced))
+                        .font(QI.mono(12))
+                        .lineSpacing(3)
+                        .foregroundStyle(QI.ink)
                         .textSelection(.enabled)
                 }
             }
-            .padding(8)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(QI.code, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(QI.line, lineWidth: QI.hairline)
+            )
         }
     }
 
@@ -142,20 +179,45 @@ struct ToolActivityRow: View {
     @State private var expanded = false
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
-            Text(message.text)
-                .font(.system(.callout, design: .monospaced))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } label: {
-            Label(firstLine, systemImage: "wrench.and.screwdriver")
-                .font(.callout)
-                .lineLimit(1)
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(QI.ease) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .foregroundStyle(QI.ink3)
+                        .frame(width: 10)
+                    Image(systemName: "wrench.and.screwdriver")
+                        .font(.system(size: 11))
+                        .foregroundStyle(QI.ink3)
+                    Text(firstLine)
+                        .font(QI.mono(11.5))
+                        .foregroundStyle(QI.ink2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Tool activity: \(firstLine)")
+            .accessibilityHint(expanded ? "Collapse" : "Expand")
+            if expanded {
+                Text(message.text)
+                    .font(QI.mono(11))
+                    .foregroundStyle(QI.ink3)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 40)
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 10)
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+        .background(QI.fill, in: RoundedRectangle(cornerRadius: 9))
     }
 
     private var firstLine: String {
@@ -163,42 +225,58 @@ struct ToolActivityRow: View {
     }
 }
 
-/// The voice timeline strip (issue #17 part 2): the speech marks projected from the
-/// voice sidecar, as compact badges above the transcript.
+/// The voice timeline (issue #17 part 2): the speech marks projected from the voice
+/// sidecar, as a quiet single-line strip above the transcript.
 struct SpeechMarkStrip: View {
     let marks: [TimelineSpeechMark]
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                Image(systemName: "waveform.badge.mic")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 14) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 11))
+                    .foregroundStyle(QI.ink3)
                     .help("Voice timeline (segments, speech, voice-only content)")
                 ForEach(marks) { mark in
                     SpeechMarkBadge(mark: mark)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
         }
     }
 }
 
-/// One timeline badge: a segment boundary, a user utterance, or voice-only content.
+/// One timeline mark: a segment divider, a user utterance, or voice-only content.
+/// Voice-only and spoken content carry the Signal bar; segment boundaries are mono
+/// eyebrows between hairlines.
 struct SpeechMarkBadge: View {
     let mark: TimelineSpeechMark
 
     var body: some View {
-        Label(labelText, systemImage: iconName)
-            .font(.caption2)
+        content
             .lineLimit(1)
             .truncationMode(.tail)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(tint.opacity(0.14), in: Capsule())
-            .foregroundStyle(tint)
             .help(helpText)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch mark.kind {
+        case .segmentStart, .segmentEnd:
+            HStack(spacing: 8) {
+                QIHairline(axis: .horizontal).frame(width: 14)
+                QIEyebrow(text: labelText)
+                QIHairline(axis: .horizontal).frame(width: 14)
+            }
+        case .userUtterance, .voiceOnlyMessage:
+            HStack(spacing: 7) {
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(QI.signal)
+                    .frame(width: 2, height: 14)
+                Text(labelText)
+                    .font(QI.text(12))
+                    .foregroundStyle(QI.ink2)
+            }
+        }
     }
 
     private var labelText: String {
@@ -211,24 +289,6 @@ struct SpeechMarkBadge: View {
             return "\"\(transcript)\" · \(Self.dispositionLabel(disposition))"
         case .voiceOnlyMessage(let kind, let text):
             return "\(kind.rawValue) · \(text)"
-        }
-    }
-
-    private var iconName: String {
-        switch mark.kind {
-        case .segmentStart: return "arrow.right.circle"
-        case .segmentEnd: return "stop.circle"
-        case .userUtterance: return "person.wave.2"
-        case .voiceOnlyMessage: return "speaker.wave.2"
-        }
-    }
-
-    private var tint: Color {
-        switch mark.kind {
-        case .segmentStart: return .green
-        case .segmentEnd: return .gray
-        case .userUtterance: return .accentColor
-        case .voiceOnlyMessage: return .purple
         }
     }
 

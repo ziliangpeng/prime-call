@@ -2,41 +2,65 @@ import SwiftUI
 
 import DaemonKit
 
-/// The ⌘K quick session switcher: search, live status for the current session, and
-/// `New Session`.
+/// The ⌘K quick session switcher: a calm palette with search, live status for the
+/// current session, and `New Session`.
 struct SessionSwitcherView: View {
     @Bindable var model: TextModeViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 14))
+                    .foregroundStyle(QI.ink3)
                 TextField("Search sessions", text: $query)
                     .textFieldStyle(.plain)
-                Button("New Session") {
+                    .font(QI.text(16))
+                    .focused($searchFocused)
+                Button {
                     Task {
                         await model.createSession()
                         dismiss()
                     }
-                }
-            }
-            .padding(12)
-            Divider()
-            List(filtered, id: \.activeSessionId) { session in
-                SessionRowView(session: session, model: model) {
-                    Task {
-                        await model.switchSession(to: session.activeSessionId)
-                        dismiss()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus")
+                        Text("New Session")
                     }
                 }
+                .buttonStyle(QISecondaryButtonStyle(height: 28))
             }
-            .listStyle(.plain)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            QIHairline()
+            if filtered.isEmpty {
+                Text(query.isEmpty ? "No sessions" : "No matching sessions")
+                    .font(QI.text(13))
+                    .foregroundStyle(QI.ink3)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(filtered, id: \.activeSessionId) { session in
+                            SessionRowView(session: session, model: model) {
+                                Task {
+                                    await model.switchSession(to: session.activeSessionId)
+                                    dismiss()
+                                }
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+            }
         }
-        .frame(minWidth: 380, minHeight: 340)
+        .frame(minWidth: 460, minHeight: 340)
+        .background(QI.window)
         .onAppear {
+            searchFocused = true
             Task { await model.refreshSessions() }
         }
     }
@@ -53,29 +77,43 @@ struct SessionRowView: View {
     let session: DaemonClient.SessionSummary
     let model: TextModeViewModel
     let onPick: () -> Void
+    @State private var hovering = false
 
     var body: some View {
         Button(action: onPick) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(SessionSwitcherFilter.displayName(for: session))
-                        .font(.body.weight(.medium))
+                        .font(QI.text(13, weight: .medium))
+                        .foregroundStyle(QI.ink)
+                        .lineLimit(1)
                     Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(QI.mono(10.5))
+                        .foregroundStyle(QI.ink3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 if let badge = liveBadge {
-                    Text(badge)
-                        .font(.caption)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                    HStack(spacing: 6) {
+                        QILed(color: badgeColor, size: 6)
+                        Text(badge)
+                            .font(QI.text(11))
+                            .foregroundStyle(QI.ink2)
+                    }
                 }
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(hovering ? QI.fill2 : Color.clear)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 
     private var subtitle: String {
@@ -89,18 +127,21 @@ struct SessionRowView: View {
         return parts.joined(separator: " · ")
     }
 
+    private var badgeColor: Color {
+        switch model.connection {
+        case .offline: return QI.ink3
+        case .reconnecting: return QI.warn
+        case .connected:
+            switch model.worker {
+            case .idle: return QI.ok
+            case .running, .needsInput: return QI.warn
+            }
+        }
+    }
+
     /// The live status badge, shown only for the session this window is attached to.
     private var liveBadge: String? {
         guard session.activeSessionId == model.currentSessionID else { return nil }
-        switch model.connection {
-        case .offline: return "Offline"
-        case .reconnecting: return "Reconnecting"
-        case .connected:
-            switch model.worker {
-            case .idle: return "Idle"
-            case .running: return "Running"
-            case .needsInput: return "Needs input"
-            }
-        }
+        return StatusDot.hint(connection: model.connection, worker: model.worker)
     }
 }

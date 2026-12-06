@@ -12,53 +12,87 @@ struct ComposerView: View {
     @FocusState private var composerFocused: Bool
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 8) {
             if !model.pendingFollowUps.isEmpty {
                 queuedStrip
             }
             if let error = model.lastError {
                 Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(QI.text(12))
+                    .foregroundStyle(QI.danger)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                TextEditor(text: $model.composerText)
-                    .font(.body)
-                    .frame(minHeight: 46, maxHeight: 140)
-                    .padding(6)
-                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
-                    .focused($composerFocused)
-                    .onKeyPress(.return, phases: .down) { press in
-                        handleReturn(press)
+            VStack(spacing: 6) {
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $model.composerText)
+                        .font(QI.text(13.5))
+                        .scrollContentBackground(.hidden)
+                        .frame(minHeight: 40, maxHeight: 140)
+                        .focused($composerFocused)
+                        .onKeyPress(.return, phases: .down) { press in
+                            handleReturn(press)
+                        }
+                        .onKeyPress(.escape, phases: .down) { _ in
+                            guard model.isRunning else { return .ignored }
+                            Task { await model.stopWorker() }
+                            return .handled
+                        }
+                    if model.composerText.isEmpty {
+                        Text("Message the agent…")
+                            .font(QI.text(13.5))
+                            .foregroundStyle(QI.ink3)
+                            .padding(.leading, 5)
+                            .padding(.top, 0)
+                            .allowsHitTesting(false)
                     }
-                    .onKeyPress(.escape, phases: .down) { _ in
-                        guard model.isRunning else { return .ignored }
-                        Task { await model.stopWorker() }
-                        return .handled
-                    }
-                VStack(spacing: 6) {
+                }
+                HStack(spacing: 10) {
+                    Text(hint)
+                        .font(QI.text(11))
+                        .foregroundStyle(QI.ink3)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
                     if model.isRunning {
                         Button("Steer") {
                             Task { await model.steer() }
                         }
+                        .buttonStyle(QILinkButtonStyle(tint: QI.ink2))
                         .disabled(model.composerText.isEmpty)
                         .help("Redirect the worker now (⌘⏎)")
                     }
-                    Button(model.isRunning ? "Queue" : "Send") {
+                    Button {
                         send()
+                    } label: {
+                        Image(systemName: model.isRunning ? "text.append" : "arrow.up")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(QI.inkOn)
+                            .frame(width: 28, height: 28)
+                            .background(QI.ink, in: RoundedRectangle(cornerRadius: 8))
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.plain)
                     .disabled(model.composerText.isEmpty)
+                    .opacity(model.composerText.isEmpty ? 0.3 : 1)
+                    .accessibilityLabel(model.isRunning ? "Queue" : "Send")
+                    .help(model.isRunning ? "Queue as a follow-up (Return)" : "Send (Return)")
                 }
             }
-            Text(hint)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, 16)
+            .padding(.trailing, 12)
+            .padding(.vertical, 10)
+            .background(QI.window, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(composerFocused ? QI.line2.opacity(1.6) : QI.line2, lineWidth: QI.hairline)
+            )
+            .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
         }
-        .padding(10)
+        .frame(maxWidth: QI.readingColumn)
+        .padding(.horizontal, 32)
+        .padding(.top, 12)
+        .padding(.bottom, 18)
+        .frame(maxWidth: .infinity)
+        .background(QI.window)
         .onAppear { composerFocused = true }
     }
 
@@ -91,23 +125,24 @@ struct ComposerView: View {
     }
 
     private var queuedStrip: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             ForEach(model.pendingFollowUps, id: \.self) { text in
                 Label(text, systemImage: "clock.arrow.circlepath")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(QI.text(12))
+                    .foregroundStyle(QI.ink2)
                     .lineLimit(1)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(Color.yellow.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(QI.fill, in: RoundedRectangle(cornerRadius: 9))
     }
 
     private var hint: String {
         if model.isRunning {
-            return "Running · Return queues a follow-up · ⌘⏎ steers now · ⌘. or Esc stops"
+            return "⏎ queue · ⌘⏎ steer · ⌘. stop"
         }
-        return "Return to send"
+        return "⏎ send · ⇧⏎ newline"
     }
 }
