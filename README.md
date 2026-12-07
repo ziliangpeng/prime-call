@@ -96,6 +96,30 @@ let config = F2HTTPConfiguration(
 For live endpoint smoke checks, the probe CLI reads connection details from environment
 variables (`PRIME_CALL_REALTIME_URL`, `PRIME_CALL_API_KEY`) — see `prime-call-probe --help`.
 
+## Headless end-to-end call (`e2e-call`)
+
+`prime-call-probe e2e-call` runs a real multi-turn Voice Mode session without the UI, microphone or
+speaker: a throwaway session on the local `prime-agent` daemon, the F2 HTTP provider against your
+configured endpoint (real speech-to-text, streaming chat, streaming text-to-speech), the real
+reducer, digester and flight recorder. Each turn's text is spoken with macOS `say`, converted with
+`afconvert`, and sent through the push-to-talk path; the TTS stream goes to a headless playback sink.
+
+```sh
+cat > turns.json <<'EOF'
+[
+  {"say": "Hello, can you hear me?", "expect": "foreground"},
+  {"say": "Start a task: list the files in the current directory.", "expect": "worker_announcement", "timeoutSec": 150}
+]
+EOF
+swift run prime-call-probe e2e-call --turns-file turns.json --out-dir ./e2e-out
+```
+
+The endpoint comes from `~/.config/prime-call/config.json` (or `PRIME_CALL_CONFIG` / `--config`), with
+`PRIME_CALL_LLM_URL`, `PRIME_CALL_LLM_MODEL` and `PRIME_CALL_API_KEY` filling gaps. The out dir gets
+`summary.json` (per-turn transcript, tool calls, latencies, backend transcript, invariant violations),
+`debug.jsonl` and `voice.jsonl`; recordings stay on your machine, so keep them out of the repository.
+The exit code is 0 only when every turn passes, I1–I15 hold and Voice Mode ends with zero aborts.
+
 ## Debug logs (voice sessions)
 
 Every voice session writes a flight recorder under
