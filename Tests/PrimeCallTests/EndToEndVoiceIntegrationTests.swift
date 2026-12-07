@@ -276,8 +276,15 @@ final class E2EVoiceTransport: HTTPTransport, @unchecked Sendable {
         return chatBodies.count
     }
 
+    /// The transcript every `/audio/transcriptions` request answers (nil: unscripted).
+    var transcript: String?
+
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        HTTPResponse(statusCode: 500, body: Data("unscripted exchange".utf8))
+        if request.url.path.hasSuffix("/audio/transcriptions"), let transcript {
+            let body = try JSONSerialization.data(withJSONObject: ["text": transcript])
+            return HTTPResponse(statusCode: 200, body: body)
+        }
+        return HTTPResponse(statusCode: 500, body: Data("unscripted exchange".utf8))
     }
 
     func stream(_ request: HTTPRequest) -> AsyncThrowingStream<Data, Error> {

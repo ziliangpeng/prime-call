@@ -28,6 +28,7 @@ case "--help", "-h":
            prime-call-probe audio-spike <mode> [--seconds N]
            prime-call-probe voice-sim [--scripted | --live [options]]
            prime-call-probe replay <file.jsonl> | --builtin
+           prime-call-probe e2e-call --turns-file <turns.json> [options]
 
     Options:
       --version   Print the CallCore version.
@@ -50,6 +51,9 @@ case "--help", "-h":
                   invariant checker; exits 0 on zero violations, 1 otherwise.
                   'prime-call-probe replay --builtin' replays the built-in
                   self-check trace.
+      e2e-call    Headless end-to-end voice call: real daemon session, real STT, chat
+                  and TTS endpoint, spoken input via `say`, no microphone or speaker.
+                  Writes summary.json, debug.jsonl and voice.jsonl. See 'e2e-call --help'.
       --help      Show this help.
     """)
     exit(0)
@@ -73,6 +77,9 @@ case "audio-spike":
 
 case "voice-sim":
     exit(await VoiceSim.run(Array(arguments.dropFirst())))
+
+case "e2e-call":
+    exit(await E2ECall.run(Array(arguments.dropFirst())))
 
 case "replay":
     exit(ReplayCommand.run(Array(arguments.dropFirst())))
